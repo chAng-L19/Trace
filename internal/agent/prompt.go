@@ -26,7 +26,7 @@ func (a *Agent) UsePromptFileForNewRuns(path string) {
 func loadRuntimePrompts(path string) (runtimePrompts, error) {
 	if path == "" {
 		worker := prompts.Common + "\n" + prompts.Worker
-		return runtimePrompts{DefaultPrompt, worker, worker + "\n" + prompts.Recon}, nil
+		return runtimePrompts{DefaultPrompt, worker, prompts.Common + "\n" + prompts.Recon}, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -37,7 +37,8 @@ func loadRuntimePrompts(path string) (runtimePrompts, error) {
 		return runtimePrompts{}, fmt.Errorf("runtime prompt is empty")
 	}
 	// Existing custom single-file prompts keep their exact bytes for every role.
-	if !strings.HasPrefix(strings.TrimSpace(common), prompts.RoleMarker) {
+	legacyBundle := strings.HasPrefix(strings.TrimSpace(common), "<!-- trace:role-prompts:v1 -->")
+	if !legacyBundle && !strings.HasPrefix(strings.TrimSpace(common), prompts.RoleMarker) {
 		return runtimePrompts{common, common, common}, nil
 	}
 	var roles runtimePrompts
@@ -57,6 +58,10 @@ func loadRuntimePrompts(path string) (runtimePrompts, error) {
 	}
 	roles.coordinator = common + "\n" + roles.coordinator
 	roles.worker = common + "\n" + roles.worker
-	roles.recon = roles.worker + "\n" + roles.recon
+	if legacyBundle {
+		roles.recon = roles.worker + "\n" + roles.recon
+	} else {
+		roles.recon = common + "\n" + roles.recon
+	}
 	return roles, nil
 }

@@ -20,9 +20,9 @@ go build -buildvcs=false -o trace.exe ./cmd/trace
 
 ## 角色提示词
 
-新 Run 按职责固定加载提示词：`prompts/agent.md` 保存共用规则，协调者追加 `coordinator.md`，执行 Worker 追加 `worker.md`，`execution_role="recon"` 的采集 Worker 再追加 `recon.md`。Recon 的提示词选择独立于模型配置，未单独配置 Recon 模型时仍使用采集角色提示词。恢复及分支沿用已保存的提示词和哈希，不回写历史 Run。
+新 Run 按职责固定加载提示词：`prompts/agent.md` 保存共用规则，协调者追加 `coordinator.md`，执行 Worker 追加 `worker.md`，`execution_role="recon"` 的采集 Worker 仅追加独立的 `recon.md`，不继承 `worker.md`。Recon 的提示词选择独立于模型配置，未单独配置 Recon 模型时仍使用采集角色提示词。恢复及分支沿用已保存的提示词和哈希，不回写历史 Run。
 
-默认提示词随二进制嵌入；部署目录中的角色文件也应成套保留。`TRACE_PROMPT_FILE` 指向开头带 `<!-- trace:role-prompts:v1 -->` 标记的共用文件时，从同目录读取三份角色文件，缺失或空文件会报错。没有该标记的自定义单文件保持原行为，各角色使用该文件的完整原文。 CLI 恢复已有 Run 不依赖当前模板文件；后续派发新 Worker 时会读取配置路径，文件缺失会阻止新建，不会静默换成默认提示词。
+默认提示词随二进制嵌入；部署目录中的角色文件也应成套保留。`TRACE_PROMPT_FILE` 指向开头带 `<!-- trace:role-prompts:v2 -->` 标记的共用文件时，从同目录读取三份角色文件，缺失或空文件会报错。已有 v1 标记的自定义组合仍保留 Recon 继承 Worker 的旧行为。没有 v1/v2 标记的自定义单文件保持原行为，各角色使用该文件的完整原文。 CLI 恢复已有 Run 不依赖当前模板文件；后续派发新 Worker 时会读取配置路径，文件缺失会阻止新建，不会静默换成默认提示词。
 
 ## 协作与完成验收
 

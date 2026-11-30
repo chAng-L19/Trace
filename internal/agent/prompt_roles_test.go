@@ -20,6 +20,10 @@ func TestRolePromptBundlesAndLegacyOverride(t *testing.T) {
 		t.Fatalf("disk/embedded mismatch: %v", err)
 	}
 	for name, text := range map[string]string{"coordinator": disk.coordinator, "worker": disk.worker, "recon": disk.recon} {
+		if len(text) > 8*1024 {
+			t.Errorf("%s prompt exceeds 8 KiB static budget: %d bytes", name, len(text))
+		}
+		t.Logf("%s static prompt: %d bytes", name, len(text))
 		for _, rule := range []string{"visible hints guide research", "Uncertain stays unknown", "source_digest", "JSON repair", "immutable acceptance", "concurrency ceiling, not a dispatch target"} {
 			if !strings.Contains(text, rule) {
 				t.Errorf("%s lost common rule %q", name, rule)
@@ -32,7 +36,7 @@ func TestRolePromptBundlesAndLegacyOverride(t *testing.T) {
 	if strings.Contains(disk.coordinator, "For webpage interaction") || strings.Contains(disk.worker, "From the first turn, the root Run only") || strings.Contains(disk.worker, "## Recon role") {
 		t.Fatal("role-specific instructions leaked into unrelated role")
 	}
-	if !strings.Contains(disk.worker, "For webpage interaction") || !strings.HasPrefix(disk.recon, disk.worker) || !strings.Contains(disk.recon, "information-collection Worker") {
+	if !strings.Contains(disk.worker, "For webpage interaction") || strings.Contains(disk.recon, "# Worker role") || !strings.Contains(disk.recon, "information-collection Worker") {
 		t.Fatal("worker/recon execution instructions missing")
 	}
 	path := filepath.Join(t.TempDir(), "custom.md")
@@ -53,6 +57,30 @@ func TestRolePromptBundlesAndLegacyOverride(t *testing.T) {
 	if err != nil || withSiblings != legacy {
 		t.Fatal("unmarked custom prompt read role siblings")
 	}
+	// v1 custom bundles retain their documented Worker + Recon composition.
+	for _, marker := range []string{"<!-- trace:role-prompts:v1 -->", prompts.RoleMarker} {
+		common := marker + "\nCUSTOM_COMMON"
+		if err := os.WriteFile(path, []byte(common), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, role := range []string{"coordinator", "worker", "recon"} {
+			if err := os.WriteFile(filepath.Join(filepath.Dir(path), role+".md"), []byte("CUSTOM_"+strings.ToUpper(role)), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		bundle, err := loadRuntimePrompts(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := common + "\nCUSTOM_RECON"
+		if marker != prompts.RoleMarker {
+			want = common + "\nCUSTOM_WORKER\nCUSTOM_RECON"
+		}
+		if bundle.recon != want {
+			t.Fatalf("%s: unexpected recon composition %q", marker, bundle.recon)
+		}
+	}
+
 }
 
 func TestRolePromptBundleRejectsPartialConfiguration(t *testing.T) {
@@ -86,7 +114,7 @@ func TestRolePromptBundleRejectsPartialConfiguration(t *testing.T) {
 		}
 	}
 	roles, err := loadRuntimePrompts(path)
-	if err != nil || !strings.Contains(roles.recon, "custom worker {literal}\ncustom recon {literal}") {
+	if err != nil || !strings.HasSuffix(roles.recon, "common {literal}\ncustom recon {literal}") || strings.Contains(roles.recon, "custom worker") {
 		t.Fatalf("literal custom role composition failed: %v", err)
 	}
 }

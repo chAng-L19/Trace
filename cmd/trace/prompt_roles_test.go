@@ -16,7 +16,7 @@ import (
 )
 
 func TestRuntimeAgentUsesConfiguredPromptsForNewWorkers(t *testing.T) {
-	for _, mode := range []string{"roles", "single-file"} {
+	for _, mode := range []string{"roles", "v1-roles", "single-file"} {
 		t.Run(mode, func(t *testing.T) {
 			isolateServiceConfigEnv(t)
 			t.Setenv("TRACE_MAX_ROUNDS", "1")
@@ -43,8 +43,12 @@ func TestRuntimeAgentUsesConfiguredPromptsForNewWorkers(t *testing.T) {
 			dir := t.TempDir()
 			promptPath := filepath.Join(dir, "agent.md")
 			common := "CUSTOM_COMMON\n"
-			if mode == "roles" {
-				common = prompts.RoleMarker + "\n" + common
+			if mode != "single-file" {
+				marker := prompts.RoleMarker
+				if mode == "v1-roles" {
+					marker = "<!-- trace:role-prompts:v1 -->"
+				}
+				common = marker + "\n" + common
 			}
 			if err := os.WriteFile(promptPath, []byte(common), 0600); err != nil {
 				t.Fatal(err)
@@ -111,8 +115,10 @@ func TestRuntimeAgentUsesConfiguredPromptsForNewWorkers(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := common
-				if mode == "roles" {
-					want += "\nCUSTOM_WORKER"
+				if mode != "single-file" {
+					if task == "work" || mode == "v1-roles" {
+						want += "\nCUSTOM_WORKER"
+					}
 					if task == "collect" {
 						want += "\nCUSTOM_RECON"
 					}
@@ -122,7 +128,7 @@ func TestRuntimeAgentUsesConfiguredPromptsForNewWorkers(t *testing.T) {
 				}
 			}
 			missing := promptPath
-			if mode == "roles" {
+			if mode != "single-file" {
 				missing = filepath.Join(dir, "worker.md")
 			}
 			if err := os.Remove(missing); err != nil {

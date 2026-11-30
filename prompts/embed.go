@@ -2,7 +2,7 @@ package prompts
 
 import _ "embed"
 
-const RoleMarker = "<!-- trace:role-prompts:v1 -->"
+const RoleMarker = "<!-- trace:role-prompts:v2 -->"
 
 //go:embed agent.md
 var Common string
