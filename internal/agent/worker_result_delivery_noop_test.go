@@ -21,10 +21,11 @@ func workerReportNoopFixture(t *testing.T, backend string) (*Agent, *Store, stri
 	}
 	publisher, worker := capacityFixtureChild(t, a, id, "work")
 	child, err := store.Update(worker.RunID, func(s *Snapshot) error {
+		s.Run.ReportPolicy = "all"
 		s.Run.SuccessContains = "report-proof"
 		s.Run.RequireVerifiedCompletion = true
 		resultValidationSource(t, s, "proof", "read", "builtin", "report-proof")
-		resultValidationClaim(t, s, Result{Status: "success", Summary: "Source-verified business result; bilingual reports pending.", EvidenceIDs: []string{"proof"}, Answers: []Answer{{Kind: "marker", Value: "report-proof", EvidenceIDs: []string{"proof"}}}})
+		resultValidationClaim(t, s, Result{Status: "success", Summary: "Verified proof", EvidenceIDs: []string{"proof"}, Answers: []Answer{{Kind: "marker", Value: "report-proof", EvidenceIDs: []string{"proof"}}}})
 		if !continueForReport(s) {
 			return fmt.Errorf("fixture did not enter report delivery")
 		}
@@ -77,19 +78,28 @@ func TestWorkerResultDuplicateSkipsParentCommit(t *testing.T) {
 					t.Fatalf("missing first receipt/message: %v", err)
 				}
 				writes = 0
-				for i := 0; i < 4; i++ {
+				attempts := 4
+				if path == "finish-turn" {
+					attempts = 2 // One resolved language, then an unchanged missing language.
+				}
+				for i := 0; i < attempts; i++ {
 					if path == "finish-turn" {
-						// Match a saved report-only assistant response, then use the
-						// existing finish/continue path for each incomplete translation.
+						response := ModelResponse{Content: "English translation remains pending."}
+						if i == 0 {
+							response, err = u7TranslationResponse(ModelRequest{Messages: childBefore.Messages})
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
 						if _, err := store.Update(worker.RunID, func(s *Snapshot) error {
-							s.Messages = append(s.Messages, Message{Role: "assistant", ReportOnly: true, Content: "English translation remains pending.", CreatedAt: time.Now().UTC()})
+							s.Messages = append(s.Messages, Message{Role: "assistant", ReportOnly: true, Content: response.Content, CreatedAt: time.Now().UTC()})
 							return nil
 						}); err != nil {
 							t.Fatal(err)
 						}
-						end, err := publisher.finishPiTurn(context.Background(), worker.RunID, ModelRequest{}, ModelResponse{Content: "English translation remains pending."})
-						if err != nil || end {
-							t.Fatalf("translation did not continue: end=%v err=%v", end, err)
+						end, err := publisher.finishPiTurn(context.Background(), worker.RunID, ModelRequest{Purpose: "report_delivery"}, response)
+						if err != nil || end != (i == 1) {
+							t.Fatalf("report finish step %d: end=%v err=%v", i, end, err)
 						}
 					} else if err := publisher.publishWorkerResult(worker.RunID); err != nil {
 						t.Fatal(err)
@@ -100,10 +110,14 @@ func TestWorkerResultDuplicateSkipsParentCommit(t *testing.T) {
 					}
 				}
 				childAfter, err := store.Load(worker.RunID)
-				if err != nil || workerBusinessSourceHash(&childBefore) != workerBusinessSourceHash(&childAfter) || !reportBusinessReady(&childAfter) || childAfter.Run.Status != StatusRunning || childAfter.Run.Budget != childBefore.Run.Budget || len(childAfter.Actions) != 1 {
+				wantStatus := StatusRunning
+				if path == "finish-turn" {
+					wantStatus = StatusPaused
+				}
+				if err != nil || workerBusinessSourceHash(&childBefore) != workerBusinessSourceHash(&childAfter) || !reportBusinessReady(&childAfter) || childAfter.Run.Status != wantStatus || childAfter.Run.Budget != childBefore.Run.Budget || len(childAfter.Actions) != 1 {
 					t.Fatalf("report continuation changed business/budget or replayed: %v", err)
 				}
-				if path == "finish-turn" && childAfter.Run.EventSeq != childBefore.Run.EventSeq+4 {
+				if path == "finish-turn" && (childAfter.Run.EventSeq != childBefore.Run.EventSeq+2 || childAfter.Run.PauseReason != "report_delivery_no_progress") {
 					t.Fatalf("missing natural report feedback: events=%d/%d", childBefore.Run.EventSeq, childAfter.Run.EventSeq)
 				}
 				other, err := NewStore(store.root)
@@ -177,8 +191,8 @@ func TestWorkerResultDuplicatePiTranslationsSkipParentCommit(t *testing.T) {
 				if len(request.Tools) != 0 || writes != 0 || valueHash(parent) != valueHash(before) {
 					return ModelResponse{}, fmt.Errorf("translation %d exposed tools or rewrote parent: tools=%d writes=%d", calls, len(request.Tools), writes)
 				}
-				if calls <= 4 {
-					return ModelResponse{Content: "English translation remains pending."}, nil
+				if calls > 2 || request.Purpose != "report_delivery" {
+					return ModelResponse{}, fmt.Errorf("unexpected translation call %d: %q", calls, request.Purpose)
 				}
 				return u7TranslationResponse(request)
 			})
@@ -188,7 +202,7 @@ func TestWorkerResultDuplicatePiTranslationsSkipParentCommit(t *testing.T) {
 			// fixture owns no background lease/settlement goroutine, so only
 			// publishWorkerResult can write the parent during these turns.
 			child, err := publisher.Run(ctx, worker.RunID)
-			if err != nil || calls != 5 || writes != 0 || child.Run.Status != StatusCompleted || child.Result.Status != "success" || reportDeliveryPending(&child) || len(child.Actions) != 1 || !publisher.reportFilesComplete(&child) {
+			if err != nil || calls != 2 || writes != 0 || child.Run.Status != StatusCompleted || child.Result.Status != "success" || reportDeliveryPending(&child) || len(child.Actions) != 1 || !publisher.reportFilesComplete(&child) {
 				t.Fatalf("natural pi report continuation: calls=%d writes=%d run=%+v result=%+v err=%v", calls, writes, child.Run, child.Result, err)
 			}
 			after := workerReportNoopRaw(t, store, id)

@@ -45,9 +45,9 @@ assert.equal(graph.nodes.filter(n=>n.kind==='observation').length,0,'child refs 
 assert.ok(graph.edges.some(e=>e.from==='task:active'&&e.relation==='子结算报告'));
 assert.match(renderExplorationDetail({...snap,child_reports:[report]},graph.nodes.find(n=>n.kind==='child_report').id),/读取固定版本源报告/);
 const preview=explorationPreview({...snap,child_reports:[report,report,{...report,visit:2,source_hash:'def'}]});
-assert.equal((preview.match(/class="child_report"/g)||[]).length,2,'distinct visits expand distinct report nodes');
+assert.equal((preview.match(/class="child_report"/g)||[]).length,0,'distinct visit receipts remain available in details');
 assert.equal((preview.match(/class="source"/g)||[]).length,0,'fixed sources remain in receipt details instead of the default mainline');
-assert.match(preview,/<title>子结算报告<\/title>/);
+assert.doesNotMatch(preview,/<title>子结算报告<\/title>/);
 assert.doesNotMatch(preview,/<title>固定来源指针<\/title>/);
 assert.doesNotMatch(preview,/class="observation"/,'child receipts never become parent execution proof');
 assert.doesNotMatch(explorationPreview({run:snap.run}),/class="intent"|class="child_report"/,'empty plans do not invent work');
@@ -76,7 +76,8 @@ assert.match(explorationPreview({...revisions,totals:{child_reports:0}}),/累计
 const busy={...snap,plan:{tasks:[...Array.from({length:12},(_,i)=>({id:'old-'+i,goal:'最近完成方向 '+i,status:'completed'})),{id:'running-now',goal:'当前活动方向',status:'running'},{id:'blocked-now',goal:'能力阻塞方向',status:'blocked_capability'}]},child_reports:Array.from({length:12},(_,i)=>({...report,task_id:'old-'+i,source_hash:'old-'+i}))};
 const busyPreview=explorationPreview(busy);
 assert.match(busyPreview,/task:running-now/);assert.match(busyPreview,/task:blocked-now/);
-assert.match(busyPreview,/省略 6 个方向/);
+assert.match(busyPreview,/简图显示 2 个当前方向；省略 12 个方向/);
+assert.doesNotMatch(busyPreview,/data-id="task:old-/,'settled directions do not consume current task slots');
 }
 let top=100,offset=10,writes=0;
 const node={dataset:{messageId:'m1'},getBoundingClientRect:()=>({top:offset,bottom:offset+60})};

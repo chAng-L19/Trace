@@ -1,13 +1,17 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -36,6 +40,9 @@ type ReportArchive struct {
 	Attachments        []ReportAttachment `json:"attachments,omitempty"`
 	CreatedAt          time.Time          `json:"created_at"`
 	SourceStatus       string             `json:"source_status,omitempty"`
+
+	// Optional byte ranges in the unmasked render; absent for historical receipts.
+	MaskSpans map[string][][2]int `json:"mask_spans,omitempty"`
 }
 
 // ReportAttachment pins an original artifact to the evidence cited by this version.
@@ -180,6 +187,7 @@ func projectedReportCandidates(s *Snapshot, format int) []reportCandidate {
 			c.source.Children = ChildReportReceipts(*s, 0)
 			for i := range c.source.Children {
 				c.source.Children[i].ReportFiles = nil
+				c.source.Children[i].ReportMask = nil
 				c.source.Children[i].ReportPath = ""
 			}
 			c.source.RootContract = s.RootContract
@@ -197,6 +205,14 @@ func projectedReportCandidates(s *Snapshot, format int) []reportCandidate {
 		c := &out[i]
 		if c.text == nil || c.text.SourceDigest != "" {
 			continue
+		}
+		if format == 1 && c.source.Kind == "final" {
+			if pin := finalBusinessReportPin(s, c.text); pin != nil && pin.SourceDigest != "" {
+				copy := *c.text
+				copy.SourceDigest = pin.SourceDigest
+				c.text = &copy
+				continue
+			}
 		}
 		body, _ := c.bodies()
 		for _, archived := range s.Reports {
@@ -328,12 +344,40 @@ func renderArchivedReport(c reportCandidate, r ReportArchive, language, body str
 }
 
 func (store *Store) archiveReports(s *Snapshot) error {
+	return store.archiveReportVersions(s, true)
+}
+
+// Reconciliation triggered by a source read may archive a changed source, but
+// only an explicit write should also restore missing files on unchanged receipts.
+func (store *Store) archiveReportVersions(s *Snapshot, repairMissing bool) error {
 	if s.Run.Deleted {
 		return nil
 	}
 	archiveConclusionChains(s)
+	if repairMissing {
+		pinFinalBusinessReport(s)
+	}
 	applyReportTranslations(s)
-	for _, c := range reportCandidates(s) {
+	// Resolve once, only when issuing new files and before the first CAS write.
+	archiveSpellings := sync.OnceValues(func() ([]string, error) {
+		values, err := historicalReportSecrets(s, nil)
+		if err != nil && s.pendingFieldMasks != nil {
+			// SubmitFinding is still under the Store write lock. Its pre-image
+			// is available for this save only; authenticate it against these
+			// same receipts rather than persisting the replaced fields.
+			before, readErr := store.loadRawLocked(s.Run.ID)
+			if readErr != nil {
+				return nil, readErr
+			}
+			before.Reports = s.Reports
+			values, err = historicalReportSecrets(&before, nil)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return secretSpellings(append(values, (&Agent{store: store}).contextSecrets()...)), nil
+	})
+	for _, c := range deliveryReportCandidates(s) {
 		body, missing := c.bodies()
 		digest, document := c.digest(), valueHash(body)
 		version, exists := 1, false
@@ -342,9 +386,25 @@ func (store *Store) archiveReports(s *Snapshot) error {
 				continue
 			}
 			version = max(version, old.Version+1)
-			if old.FormatVersion == 1 && old.SourceDigest == digest && old.DocumentDigest == document ||
-				old.FormatVersion == 0 && c.legacy.matchesDocument(old) {
-				exists = true
+			matched := &c
+			if old.FormatVersion == 0 && c.format != 0 {
+				matched = c.legacy
+				if !matched.matchesDocument(old) {
+					continue
+				}
+			} else if old.FormatVersion != c.format || old.SourceDigest != digest || old.DocumentDigest != document {
+				continue
+			}
+			exists = true
+			// Common save path: intact receipts need neither rendering nor CAS writes.
+			if repairMissing && len(reportFiles(s, old.Files)) != len(old.Files) && matched.matchesDocument(old) {
+				if old.Kind == "final" && len(s.ChildReports) != 0 && changedChildReportSource(store.childReportsFromLocked(*s, 0)) {
+					continue
+				}
+				pinnedBody, _ := matched.bodies()
+				if _, err := store.receiptFiles(context.Background(), *matched, old, pinnedBody, true); err != nil {
+					return err
+				}
 			}
 		}
 		if exists {
@@ -355,8 +415,38 @@ func (store *Store) archiveReports(s *Snapshot) error {
 			r.TranslationStatus = "translation_missing"
 		}
 		r.ID = "report-" + valueHash([]string{r.Kind, r.SubjectID, digest, document})[:24]
+		// A damaged receipt still owns its fixed ID. Do not publish a second
+		// version behind the same pinned download URL.
+		if slices.ContainsFunc(s.Reports, func(old ReportArchive) bool { return old.ID == r.ID }) {
+			continue
+		}
+		fields := reportFields(c, body)
+		spellings, err := archiveSpellings()
+		if err != nil {
+			// Do not issue a new CAS view, or roll back a delivery pause, when
+			// a historical omission cannot be authenticated.
+			continue
+		}
+		for _, field := range fields {
+			if spans := reportMask(field, spellings, reportCandidate{}, ReportArchive{}); len(spans) > 0 {
+				if r.MaskSpans == nil {
+					r.MaskSpans = make(map[string][][2]int)
+				}
+				r.MaskSpans[reportFieldKey(field)] = spans
+			}
+		}
 		for _, localized := range []struct{ language, body string }{{"zh-CN", body.ZhCN}, {"en", body.En}} {
-			content := renderArchivedReport(c, r, localized.language, localized.body)
+			content, ok := renderReportProjection(c, r, localized.language, localized.body)
+			if !ok {
+				return fmt.Errorf("invalid new report field ranges")
+			}
+			if spans := reportMask(content, spellings, c, r); len(spans) != 0 {
+				if r.MaskSpans == nil {
+					r.MaskSpans = make(map[string][][2]int)
+				}
+				r.MaskSpans[localized.language] = spans
+				content, _ = applyReportMask(content, spans)
+			}
 			ref, err := store.PutArtifact("report", []byte(content))
 			if err != nil {
 				return fmt.Errorf("archive report: %w", err)
@@ -370,6 +460,165 @@ func (store *Store) archiveReports(s *Snapshot) error {
 	return nil
 }
 
+// ReportFilesComplete checks required saved bodies, receipts and CAS bytes without
+// repairing them. Pass the full snapshot, not a display view with filtered Files.
+func (store *Store) ReportFilesComplete(s *Snapshot) bool {
+	complete, _ := store.deliveryFiles(context.Background(), s, false)
+	return complete
+}
+
+// RepairReportFiles restores missing CAS objects only. The fixed receipts and
+// saved Run are never written. A false result leaves delivery pending.
+func (store *Store) RepairReportFiles(id string) (bool, error) {
+	return store.repairReportFiles(context.Background(), id)
+}
+
+func (store *Store) repairReportFiles(ctx context.Context, id string) (bool, error) {
+	unlock, err := store.acquireStoreLock()
+	if err != nil {
+		return false, err
+	}
+	defer unlock()
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	s, err := store.loadRawLocked(id)
+	if err != nil {
+		return false, err
+	}
+	if s.Run.Deleted {
+		return false, os.ErrNotExist
+	}
+	// Keep the saved prose and subject. Revalidate evidence and rehydrate the
+	// transient delegated refs without reconciling or saving any source Run.
+	for i := range s.Evidence {
+		s.Evidence[i].Verification = verifyEvidence(&s, &s.Evidence[i])
+	}
+	s.delegatedAcceptance = collectDelegatedAcceptance(&s, func(childID string) *Snapshot {
+		child, err := store.verifySourceLocked(childID, map[string]bool{id: true}, readSourceOnly)
+		if err != nil {
+			return nil
+		}
+		return &child
+	})
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	return store.deliveryFiles(ctx, &s, true)
+}
+
+func (store *Store) deliveryFiles(ctx context.Context, s *Snapshot, repair bool) (bool, error) {
+	if s.Run.Deleted {
+		return false, nil
+	}
+	if len(s.Reports) == 0 && !needsReportDelivery(s) {
+		return true, nil
+	}
+	children := s.ChildReports
+	if repair && len(children) != 0 {
+		// Live availability gates final delivery; the render still uses the
+		// original child receipts, not display fields from the live projection.
+		children = store.childReportsFromLocked(*s, 0)
+	}
+	candidates := deliveryReportCandidates(s)
+	if len(candidates) == 0 {
+		// No requested documents is complete; a receipt whose saved subject
+		// disappeared is not evidence that its missing file was repaired.
+		return len(s.Reports) == 0, nil
+	}
+	complete := true
+	for _, c := range candidates {
+		if c.source.Kind == "final" && changedChildReportSource(children) {
+			complete = false
+			continue
+		}
+		body, missing := c.bodies()
+		found := false
+		for _, r := range s.Reports {
+			if !c.matchesDocument(r) {
+				continue
+			}
+			ok, err := store.receiptFiles(ctx, c, r, body, repair)
+			if err != nil {
+				return false, fmt.Errorf("report %s pending: %w", r.ID, err)
+			}
+			if ok && r.TranslationStatus == "complete" && len(r.MissingLanguages)+len(r.MissingAttachments) == 0 {
+				found = true
+				break
+			}
+		}
+		if !found || len(missing) != 0 || len(c.missingImages(body)) != 0 {
+			if !repair {
+				return false, nil
+			}
+			complete = false
+		}
+	}
+	return complete, nil
+}
+
+// Validate both pins and every existing object before publishing either missing
+// language. A corrupt existing object is not a missing object.
+func (store *Store) receiptFiles(ctx context.Context, c reportCandidate, r ReportArchive, body ReportText, repair bool) (bool, error) {
+	if len(r.Files) != 2 || (len(r.Attachments) != 0 || len(c.source.Attachments) != 0) && valueHash(r.Attachments) != valueHash(c.source.Attachments) {
+		return false, nil
+	}
+	var missing []string
+	for _, localized := range []struct{ language, body string }{{"zh-CN", body.ZhCN}, {"en", body.En}} {
+		i := slices.IndexFunc(r.Files, func(ref ArtifactRef) bool {
+			return strings.HasSuffix(ref.Name, "."+localized.language+".md")
+		})
+		if i < 0 {
+			return false, nil
+		}
+		ref := r.Files[i]
+		content, ok := renderReportProjection(c, r, localized.language, localized.body)
+		if !ok {
+			return false, nil
+		}
+		content, valid := applyReportMask(content, r.MaskSpans[localized.language])
+		if !valid || ref.Bytes != int64(len(content)) || ref.Hash != promptHash(content) {
+			return false, nil
+		}
+		info, err := os.Lstat(filepath.Join(store.root, "artifacts", ref.Hash))
+		if os.IsNotExist(err) {
+			if !repair {
+				return false, nil
+			}
+			missing = append(missing, content)
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !info.Mode().IsRegular() || info.Size() != ref.Bytes {
+			return false, nil
+		}
+		file, err := store.OpenArtifact(ref.Hash)
+		if err != nil {
+			var pathErr *fs.PathError
+			if errors.As(err, &pathErr) {
+				return false, err
+			}
+			// With a validated hash and regular file, OpenArtifact's digest
+			// rejection is pending delivery, not a reason to roll back a Run save.
+			return false, nil
+		}
+		if err := file.Close(); err != nil {
+			return false, err
+		}
+	}
+	for _, content := range missing {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if _, err := store.PutArtifact("report", []byte(content)); err != nil {
+			return false, fmt.Errorf("restore report %s: %w", r.ID, err)
+		}
+	}
+	return true, nil
+}
+
 // File availability is a view, not a change to the saved receipt. OpenArtifact
 // checks the selected digest at download time.
 func reportFiles(s *Snapshot, files []ArtifactRef) []ArtifactRef {
@@ -381,6 +630,23 @@ func reportFiles(s *Snapshot, files []ArtifactRef) []ArtifactRef {
 		info, err := fs.Stat(dir, "artifacts/"+ref.Hash)
 		return err != nil || !info.Mode().IsRegular()
 	})
+}
+
+func changedChildReportSource(children []ChildReport) bool {
+	// The archive pins child receipts, not their live availability. A newer
+	// settlement supersedes an early receipt from the same child visit.
+	seen := map[string]bool{}
+	for i := len(children) - 1; i >= 0; i-- {
+		child := children[i]
+		if !child.Current || seen[child.SourceRunID] {
+			continue
+		}
+		seen[child.SourceRunID] = true
+		if child.SourceStatus == "changed" || child.SourceStatus == "unavailable" {
+			return true
+		}
+	}
+	return false
 }
 
 // A view may mark a version changed, but never rewrites its archived bytes.
@@ -397,19 +663,8 @@ func ReportReceipts(s Snapshot) []ReportArchive {
 		}
 		current[c.source.Kind+"/"+c.source.SubjectID] = digests
 	}
-	// The archive pins child receipts, not their live availability. A newer
-	// settlement supersedes an early receipt from the same child visit.
-	seen := map[string]bool{}
-	for i := len(s.ChildReports) - 1; i >= 0; i-- {
-		child := s.ChildReports[i]
-		if !child.Current || seen[child.SourceRunID] {
-			continue
-		}
-		seen[child.SourceRunID] = true
-		if child.SourceStatus == "changed" || child.SourceStatus == "unavailable" {
-			delete(current, "final/result")
-			break
-		}
+	if changedChildReportSource(s.ChildReports) {
+		delete(current, "final/result")
 	}
 	for i := range out {
 		out[i].Files = reportFiles(&s, out[i].Files)

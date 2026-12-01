@@ -6,8 +6,8 @@ import (
 	"strings"
 )
 
-// A nil selection preserves the complete directory for small registries. A
-// non-nil selection projects only its currently registered external schemas.
+// A nil selection preserves auto delivery of small external directories.
+// Non-core builtins use the same selection as external tools.
 type ToolSelection struct {
 	IDs        []string          `json:"ids"`
 	MCPServers map[string]string `json:"mcp_servers,omitempty"` // Selected registration ID -> owning server.
@@ -57,8 +57,38 @@ type ToolSearchResult struct {
 }
 
 func externalTool(t RegisteredTool) bool { return t.Adapter == "mcp" || t.Adapter == "local" }
+
+// Schema selection never grants execution admission.
+func selectableTool(t RegisteredTool) bool { return t.Adapter == "builtin" || externalTool(t) }
+
+func coreTool(t RegisteredTool) bool {
+	if t.Adapter != "builtin" {
+		return t.Adapter == "exec"
+	}
+	switch t.Definition.Function.Name {
+	case "tool_search", "tool_select", "session_read", "artifact_read", "read", "edit", "write", "verification_status", "read_skill":
+		return true
+	}
+	return false
+}
+
+func stageTools(s *Snapshot) []string {
+	var ids []string
+	if s.Run.Responsibility == ResponsibilityCoordinator || len(s.Plan.Tasks) > 0 {
+		ids = append(ids, "plan", "worker_dispatch", "worker_wait", "worker_message")
+	}
+	if s.WorkerContext != nil {
+		ids = append(ids, "worker_message", "worker_yield")
+		ids = append(ids, s.WorkerContext.RequiredToolIDs...)
+	}
+	if len(s.Requirements) > 0 {
+		ids = append(ids, "evidence_check")
+	}
+	return ids
+}
+
 func toolMatch(t RegisteredTool) ToolMatch {
-	return ToolMatch{ID: t.Definition.Function.Name, Description: t.Definition.Function.Description, Adapter: t.Adapter, Server: t.ServerName, RemoteName: t.RemoteName, RemoteMethod: t.RemoteMethod, LocalName: t.LocalName}
+	return ToolMatch{ID: t.Definition.Function.Name, Description: chainSearchPreview(t.Definition.Function.Description, 180), Adapter: t.Adapter, Server: t.ServerName, RemoteName: t.RemoteName, RemoteMethod: t.RemoteMethod, LocalName: t.LocalName}
 }
 
 func (a *Agent) SearchTools(query string, offset, limit int) (ToolSearchResult, error) {
@@ -69,9 +99,10 @@ func (a *Agent) SearchTools(query string, offset, limit int) (ToolSearchResult, 
 		limit = 10
 	}
 	var matches []ToolMatch
+	total := 0
 	terms := strings.Fields(strings.ToLower(query))
 	for _, t := range a.registry.Tools() {
-		if !externalTool(t) {
+		if !selectableTool(t) {
 			continue
 		}
 		haystack := strings.ToLower(t.Definition.Function.Name + " " + t.Definition.Function.Description + " " + t.RemoteName + " " + t.LocalName + " " + t.ServerName)
@@ -83,35 +114,40 @@ func (a *Agent) SearchTools(query string, offset, limit int) (ToolSearchResult, 
 			}
 		}
 		if matched {
-			matches = append(matches, toolMatch(t))
+			if total >= offset && len(matches) < limit {
+				matches = append(matches, toolMatch(t))
+			}
+			total++
 		}
 	}
-	start := min(offset, len(matches))
-	end := min(start+limit, len(matches))
-	return ToolSearchResult{Tools: matches[start:end], Total: len(matches), NextOffset: end}, nil
+	return ToolSearchResult{Tools: matches, Total: total, NextOffset: min(offset, total) + len(matches)}, nil
 }
 
-func (a *Agent) selectedDefinitions(selection *ToolSelection) ([]ToolDefinition, error) {
-	if selection == nil {
-		return a.registry.Definitions(), nil
-	}
+func (a *Agent) selectedDefinitions(selection *ToolSelection, stage ...string) ([]ToolDefinition, error) {
 	selected := map[string]bool{}
-	for _, id := range selection.IDs {
-		if _, ok := a.registry.Lookup(id); !ok && !a.registry.disabledSelection(selection, id) {
-			return nil, fmt.Errorf("selected tool is no longer registered: %s", id)
+	for _, id := range stage {
+		if t, ok := a.registry.Lookup(id); ok && t.Adapter == "builtin" {
+			selected[id] = true
 		}
-		selected[id] = true
+	}
+	if selection != nil {
+		for _, id := range selection.IDs {
+			if _, ok := a.registry.Lookup(id); !ok && !a.registry.disabledSelection(selection, id) {
+				return nil, fmt.Errorf("selected tool is no longer registered: %s", id)
+			}
+			selected[id] = true
+		}
 	}
 	var result []ToolDefinition
 	for _, t := range a.registry.Tools() {
-		if !externalTool(t) || selected[t.Definition.Function.Name] {
+		if coreTool(t) || selected[t.Definition.Function.Name] || selection == nil && externalTool(t) {
 			result = append(result, t.Definition)
 		}
 	}
 	return result, nil
 }
 
-const deferredToolHint = "\n\nExternal tool schemas are loaded on demand. The complete tool directory remains available via tool_search (empty query lists every tool, with pagination). Search names/descriptions, then call tool_select with stable IDs; full schemas appear in your next request. Selection persists across resume and can be replaced. Do not guess tool IDs.\n"
+const deferredToolHint = "\n\nTool schemas are loaded on demand. tool_search pages the directory; tool_select adds stable IDs for the next request, subject to runtime admission.\n"
 
 func (a *Agent) modelTools(s *Snapshot, catalog string, runtime ...string) ([]ToolDefinition, string, error) {
 	switch s.Run.ToolSchema.Mode {
@@ -128,12 +164,15 @@ func (a *Agent) modelTools(s *Snapshot, catalog string, runtime ...string) ([]To
 		return nil, "", err
 	}
 	if s.Run.ToolSelection == nil {
-		all := a.runToolDefinitions(s.Run, a.registry.Definitions())
+		visible, _ := a.selectedDefinitions(nil, stageTools(s)...)
+		all := a.runToolDefinitions(s.Run, visible)
+		// Auto exposes discovery through the tool definitions themselves. Only
+		// add the directory notice when projecting an explicit/deferred selection.
 		fixed := appendContextHistory(s, contextPrefix(s, contextSystem(s, catalog)), []Message{{Role: "user", Content: s.Run.Goal}}, runtime)
 		if EstimateContextTokens(fixed, all) <= contextInputLimit(c) {
 			return all, "", nil
 		}
-		core, _ := a.selectedDefinitions(&ToolSelection{})
+		core, _ := a.selectedDefinitions(&ToolSelection{}, stageTools(s)...)
 		core = a.runToolDefinitions(s.Run, core)
 		if len(core) == len(all) {
 			return all, "", nil
@@ -141,9 +180,9 @@ func (a *Agent) modelTools(s *Snapshot, catalog string, runtime ...string) ([]To
 		// A schema-only overflow defers the entire external directory. No guessed
 		// relevance filter can hide an otherwise available capability.
 		s.Run.ToolSelection = &ToolSelection{IDs: []string{}}
-		addEvent(s, "tool_directory_deferred", "外部工具 schema 按需加载，完整目录保留", map[string]int{"registered": len(all)})
+		addEvent(s, "tool_directory_deferred", "外部工具 schema 按需加载，完整目录保留", map[string]int{"auto_projected": len(all), "base": len(core)})
 	}
-	definitions, err := a.selectedDefinitions(s.Run.ToolSelection)
+	definitions, err := a.selectedDefinitions(s.Run.ToolSelection, stageTools(s)...)
 	return a.runToolDefinitions(s.Run, definitions), deferredToolHint, err
 }
 
@@ -159,9 +198,19 @@ func (a *Agent) SelectTools(id string, ids []string, replace bool) (Snapshot, er
 	}
 	return a.store.Update(id, func(s *Snapshot) error {
 		selected := map[string]bool{}
-		if !replace && s.Run.ToolSelection != nil {
-			for _, id := range s.Run.ToolSelection.IDs {
-				selected[id] = true
+		if !replace {
+			if current := s.Run.ToolSelection; current != nil {
+				for _, id := range current.IDs {
+					selected[id] = true
+				}
+			} else if mode := s.Run.ToolSchema.Mode; mode == "" || mode == "auto" {
+				// Nil means auto-visible externals, not an explicitly empty selection.
+				// Core and stage tools still come from the next request's projection.
+				for id, tool := range a.registry.tools {
+					if externalTool(tool) && a.registry.permitsRunTool(s.Run, id, tool.Adapter) {
+						selected[id] = true
+					}
+				}
 			}
 		}
 		for _, id := range ids {
@@ -171,8 +220,8 @@ func (a *Agent) SelectTools(id string, ids []string, replace bool) (Snapshot, er
 				continue
 			}
 			t, ok := a.registry.Lookup(id)
-			if !ok || !externalTool(t) {
-				return fmt.Errorf("unknown external tool ID: %s", id)
+			if !ok || !selectableTool(t) {
+				return fmt.Errorf("unknown selectable tool ID: %s", id)
 			}
 			selected[id] = true
 		}
@@ -182,7 +231,7 @@ func (a *Agent) SelectTools(id string, ids []string, replace bool) (Snapshot, er
 		}
 		sort.Strings(nextIDs)
 		next := a.registry.selection(nextIDs, s.Run.ToolSelection)
-		definitions, err := a.selectedDefinitions(next)
+		definitions, err := a.selectedDefinitions(next, stageTools(s)...)
 		if err != nil {
 			return err
 		}
@@ -194,7 +243,9 @@ func (a *Agent) SelectTools(id string, ids []string, replace bool) (Snapshot, er
 		planner, _ := plannerContextFrom(s)
 		runtime := planner + verificationContext(s) + contextLedgerContext(s, inherited) + a.stageModelContext() + a.reconContext(s)
 		fixed := appendContextHistory(s, contextPrefix(s, contextSystem(s, a.skillCatalog()+deferredToolHint)), []Message{{Role: "user", Content: s.Run.Goal}}, []string{runtime})
-		if EstimateContextTokens(fixed, a.runToolDefinitions(s.Run, definitions)) > contextInputLimit(c) {
+		projectedRun := s.Run
+		projectedRun.ToolSelection = next
+		if EstimateContextTokens(fixed, a.runToolDefinitions(projectedRun, definitions)) > contextInputLimit(c) {
 			return fmt.Errorf("selected schemas exceed context budget; select fewer tools")
 		}
 		s.Run.ToolSelection = next

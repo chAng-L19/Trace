@@ -60,6 +60,9 @@ func TestMediaMultiSourceStoreReopenHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.SelectTools(initial.Run.ID, []string{"artifact_register"}, true); err != nil {
+		t.Fatal(err)
+	}
 	snap, err := a.Run(context.Background(), initial.Run.ID)
 	if err != nil {
 		t.Fatal(err)

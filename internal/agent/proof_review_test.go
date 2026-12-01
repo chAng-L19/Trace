@@ -10,7 +10,7 @@ import (
 
 func reviewProofFixture(t *testing.T) (*Agent, *Store, string, Snapshot) {
 	t.Helper()
-	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "origin", Name: "external", Arguments: `{}`}))
+	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "origin", Name: "exec", Arguments: `{}`}))
 	id := createTestRun(t, a)
 	waitTestRun(t, a, id)
 	s, err := a.executeCommand(context.Background(), id, "origin", []string{"sh", "-c", "printf 'observed-marker'"})
@@ -93,14 +93,14 @@ func TestProofReviewRejectsEditedReviewOutputs(t *testing.T) {
 }
 
 func TestProofReviewCleanupInvalidatedByLaterExecution(t *testing.T) {
-	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "probe", Name: "external", Arguments: `{"probe":"clean"}`}, ToolCall{ID: "mutate", Name: "external", Arguments: `{"operation":"dirty"}`}))
+	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "probe", Name: "exec", Arguments: `{"command":"printf clean"}`}, ToolCall{ID: "mutate", Name: "exec", Arguments: `{"command":"printf dirty"}`}))
 	id := createTestRun(t, a)
-	r := VerificationRequirement{ID: "cleanup", Description: "environment is clean after all work", Category: "cleanup", ToolID: "external", ArgumentsHash: promptHash(`{"probe":"clean"}`), Predicate: EvidencePredicate{Kind: "equals", Value: "clean"}}
+	r := VerificationRequirement{ID: "cleanup", Description: "environment is clean after all work", Category: "cleanup", ToolID: "exec", ArgumentsHash: promptHash(`{"command":"printf clean"}`), Predicate: EvidencePredicate{Kind: "equals", Value: "clean"}}
 	if _, err := a.SetVerificationRequirements(id, []VerificationRequirement{r}); err != nil {
 		t.Fatal(err)
 	}
 	waitTestRun(t, a, id)
-	s, err := a.executeCommand(context.Background(), id, "probe", []string{"sh", "-c", "printf clean"})
+	s, err := a.executeCommand(context.Background(), id, "probe", execShellArgv("printf clean"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func TestProofReviewCleanupInvalidatedByLaterExecution(t *testing.T) {
 	if s.Result.CleanupStatus != "completed" {
 		t.Fatal("baseline cleanup probe did not pass")
 	}
-	if _, err = a.executeCommand(context.Background(), id, "mutate", []string{"sh", "-c", "printf dirty"}); err != nil {
+	if _, err = a.executeCommand(context.Background(), id, "mutate", execShellArgv("printf dirty")); err != nil {
 		t.Fatal(err)
 	}
 	s, err = store.Load(id)
@@ -147,7 +147,7 @@ func TestProofReviewBranchPreservesRequirements(t *testing.T) {
 func TestProofReviewRetestMustStartAfterFindingRevision(t *testing.T) {
 	a, _, id, s := reviewProofFixture(t)
 	f := reviewProofFinding(s)
-	a.provider = manualProvider(ToolCall{ID: "already-started", Name: "external", Arguments: `{}`})
+	a.provider = manualProvider(ToolCall{ID: "already-started", Name: "exec", Arguments: `{}`})
 	waitTestRun(t, a, id)
 	entered, release := make(chan struct{}), make(chan struct{})
 	done := make(chan error, 1)

@@ -143,7 +143,7 @@ func TestP2LedgerIgnoresSummaryAndFailedEdits(t *testing.T) {
 	if err := json.Unmarshal(raw, &restored); err != nil {
 		t.Fatal(err)
 	}
-	if got := contextLedgerContext(&restored, ContextLedger{}); got != before || !strings.Contains(got, "required") || strings.Contains(got, "imaginary.go") || strings.Contains(got, "failed.go") {
+	if got := contextLedgerContext(&restored, ContextLedger{}); got != before || strings.Contains(got, `"unmet_requirements"`) || !strings.Contains(verificationContext(&restored), `"required"`) || strings.Contains(got, "imaginary.go") || strings.Contains(got, "failed.go") {
 		t.Fatal("compression/restoration changed deterministic ledger")
 	}
 }

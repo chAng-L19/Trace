@@ -133,7 +133,7 @@ def main(image, report_path, source=None, binary=None):
             (root / "bin").mkdir()
             (root / "state").mkdir(mode=0o777)
             (root / "state").chmod(0o777)
-            curl = root / "bin/curl"
+            curl = root / "bin/curl-cffi"
             curl.write_text(r"""#!/bin/bash
 set -euo pipefail
 printf 'call\n' >> /fixture/health-calls
@@ -162,7 +162,7 @@ esac
             # Exercise the shipped CLI, bypassing the private-URL fixture below.
             # A 503 with an ok body must fail; a 302 must not be followed.
             health_command = (
-                'set -o pipefail; status=$(/usr/local/bin/curl get "$1" --body --timeout 10 --no-follow | '
+                'set -o pipefail; status=$(/usr/local/bin/curl-cffi get "$1" --body --timeout 10 --no-follow | '
                 'python3 -c \'import json,sys; print(json.load(sys.stdin).get("status", ""))\') || exit 1; '
                 '[[ "$status" == ok ]]'
             )

@@ -77,6 +77,15 @@ func createTestRun(t *testing.T, a *Agent) string {
 	}
 	if _, err := a.store.Update(snap.Run.ID, func(s *Snapshot) error {
 		s.Run.Responsibility = ""
+		// These execution fixtures script tool calls instead of discovering them.
+		// Pin their capabilities explicitly; product selection tests use Create.
+		var ids []string
+		for _, tool := range a.registry.Tools() {
+			if selectableTool(tool) {
+				ids = append(ids, tool.Definition.Function.Name)
+			}
+		}
+		s.Run.ToolSelection = a.registry.selection(ids, nil)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -233,21 +242,21 @@ func TestPreparedPromptResourceAndReceiptLimits(t *testing.T) {
 		t.Fatal("missing system prompt in prepared request")
 	}
 	for _, rule := range []string{
-		"From the first turn, the root Run only", "If dispatch is blocked, report the cause; the root never takes over execution",
+		"Handle simple work directly", "never duplicate an active owner",
 		"concurrency ceiling, not a dispatch target", "first nonempty root plan, specify `capacity`",
 		"external acceptance when the original goal requires it", "Local results need no external receipt",
-		"cleanup proves neither delivery nor acceptance", "Do not add independent Worker solving time/token budgets or deadlines",
+		"cleanup proves neither delivery nor acceptance", "estimates and per-call timeouts are not deadlines",
 		"Uncertain stays unknown", "no Astra for simple work",
 		"every successful stdout it cites", "zero tools", "source_digest",
-		"<child_run_id>/<evidence_id>", "registered, settled Worker sources listed by verification_status",
+		"<child_run_id>/<evidence_id>", "registered, settled Worker observations listed by verification_status",
 	} {
 		if !strings.Contains(req.Messages[0].Content, rule) {
 			t.Errorf("prepared system prompt missing rule: %q", rule)
 		}
 	}
-	for _, obsolete := range []string{"Simple work without delegated tasks can execute directly", "Execute simple tasks directly", "Cross-Run sources are not local acceptance evidence"} {
+	for _, obsolete := range []string{"the root never takes over execution", "including simple tasks", "Cross-Run sources are not local acceptance evidence"} {
 		if strings.Contains(req.Messages[0].Content, obsolete) {
-			t.Errorf("prepared prompt retains direct root execution: %q", obsolete)
+			t.Errorf("prepared prompt retains an obsolete restriction: %q", obsolete)
 		}
 	}
 }
@@ -269,15 +278,23 @@ func TestCanonicalPromptAndHistoricalSnapshot(t *testing.T) {
 	os.WriteFile(path, []byte("old runtime prompt"), 0600)
 	s, _ := NewStore(filepath.Join(root, "state"))
 	a, _ := New(s, MockProvider{}, path)
-	id := createTestRun(t, a)
-	os.WriteFile(path, []byte("new runtime prompt"), 0600)
-	a, _ = New(s, MockProvider{}, path)
-	snap, err := a.Run(context.Background(), id)
+	start, err := a.Create("verify saved prompt on reopen")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if snap.Requests[0].Messages[0].Content != "old runtime prompt"+runtimeDataHint {
-		t.Fatal("historical prompt changed")
+	if err := os.WriteFile(path, []byte("new runtime prompt"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a, err = New(s, MockProvider{}, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := a.Run(context.Background(), start.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Prompt != "old runtime prompt" || snap.Run.PromptHash != promptHash("old runtime prompt") || snap.Requests[0].PromptHash != snap.Run.PromptHash || snap.Requests[0].Messages[0].Content != "old runtime prompt"+runtimeDataHint {
+		t.Fatal("historical prompt or hash changed")
 	}
 	if strings.Contains(snap.Prompt, "Trace 项目 Agent 约定") {
 		t.Fatal("maintainer prompt entered request")

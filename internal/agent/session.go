@@ -22,6 +22,15 @@ type QueuedMessage struct {
 
 func (q QueuedMessage) Pending() bool { return q.ConsumedAt.IsZero() && q.CancelledAt.IsZero() }
 
+func (s Snapshot) HasPendingInput() bool {
+	for _, q := range s.Mailbox {
+		if q.Pending() {
+			return true
+		}
+	}
+	return false
+}
+
 func assignMessageIDs(s *Snapshot) {
 	parent := ""
 	for i := range s.Messages {
@@ -115,6 +124,26 @@ func (a *Agent) QueueMessageOperation(id, kind, operationID, content string, att
 	return snap, receipt, created, err
 }
 
+func idleMailboxTurn(s *Snapshot) bool {
+	if len(s.Requests) == 0 || len(s.Messages) > 0 && s.Messages[len(s.Messages)-1].Role == "assistant" {
+		return true
+	}
+	if !s.HasPendingInput() {
+		return false
+	}
+	// Child-report waiting can leave a runtime user message last. A durable
+	// completion since the last request still makes this a fresh operator turn.
+	for i := len(s.Events) - 1; i >= 0; i-- {
+		switch s.Events[i].Type {
+		case "run_completed":
+			return true
+		case "model_request":
+			return false
+		}
+	}
+	return false
+}
+
 func consumeMailbox(s *Snapshot, kind string) bool {
 	consumed := false
 	for i := range s.Mailbox {
@@ -173,6 +202,7 @@ func (a *Agent) Branch(id, messageID string) (Snapshot, error) {
 		if s.Run.Responsibility != "" {
 			s.Run.Responsibility = ResponsibilityCoordinator
 		}
+		s.Run.ReportPolicy = source.Run.ReportPolicy
 		s.Run.ModelSelection = source.Run.ModelSelection
 		s.Run.ParentRunID = id
 		s.Run.ParentMessageID = messageID

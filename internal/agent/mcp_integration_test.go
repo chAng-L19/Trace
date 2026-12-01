@@ -135,7 +135,7 @@ func assertMCPPersistence(t *testing.T, a *Agent, s *Store, id string, isError b
 	if ledger[0].Verification != want || ledger[0].RequestID != action.RequestID || ledger[0].CallID != action.CallID {
 		t.Fatalf("ledger: %+v", ledger)
 	}
-	if len(snap.Requests) != 2 || len(snap.Requests[0].Tools) != 3+len(builtinDefinitions()) {
+	if len(snap.Requests) != 2 || !responsibilityHasTool(snap.Requests[0], action.Name) || !responsibilityHasTool(snap.Requests[0], "tool_search") {
 		t.Fatal("model registry or tool continuation missing")
 	}
 	last := lastConversationMessage(snap.Requests[1])

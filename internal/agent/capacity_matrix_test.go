@@ -94,6 +94,7 @@ func TestCapacityMatrix(t *testing.T) {
 	for _, n := range []int{5, 8} {
 		t.Run(fmt.Sprintf("workers_%d", n), func(t *testing.T) { lifecycle = append(lifecycle, capacityWorkers(t, n)) })
 	}
+	t.Run("large_parent_slot_reuse", func(t *testing.T) { fiveRealChildrenCapacity(t, 20000, 600) })
 	report["workers"] = lifecycle
 	t.Run("capture", func(t *testing.T) { report["capture"] = capacityCapture(t) })
 	t.Run("negative_controls", func(t *testing.T) {

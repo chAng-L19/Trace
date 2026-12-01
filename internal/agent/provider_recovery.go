@@ -177,6 +177,7 @@ func (a *Agent) prepareProviderRecoveryLocked(s *Snapshot, failed ModelRequest, 
 		Messages: plan.messages, MaxOutputTokens: s.Run.Context.OutputReserve, ContextTokens: EstimateContextTokens(plan.messages, nil), CreatedAt: now}
 	plan.record.ID, plan.record.RequestID = "compact-"+request.ID, request.ID
 	request.CompactionID = plan.record.ID
+	request = a.redactModelRequest(request)
 	request.ContextManifest = buildContextManifest(s, request, a.registry.Definitions())
 	a.stampRequest(&request)
 	if err := a.admitTreeRequestLocked(s, request); err != nil {
@@ -313,14 +314,38 @@ func (plan *summaryNeeded) recordRecovery(s *Snapshot, request ModelRequest) {
 	addEvent(s, "context_recovery_started", "按固定历史与有效配置登记摘要来源", origin)
 }
 
+// Older request ledgers have the original prefix. New ledgers store the exact
+// outbound prefix. Neither projection changes the configuration/history pins.
+func recoveryCatalog(s *Snapshot, failed *ModelRequest) (string, bool) {
+	if failed == nil || len(failed.Messages) == 0 || failed.Messages[0].Role != "system" {
+		return "", false
+	}
+	wire := failed.Messages[0].Content
+	if failed.SystemPrefix != nil {
+		prefix, ok := failed.pinnedPrefix(promptHash(s.Prompt))
+		if !ok {
+			return "", false
+		}
+		return strings.TrimSuffix(wire[len(prefix):], runtimeDataHint), true
+	}
+	// Legacy ledgers without a pin can only prove an exact known prefix.
+	if s.projectionMask != nil {
+		if rest, ok := strings.CutPrefix(wire, maskMessageText(s.Prompt, s.projectionMask)); ok {
+			return strings.TrimSuffix(rest, runtimeDataHint), true
+		}
+	}
+	rest, ok := strings.CutPrefix(wire, s.Prompt)
+	return strings.TrimSuffix(rest, runtimeDataHint), ok
+}
+
 func providerRecoverySummary(s *Snapshot, failed ModelRequest) (*summaryNeeded, error) {
 	if s.Run.Context.CompactionMode != "semantic" {
 		return nil, errors.New("automatic recovery requires semantic compaction; reduce input or change context settings")
 	}
-	if len(failed.Messages) == 0 || failed.Messages[0].Role != "system" || !strings.HasPrefix(failed.Messages[0].Content, s.Prompt) {
+	catalog, ok := recoveryCatalog(s, &failed)
+	if !ok {
 		return nil, fmt.Errorf("%w: failed request has no matching system projection", errProviderRecoveryLedger)
 	}
-	catalog := strings.TrimSuffix(strings.TrimPrefix(failed.Messages[0].Content, s.Prompt), runtimeDataHint)
 	for _, message := range failed.Messages {
 		if message.ID == s.Run.ID+"-worker-context" {
 			s.workerContextMessage = message.Content
@@ -423,9 +448,8 @@ func finishProviderRecoveryCompaction(s *Snapshot, summary ModelRequest) error {
 		return nil // The normal projector checks full admission before its next request.
 	}
 	reduced := false
-	sourceMatches = sourceMatches && failed != nil && len(failed.Messages) > 0 && failed.Messages[0].Role == "system" && strings.HasPrefix(failed.Messages[0].Content, s.Prompt)
-	if sourceMatches {
-		catalog := strings.TrimSuffix(strings.TrimPrefix(failed.Messages[0].Content, s.Prompt), runtimeDataHint)
+	catalog, ok := recoveryCatalog(s, failed)
+	if sourceMatches && ok {
 		for _, message := range failed.Messages {
 			if message.ID == s.Run.ID+"-worker-context" {
 				s.workerContextMessage = message.Content

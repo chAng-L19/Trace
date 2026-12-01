@@ -26,6 +26,13 @@ docker cp "$container:/usr/local/bin/trace" "$root/bin/trace"
 for directory in runtime tools licenses prompts; do
   docker cp "$container:/opt/trace/$directory" "$root/$directory"
 done
+# The image CLI lives outside /opt/trace; install a relocatable entry explicitly.
+sh "$source_root/docker/install-capabilities.sh" --check-curl-entries \
+  "$root/runtime/bin/curl" "$root/runtime/bin/curl-cffi"
+mkdir -p -- "$root/runtime/bin"
+install -m 0755 "$source_root/scripts/curl-cffi" "$root/runtime/bin/curl-cffi"
+rm -f -- "$root/runtime/bin/curl"
+/usr/bin/curl --version | grep -q '^curl '
 docker cp "$container:/opt/trace/.trace/skills" "$root/.trace/skills"
 docker cp "$container:/opt/trace/examples/tsecbench-task.md" "$root/examples/tsecbench-task.md"
 docker cp "$container:/opt/trace/examples/tsecbench_api.py" "$root/examples/tsecbench_api.py"

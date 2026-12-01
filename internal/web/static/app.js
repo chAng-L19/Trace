@@ -44,7 +44,7 @@ const workerCapacity=createWorkerCapacity({api,getRun:()=>state.page==='history'
 const searchSourceProbe=createSearchSourceProbe({api,getState:()=>state,getElement:id=>document.getElementById(id)});
 const chainEvents=createChainEvents({state,api,showDetail,render,refresh,notice,captureNotice:scopedNotice,beginDetail:()=>({nav:navigation,detail:++detailRevision,run:state.selected}),isCurrent:token=>token.nav===navigation&&token.detail===detailRevision&&token.run===state.selected});
 const runManagement=createRunManagement({state,api,showDetail,refresh,refreshRun,render,notice,captureNotice:scopedNotice});
-const delivery=createDelivery({state,showDetail,notice,captureNotice:scopedNotice,token:()=>({nav:navigation,detail:detailRevision,run:state.selected}),isCurrent:t=>t.nav===navigation&&t.detail===detailRevision&&t.run===state.selected&&$('#detail-dialog').open});
+const delivery=createDelivery({state,showDetail,refreshRun,notice,captureNotice:scopedNotice,token:()=>({nav:navigation,detail:detailRevision,run:state.selected}),isCurrent:t=>t.nav===navigation&&t.detail===detailRevision&&t.run===state.selected&&$('#detail-dialog').open});
 const conversationHistory=createConversationHistory({state,api:(...args)=>workerCapacity.foreground(()=>api(...args)),render});
 function applyTheme(value){const theme=['paper','white','black'].includes(value)?value:'paper';document.documentElement.dataset.theme=theme;$('#theme-select').value=theme;localStorage.setItem('trace.theme',theme)}
 applyTheme(localStorage.getItem('trace.theme'));

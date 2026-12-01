@@ -98,7 +98,7 @@ func TestContextRecentTargetDoesNotSplitOversizedLatestBatch(t *testing.T) {
 }
 
 func TestContextProjectionArtifactsComeFromExactResult(t *testing.T) {
-	result := ToolResult{Stdout: strings.Repeat("large output ", 600), Artifacts: []ArtifactRef{{Hash: "own-artifact", Kind: "stdout", Bytes: 7000}}}
+	result := ToolResult{Stdout: strings.Repeat("large output ", 900), Artifacts: []ArtifactRef{{Hash: "own-artifact", Kind: "stdout", Bytes: 7000}}}
 	raw, err := json.Marshal(result)
 	if err != nil {
 		t.Fatal(err)
@@ -108,7 +108,9 @@ func TestContextProjectionArtifactsComeFromExactResult(t *testing.T) {
 		Actions:  []Action{{RequestID: "other-request", CallID: "reused", Result: &ToolResult{Artifacts: []ArtifactRef{{Hash: "unrelated-artifact", Kind: "stdout", Bytes: 9}}}}}}
 	assignMessageIDs(&s)
 	original := messageHash(s.Messages)
-	messages, _, _, err := projectContext(&s, nil, "")
+	read := ToolDefinition{Type: "function"}
+	read.Function.Name = "session_read"
+	messages, _, _, err := projectContext(&s, []ToolDefinition{read}, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +120,7 @@ func TestContextProjectionArtifactsComeFromExactResult(t *testing.T) {
 			content = m.Content
 		}
 	}
-	if !strings.Contains(content, "artifact:own-artifact") || strings.Contains(content, "unrelated-artifact") || messageHash(s.Messages) != original {
+	if !strings.Contains(content, `"hash":"own-artifact"`) || strings.Contains(content, "unrelated-artifact") || messageHash(s.Messages) != original {
 		t.Fatal("projection lost exact artifact references or mixed a reused call ID")
 	}
 }

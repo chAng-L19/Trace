@@ -33,7 +33,7 @@ func (store *Store) verifySourceLocked(id string, visiting map[string]bool, mode
 	}
 	if store.verifyDerivedLocked(&snap, visiting, mode) && mode == commitSourceChanges {
 		snap.Run.UpdatedAt = time.Now().UTC()
-		if err = store.archiveReports(&snap); err != nil {
+		if err = store.archiveReportVersions(&snap, false); err != nil {
 			return Snapshot{}, err
 		}
 		if err = store.savePreparedLocked(snap); err != nil {

@@ -44,13 +44,6 @@ func (r *activityReader) Read(p []byte) (int, error) {
 // DSH's bounded read records and Harness's passive history projections are
 // adapted to the existing immutable JSON generation. Requests retain metadata
 // and legacy message IDs; response bodies are read only for selected records.
-func readActivityFields(source interface {
-	io.Reader
-	io.ReaderAt
-}) (*storedView, *activityRecords, error) {
-	return readActivityFieldsIndexed(source, "activity", nil)
-}
-
 func readActivityFieldsIndexed(source interface {
 	io.Reader
 	io.ReaderAt

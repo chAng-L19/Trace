@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +14,7 @@ type nestedResumeProvider struct {
 	mu            sync.Mutex
 	middleBlocked bool
 	middleEntered chan struct{}
+	settleLeaf    func(context.Context) error
 	root          resumeWorkerProvider
 	leaf          resumeWorkerProvider
 }
@@ -61,6 +63,9 @@ func (p *nestedResumeProvider) Complete(ctx context.Context, req ModelRequest) (
 	if !seen["nested-wait"] {
 		return ModelResponse{ToolCalls: []ToolCall{{ID: "nested-wait", Name: "worker_wait", Arguments: `{"seconds":5}`}}}, nil
 	}
+	if err := p.settleLeaf(ctx); err != nil {
+		return ModelResponse{}, err
+	}
 	return ModelResponse{Content: fixtureReport("nested worker complete")}, nil
 }
 
@@ -68,7 +73,6 @@ func TestWorkerResumeNestedParentPausePreservesEveryIdentity(t *testing.T) {
 	p := &nestedResumeProvider{middleEntered: make(chan struct{}), leaf: resumeWorkerProvider{entered: make(chan struct{}), blockAfterAction: true}}
 	a, store := newTestAgent(t, p)
 	id := createTestRun(t, a)
-	p.root.pauseParent = func() error { _, err := a.Pause(id); return err }
 	if _, err := a.SetPlan(id, []PlanTask{{ID: "middle", Goal: "middle"}, {ID: "next", Goal: "next", Dependencies: []string{"middle"}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,8 +108,29 @@ func TestWorkerResumeNestedParentPausePreservesEveryIdentity(t *testing.T) {
 			t.Fatalf("nested pause lost: %+v %v", child.Run, err)
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	p.settleLeaf = func(ctx context.Context) error {
+		settled, err := observeTestWorkers(a, ctx, w.RunID, 60)
+		if err != nil {
+			return err
+		}
+		if len(settled.Workers) != 1 || settled.Workers[0].RunID != leafWorker.RunID || settled.Workers[0].Visit != leafWorker.Visit+1 || settled.Workers[0].SettledVisit == nil || *settled.Workers[0].SettledVisit != settled.Workers[0].Visit || settled.Workers[0].Status != "completed" {
+			return fmt.Errorf("leaf resumed visit not settled: %+v", settled.Workers)
+		}
+		return nil
+	}
+	p.root.pauseParent = func() error {
+		settled, err := observeTestWorkers(a, ctx, id, 60)
+		if err != nil {
+			return err
+		}
+		if len(settled.Workers) != 1 || settled.Workers[0].RunID != w.RunID || settled.Workers[0].Visit != w.Visit+1 || settled.Workers[0].SettledVisit == nil || *settled.Workers[0].SettledVisit != settled.Workers[0].Visit || settled.Workers[0].Status != "completed" {
+			return fmt.Errorf("middle resumed visit not settled: %+v", settled.Workers)
+		}
+		_, err = a.Pause(id)
+		return err
+	}
 	if _, err := a.Run(ctx, id); err != nil {
 		t.Fatal(err)
 	}

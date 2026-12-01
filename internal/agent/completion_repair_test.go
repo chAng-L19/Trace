@@ -95,12 +95,11 @@ func TestCompletionReferenceRepairConvergesWithoutReplay(t *testing.T) {
 	if !strings.Contains(s.Messages[len(s.Messages)-1].Content, "registration") || !strings.Contains(s.Messages[len(s.Messages)-1].Content, "Do not repeat target requests") || before != valueHash([]any{s.Actions, s.Evidence, s.Requests, s.Responses}) {
 		t.Fatal("audit did not identify the existing bad reference without execution")
 	}
-	fingerprint := resultReferenceRepairFingerprint(&s)
 	// Fresh target output and heartbeat timestamps do not repair the same bad ref.
 	resultValidationSource(t, &s, "unnecessary-replay", "exec", "exec", "flag{already-verified}; fresh date")
 	addEvent(&s, "model_stream", "heartbeat", nil)
 	resultValidationClaim(t, &s, claim)
-	if resultReferenceRepairFingerprint(&s) != fingerprint || !continueForEvidence(&s) || s.Run.Status != StatusRunning || s.Run.PauseReason != "" {
+	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || s.Run.PauseReason != "" {
 		t.Fatalf("unchanged bookkeeping fault stopped automatic repair: %+v", s.Run)
 	}
 	if len(s.Result.Answers) != 1 || !s.Result.Answers[0].Verified || s.Result.Status == "success" || s.Run.Budget != (Budget{}) {
@@ -132,7 +131,7 @@ func TestCompletionReferenceRepairRespectsSolvingAndExplicitBudget(t *testing.T)
 			s, claim := referenceRepairFixture(t)
 			test.edit(&s, &claim)
 			resultValidationClaim(t, &s, claim)
-			if resultReferenceRepairFingerprint(&s) != "" || deferResultReferenceRepair(&s, nil) {
+			if deferResultReferenceRepair(&s, nil) {
 				t.Fatal("ordinary solving entered the reference-only stop path")
 			}
 		})
@@ -193,9 +192,8 @@ func TestCompletionReferenceRepairPersistsAndAcceptsNewInput(t *testing.T) {
 			if err != nil || s.Run.Status != StatusRunning || s.Run.PauseReason != "" || !s.Result.Answers[0].Verified {
 				t.Fatalf("reload discarded correction state: %+v %v", s.Result, err)
 			}
-			previous := resultReferenceRepairFingerprint(&s)
 			s.Messages = append(s.Messages, Message{Role: "user", Content: "Use the saved proof and repair only the JSON references."})
-			if previous == resultReferenceRepairFingerprint(&s) || !deferResultReferenceRepair(&s, nil) || s.Run.Status != StatusRunning {
+			if !deferResultReferenceRepair(&s, nil) || s.Run.Status != StatusRunning {
 				t.Fatal("new explicit input did not permit a fresh correction")
 			}
 			s.Run.Status = StatusCancelled

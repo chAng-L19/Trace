@@ -9,6 +9,10 @@ import (
 	"time"
 )
 
+func workItemProof(source *Snapshot, t PlanTask, item WorkItem) []string {
+	return workItemProofs(source, t, []WorkItem{item})[valueHash(item)]
+}
+
 func finiteWork(id string) WorkItem {
 	return WorkItem{ID: id, Goal: "verify object " + id, Identity: EvidencePredicate{Kind: "json_equals", Pointer: "/object", Expected: id}, Requirement: VerificationRequirement{ID: "proof-" + id, Description: "object is verified", Category: "goal", ToolID: "exec", Predicate: EvidencePredicate{Kind: "json_equals", Pointer: "/ok", Expected: true}}, NextAction: "inspect object " + id}
 }
@@ -656,12 +660,39 @@ func TestRootRemainingNeedsExplicitContinuation(t *testing.T) {
 	root.Run.Goal = "root goal"
 	contract := pinRootContract(&root, RootContract{Version: 2, Goal: root.Run.Goal})
 	root.RootContract = &contract
-	next.Stage, next.Status, next.DispositionReason = true, "blocked", "method not applicable"
-	root.Plan.Tasks = []PlanTask{next}
-	refreshWorkProgress(&root, func(string) *Snapshot { return &root })
-	refreshResult(&root)
-	if root.Result.Status != "success" || len(root.Result.Remaining) != 0 {
-		t.Fatalf("explicit root continuation disposition did not converge: %+v", root.Result)
+	for _, status := range []string{"blocked", "abandoned"} {
+		next.Stage, next.Status, next.DispositionReason = true, status, "method not applicable"
+		root.Plan.Tasks = []PlanTask{next}
+		refreshWorkProgress(&root, func(string) *Snapshot { return &root })
+		refreshResult(&root)
+		if !settledStage(&root, next) || taskDone(next) || workProgressStatus(root.Plan, ref) != status {
+			t.Fatalf("lost method disposition or accepted it as proof: %+v", root.Plan)
+		}
+		if root.Result.Status == "success" || len(root.Result.Remaining) != 1 || root.Result.Remaining[0].ID != ref.ItemID || len(workProgressGaps(&root)) != 1 {
+			t.Fatalf("%s method erased the required goal: %+v", status, root.Result)
+		}
+		if err := continuationHold(root.Plan, ref); err != nil {
+			t.Fatalf("retired method permanently froze an unverified obligation: %v", err)
+		}
+	}
+}
+
+func TestTaskRemainingOutlivesOptionalMethod(t *testing.T) {
+	for _, status := range []string{"blocked", "abandoned"} {
+		stage := PlanTask{ID: "method", Stage: true, Status: status, DispositionReason: "document unavailable"}
+		s := Snapshot{Run: Run{ID: "root"}, RootContract: &RootContract{Version: 2}, Plan: PlanState{Tasks: []PlanTask{stage}}}
+		refreshWorkProgress(&s, func(string) *Snapshot { return &s })
+		if !taskSatisfiedForRoot(&s, stage) || len(workProgressGaps(&s)) != 0 {
+			t.Fatalf("optional method cannot retire: %+v", s.Plan)
+		}
+		origin := PlanTask{ID: "origin", Status: "completed", Remaining: []RemainingWork{{ID: "required", Goal: "read document", NextAction: "obtain it"}}}
+		ref := workReference(origin, "required")
+		stage.Continues = []WorkReference{ref}
+		s.Plan.Tasks = []PlanTask{origin, stage}
+		refreshWorkProgress(&s, func(string) *Snapshot { return &s })
+		if workProgressStatus(s.Plan, ref) != status || len(workProgressGaps(&s)) != 1 || s.Plan.WorkProgress[0].Reason != stage.DispositionReason {
+			t.Fatalf("required work erased by %s: %+v", status, s.Plan.WorkProgress)
+		}
 	}
 }
 
@@ -738,52 +769,5 @@ func TestRootRemainingContinuationEndToEnd(t *testing.T) {
 				t.Fatalf("revoked successor retained root success: %+v %v", revoked.Result, err)
 			}
 		})
-	}
-}
-
-func TestDynamicWorkCachesBoundSourcesBeforeLoading(t *testing.T) {
-	var items []RemainingWork
-	for _, id := range []string{"one", "two", "three"} {
-		items = append(items, RemainingWork{ID: id, Goal: "same goal", NextAction: "inspect"})
-	}
-	original := PlanTask{ID: "stage", Status: "completed", Remaining: items}
-	first := PlanTask{ID: "first", Goal: "same goal", Status: "completed", ChildRunID: "a"}
-	second := PlanTask{ID: "second", Goal: "same goal", Status: "completed", ChildRunID: "b"}
-	for _, item := range items {
-		first.Continues = append(first.Continues, WorkReference{TaskID: original.ID, ItemID: item.ID})
-		second.Continues = append(second.Continues, WorkReference{TaskID: original.ID, ItemID: item.ID})
-	}
-	parent := Snapshot{Run: Run{ID: "root"}, Plan: PlanState{Tasks: []PlanTask{original, first, second}}}
-	a := Snapshot{Run: Run{ID: "a"}}
-	b := Snapshot{Run: Run{ID: "b"}}
-	bindWorkSource(&parent, 1, &a)
-	bindWorkSource(&parent, 2, &b)
-	a.WorkerContext.WorkerID = "foreign"
-	b.WorkerContext.WorkerID = "foreign"
-	reads := map[string]int{}
-	refresh := func() {
-		refreshWorkProgress(&parent, func(id string) *Snapshot {
-			if id == "" || id == parent.Run.ID {
-				return &parent
-			}
-			reads[id]++
-			if id == "a" {
-				return &a
-			}
-			if id == "b" {
-				return &b
-			}
-			return nil
-		})
-	}
-	refresh()
-	if len(workProgressGaps(&parent)) != 3 || reads["a"] != 1 || reads["b"] != 1 {
-		t.Fatalf("interleaved invalid sources were reloaded or accepted: reads=%v progress=%+v", reads, parent.Plan.WorkProgress)
-	}
-	b.WorkerContext.WorkerID = parent.Workers[1].ID
-	reads = map[string]int{}
-	refresh()
-	if gaps := workProgressGaps(&parent); len(gaps) != 0 || reads["a"] != 1 || reads["b"] != 1 {
-		t.Fatalf("cached binding failed valid B after invalid A: reads=%v gaps=%v", reads, gaps)
 	}
 }

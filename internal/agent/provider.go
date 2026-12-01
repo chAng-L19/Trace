@@ -424,10 +424,17 @@ func (a *Agent) complete(ctx context.Context, id string, request ModelRequest) (
 	if err != nil {
 		return ModelResponse{}, err
 	}
+	// Hydration restores canonical attachment metadata; mask the final wire view too.
+	request = a.redactModelRequest(request)
 	manifestStart := time.Now()
 	_, err = a.store.Update(id, func(s *Snapshot) error {
 		if isStopped(s.Run.Status) {
 			return errPiHalt
+		}
+		if request.SystemPrefix != nil {
+			if _, ok := request.pinnedPrefix(promptHash(s.Prompt)); !ok {
+				return fmt.Errorf("outbound system prefix differs from its archived source or view")
+			}
 		}
 		request.ContextManifest = buildContextManifest(s, request, a.registry.Definitions())
 		for i := range s.Requests {

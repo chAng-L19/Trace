@@ -30,7 +30,7 @@ func evidenceChainDefinitions() []ToolDefinition {
 		required          []string
 	}{
 		{"evidence_chain_create", "Collect ordered actual operations into ONE reusable evidence chain. To absorb new success/failure experience, create a new immutable variant with the existing method_id, derived_from pinned source chains, applicability and lesson. Keep competing methods and old versions; never rewrite historical evidence or claim a composed multi-run path was executed end to end. This does not execute commands or establish semantic success.", map[string]any{"name": str, "summary": str, "method_id": str, "variant": map[string]string{"type": "string", "description": "Name this approach or revision; keep earlier versions and pin source chains in derived_from."}, "applicability": map[string]string{"type": "string", "description": "Observed environment fingerprints and versions, prerequisites, and exclusion conditions; distinguish observed facts from assumptions."}, "lesson": map[string]string{"type": "string", "description": "Evidence-backed effective and ineffective routes, verification steps, success and failure criteria, and unresolved questions; reference source steps and do not invent observations."}, "derived_from": map[string]any{"type": "array", "items": ref}, "steps": map[string]any{"type": "array", "items": step}}, []string{"name", "summary", "steps"}},
-		{"evidence_chain_search", "Find reusable methods by multilingual query terms in name (weighted), summary, applicability, lesson and variant. Rank case-insensitive exact name first, then name phrase, metadata phrase and weighted terms. Empty query lists newest first. Returns chains as flat compact hits: source_run_id, chain_id, chain_hash, name, summary, method_id, variant, verification, step_count, plus total. Name/summary/variant previews are capped at 120/400/120 Unicode characters including ellipsis; identities remain complete. Never returns operation bodies. Use source_run_id as run_id, chain_id and chain_hash with evidence_chain_read for full detail before referencing or evolving a method. Relevance and source verification are not task acceptance.", map[string]any{"query": str, "limit": map[string]string{"type": "integer"}}, []string{}},
+		{"evidence_chain_search", "Search saved chain metadata (limit 1..50). Use scoped=true with before/limit to page this Run's chains and original pins, including stale sources. Open details with evidence_chain_read(run_id,chain_id,chain_hash). References are not new execution.", map[string]any{"query": str, "limit": map[string]string{"type": "integer"}, "scoped": map[string]string{"type": "boolean"}, "before": str}, []string{}},
 		{"evidence_chain_read", "Read a reusable evidence chain and independently expandable original operations/inputs/results. Supply chain_hash from pinned references to reject stale data. Source run_id is required for cross-run chains; omitted means this run. Prior source data is not new execution evidence, never use another run's bare evidence IDs in local checks.", map[string]any{"run_id": str, "chain_id": str, "chain_hash": str}, []string{"chain_id"}},
 		{"evidence_chain_reference", "Reuse an existing chain by pinning its source run, chain ID and hash in this run. Describe the task/conclusion it supports in purpose. Reference only: no command replay and no new execution evidence. Read the chain before using its observations.", map[string]any{"source_run_id": str, "chain_id": str, "chain_hash": str, "purpose": str}, []string{"source_run_id", "chain_id", "chain_hash"}},
 	} {
@@ -46,11 +46,42 @@ func (a *Agent) evidenceChainBuiltin(id string, call ToolCall) (any, error) {
 	switch call.Name {
 	case "evidence_chain_search":
 		var in struct {
-			Query string `json:"query"`
-			Limit int    `json:"limit"`
+			Query  string `json:"query"`
+			Limit  int    `json:"limit"`
+			Before string `json:"before"`
+			Scoped bool   `json:"scoped"`
 		}
 		if err := decodeBuiltin(call.Arguments, &in); err != nil {
 			return nil, err
+		}
+		if in.Scoped {
+			if in.Limit == 0 {
+				in.Limit = 10
+			}
+			if in.Limit > 50 {
+				return nil, fmt.Errorf("limit must be 1..50")
+			}
+			page, err := a.store.EvidenceChainPage(id, true, in.Query, in.Before, in.Limit)
+			if err != nil {
+				return nil, err
+			}
+			type pinnedHit struct {
+				EvidenceChainSearchHit
+				Purpose      string `json:"purpose,omitempty"`
+				SourceStatus string `json:"source_status"`
+			}
+			hits := make([]pinnedHit, 0, len(page.Items))
+			for _, row := range page.Items {
+				hit := chainSearchHit(row)
+				if row.Reference {
+					hit.ChainHash = row.ExpectedHash
+				}
+				hits = append(hits, pinnedHit{hit, row.Purpose, row.SourceStatus})
+			}
+			return map[string]any{"chains": hits, "total": page.Total, "next_before": page.NextBefore}, nil
+		}
+		if in.Before != "" {
+			return nil, fmt.Errorf("before requires scoped=true")
 		}
 		matches, total, err := a.store.SearchEvidenceChains(in.Query, in.Limit)
 		if err != nil {
@@ -97,17 +128,25 @@ func chainContext(s *Snapshot) string {
 	if len(s.EvidenceChains) == 0 && len(s.EvidenceChainRefs) == 0 {
 		return ""
 	}
-	var b strings.Builder
-	b.WriteString("Reusable operation evidence chains (source data, not new execution). Use evidence_chain_read with source_run_id as run_id AND pinned chain_hash to inspect ordered steps. Missing/stale sources are unavailable, not proof. Cross-run evidence IDs remain scoped to their source; a reference does not satisfy local execution requirements.\n")
-	for _, c := range s.EvidenceChains {
-		data, _ := json.Marshal(map[string]any{"source_run_id": s.Run.ID, "chain_id": c.ID, "chain_hash": c.ContentHash, "name": c.Name, "steps": len(c.Steps)})
-		b.Write(data)
-		b.WriteByte('\n')
+	// Recent explicit selections, not an inventory of automatically frozen
+	// conclusions. Paginated search/read remain the source of full details.
+	const maxEntries = 3
+	var recent []EvidenceChainReference
+	for i := len(s.EvidenceChainRefs) - 1; i >= 0 && len(recent) < maxEntries; i-- {
+		ref := s.EvidenceChainRefs[i]
+		ref.Purpose = chainSearchPreview(ref.Purpose, 100)
+		recent = append(recent, ref)
 	}
-	for _, r := range s.EvidenceChainRefs {
-		data, _ := json.Marshal(r)
-		b.Write(data)
-		b.WriteByte('\n')
+	for i := len(s.EvidenceChains) - 1; i >= 0 && len(recent) < maxEntries; i-- {
+		c := &s.EvidenceChains[i]
+		if strings.HasPrefix(c.MethodID, "auto-") {
+			continue
+		}
+		recent = append(recent, EvidenceChainReference{SourceRunID: s.Run.ID, ChainID: c.ID, ChainHash: c.ContentHash, Purpose: chainSearchPreview(c.Name, 100)})
 	}
-	return b.String()
+	if len(recent) == 0 {
+		return ""
+	} // Automatic-only history is searchable, never a required prefix.
+	raw, _ := json.Marshal(map[string]any{"local_count": len(s.EvidenceChains), "ref_count": len(s.EvidenceChainRefs), "recent": recent})
+	return "Saved chain index (not new evidence). evidence_chain_search(scoped=true) pages all local chains and original pins. Read with source run, chain ID and pinned hash; stale sources remain unavailable.\n" + string(raw)
 }

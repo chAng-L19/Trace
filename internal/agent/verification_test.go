@@ -32,7 +32,7 @@ func TestEvidencePredicates(t *testing.T) {
 }
 
 func TestChecksRevokedAndCleanupNeedsProbe(t *testing.T) {
-	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "proof", Name: "external", Arguments: `{}`}))
+	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "proof", Name: "exec", Arguments: `{}`}))
 	id := createTestRun(t, a)
 	r := VerificationRequirement{ID: "proof", Description: "exact observed proof", Category: "goal", Predicate: EvidencePredicate{Kind: "contains", Value: "flag{verified}"}}
 	if _, err := a.SetVerificationRequirements(id, []VerificationRequirement{r}); err != nil {

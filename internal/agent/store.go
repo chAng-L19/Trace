@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,6 +28,8 @@ type Snapshot struct {
 	ChildReports         []ChildReport                `json:"child_reports,omitempty"`
 	RootContract         *RootContract                `json:"root_contract,omitempty"`
 	artifactRoot         string
+	projectionMask       *strings.Replacer   // Request transaction only; never serialized.
+	pendingFieldMasks    map[string][][2]int // Finding replacement transaction only.
 	workerContextMessage string
 	WorkerContext        *WorkerContext            `json:"worker_context,omitempty"`
 	WorkerCheckpoint     *WorkerCheckpoint         `json:"worker_checkpoint,omitempty"`
@@ -55,6 +58,7 @@ type Snapshot struct {
 }
 
 type Store struct {
+	reportSecrets      atomic.Pointer[[]string] // Runtime configuration only; never serialized.
 	sqlite             bool
 	sqlitePool         *sql.DB
 	sqliteDisplayConn  *sql.Conn // Reserved read connection; activityReadMu protects its generation.

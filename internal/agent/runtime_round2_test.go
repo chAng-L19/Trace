@@ -25,7 +25,7 @@ func TestRuntimeRound2ChildToolResolutionHonorsParentAdmission(t *testing.T) {
 					Args:        []string{"-test.run=^TestProcessFixture$"},
 					InputSchema: json.RawMessage(`{"type":"object"}`),
 				}
-				call := ToolCall{ID: "pending", Name: "external", Arguments: `{}`}
+				call := ToolCall{ID: "pending", Name: "exec", Arguments: `{}`}
 				if adapter == "registered" {
 					// Register only after the initial child has stopped on its
 					// unresolved call, just like installing a missing local tool.

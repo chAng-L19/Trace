@@ -180,10 +180,6 @@ func activityArray(fields map[string]json.RawMessage, name string) ([]snapshotJS
 	return rows, err
 }
 
-func buildActivityRecords(fields map[string]json.RawMessage, records *activityRecords) (ActivityProjection, error) {
-	return buildActivityPage(fields, records, MessagePageQuery{}, "activity")
-}
-
 func buildActivityPage(fields map[string]json.RawMessage, records *activityRecords, query MessagePageQuery, mode string) (ActivityProjection, error) {
 	if mode == "planner" {
 		return buildPlannerDisplay(fields)

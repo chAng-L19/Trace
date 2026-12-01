@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -68,4 +69,43 @@ func TestEvidenceMethodGuidancePreservesOptionalSchema(t *testing.T) {
 		return
 	}
 	t.Fatal("evidence_chain_create missing")
+}
+
+func TestBuiltinSchedulingSchemasAndDispatchReceipt(t *testing.T) {
+	a, _ := newTestAgent(t, successProvider{})
+	props := func(name string) map[string]any {
+		t.Helper()
+		tool, ok := a.registry.Lookup(name)
+		if !ok {
+			t.Fatalf("missing builtin %s", name)
+		}
+		return tool.Definition.Function.Parameters.(map[string]any)["properties"].(map[string]any)
+	}
+	for name, field := range map[string]string{"worker_wait": "seconds", "task_claim": "lease_seconds"} {
+		schema := props(name)[field].(map[string]any)
+		if schema["maximum"] != maxBudgetSeconds || schema["type"] != "integer" {
+			t.Fatalf("%s.%s: %v", name, field, schema)
+		}
+	}
+	task := props("plan")["tasks"].(map[string]any)["items"].(map[string]any)
+	policy := task["properties"].(map[string]any)["report_policy"].(map[string]any)
+	if strings.Join(task["required"].([]string), ",") != "id,goal" || strings.Join(policy["enum"].([]string), ",") != "all,final,on_request" {
+		t.Fatalf("unexpected plan policy or required fields: %v %v", policy, task["required"])
+	}
+
+	id := createTestRun(t, a)
+	if _, err := a.SetPlan(id, []PlanTask{{ID: "draft", Goal: "write outline"}, {ID: "review", Goal: "review outline", Dependencies: []string{"draft"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.ClaimTask(id, "draft", "editor", 30); err != nil {
+		t.Fatal(err)
+	}
+	value, err := a.builtin(context.Background(), id, ToolCall{Name: "worker_dispatch", Arguments: "{}"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := value.(FrontierDispatchResult)
+	if !ok || got.State != "blocked" || len(got.Workers) != 0 || len(got.Blockers) != 1 || got.Blockers[0].TaskID != "review" || got.Blockers[0].Kind != "dependency" {
+		t.Fatalf("lost frontier state: %+v", value)
+	}
 }

@@ -65,6 +65,19 @@ func (a *Agent) runChild(parent context.Context, id string, w AgentWorker) (Snap
 }
 
 func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWorker, operation func(*Agent, context.Context, string) (Snapshot, error)) (Snapshot, error) {
+	reportOnly := workerReportOnly(parent)
+	if reportOnly {
+		child, err := a.store.Load(w.RunID)
+		if err != nil || child.Run.Status == StatusCompleted {
+			if err == nil && w.Status != "completed" {
+				err = a.publishSettledWorkerReport(id, w)
+			}
+			return child, err
+		}
+		if !workerReportSourceCurrent(parent, &child) || !reportBusinessSettled(id, w, &child) || !reportDeliveryPending(&child) {
+			return child, fmt.Errorf("settled report source changed before delivery")
+		}
+	}
 	ctx, cancelCause := context.WithCancelCause(parent)
 	defer cancelCause(nil)
 	stop := func(reason string, cause error) {
@@ -88,27 +101,29 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 				stop("parent observation failed", err)
 				return
 			}
-			if err := a.checkTaskAdmissionLocked(&Snapshot{Run: snap.Run}); err != nil {
+			parentState := &Snapshot{Run: snap.Run}
+			err = a.checkReportParent(parentState)
+			if err != nil {
 				stop("parent or ancestor stopped", err)
 				return
 			}
 			t, e := planTask(&Snapshot{Plan: snap.Plan}, w.TaskID)
 			currentVisit := false
 			for _, current := range snap.Workers {
-				currentVisit = currentVisit || current.ID == w.ID && current.TaskID == w.TaskID && current.RunID == w.RunID && current.Visit == w.Visit && current.Status == "running"
+				currentVisit = currentVisit || current.ID == w.ID && current.TaskID == w.TaskID && current.RunID == w.RunID && current.Visit == w.Visit && (!reportOnly && current.Status == "running" || reportOnly && current.Status == w.Status && current.CleanupStatus == "completed")
 			}
-			if e != nil || t.WorkerID != w.ID || t.Status != "running" && !taskDone(*t) || !currentVisit {
+			if e != nil || t.WorkerID != w.ID || taskDisposed(*t) || !reportOnly && t.Status != "running" && !taskDone(*t) || !currentVisit {
 				stop("task ownership lost", fmt.Errorf("task %s is missing or no longer owned and running", w.TaskID))
 				return
 			}
-			if taskDone(*t) {
+			if reportOnly || taskDone(*t) {
 				child, err := a.store.Load(w.RunID)
-				if err != nil || !reportBusinessContinuing(id, w, &child) {
+				if err != nil || reportOnly && !reportBusinessSettled(id, w, &child) || !reportOnly && !reportBusinessContinuing(id, w, &child) {
 					stop("report continuation source changed", errors.Join(err, fmt.Errorf("business completion no longer matches its settled visit")))
 					return
 				}
 			}
-			if time.Until(t.LeaseUntil) < 15*time.Second {
+			if !reportOnly && time.Until(t.LeaseUntil) < 15*time.Second {
 				if err = a.renewActiveWorkerLease(ctx, id, w); err != nil {
 					stop("lease renewal failed", err)
 					return
@@ -128,6 +143,18 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 	childAgent.workers = newWorkerLifecycle()
 	childAgent.mcpState = &mcpLifecycle{}
 	childAgent.mcpClients = nil
+	if reportOnly {
+		childAgent.registry = &ToolRegistry{}
+		// Report continuations never run manual tool callbacks, reconnect MCP,
+		// reattach a local task or produce a synthetic cleanup observation.
+		child, err := childAgent.runLocked(ctx, w.RunID)
+		cancelCause(nil)
+		<-done
+		if child.Run.Status == StatusCompleted {
+			err = errors.Join(err, a.publishSettledWorkerReport(id, w))
+		}
+		return child, err
+	}
 	// Capture the already-settled business source before reconnecting tools:
 	// a failed Clone must not revoke it when report-only delivery remains paused
 	// and the failure's actual resource cleanup is independently complete.
@@ -149,7 +176,7 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 	if err == nil {
 		child, err = a.store.Load(w.RunID)
 		if err == nil {
-			err = a.checkWorkerAncestors(&child)
+			err = childAgent.checkActiveWorkerAncestors(&child)
 		}
 	}
 	if err == nil {
@@ -167,8 +194,7 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 	if err != nil && ctx.Err() != nil {
 		err = errors.Join(err, context.Cause(ctx))
 	}
-	stopErr := childAgent.StopWorkers(context.Background())
-	cleanupErr, pendingErr := splitWorkerSettlementErrors(errors.Join(stopErr, childAgent.CloseMCP()))
+	cleanupErr, pendingErr := splitWorkerSettlementErrors(childAgent.CloseMCP())
 	cleanupErr = errors.Join(cloneCleanupErr, cleanupErr)
 	// Read durable results even when operation returned an error/empty snapshot.
 	latest, loadErr := a.store.Load(w.RunID)
@@ -239,6 +265,17 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 // WaitWorkers keeps the parent model loop available to consume worker messages
 // without inventing a successful task completion while children are active.
 func (a *Agent) WaitWorkers(ctx context.Context, id string, seconds int) (Snapshot, error) {
+	return a.waitWorkers(ctx, id, seconds, nil)
+}
+
+func (a *Agent) waitWorkers(ctx context.Context, id string, seconds int, reason *string) (Snapshot, error) {
+	return a.waitWorkersSince(ctx, id, seconds, reason, nil)
+}
+
+func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, reason *string, baseline *Observation) (Snapshot, error) {
+	if int64(seconds) > maxBudgetSeconds {
+		return Snapshot{}, fmt.Errorf("worker wait seconds exceeds duration range (%d)", maxBudgetSeconds)
+	}
 	if seconds <= 0 {
 		seconds = 300
 	}
@@ -249,6 +286,9 @@ func (a *Agent) WaitWorkers(ctx context.Context, id string, seconds int) (Snapsh
 	before, err := a.store.Observe(id)
 	if err != nil {
 		return Snapshot{}, err
+	}
+	if baseline != nil {
+		before = *baseline
 	}
 	var parentChanges <-chan struct{}
 	if before.Run.ParentRunID != "" && before.Run.ParentTaskID != "" {
@@ -261,7 +301,19 @@ func (a *Agent) WaitWorkers(ctx context.Context, id string, seconds int) (Snapsh
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
 	initial := map[string]string{}
-	first := true
+	first := baseline == nil
+	if baseline != nil {
+		for _, w := range before.Workers {
+			initial[w.ID] = w.Status + ":" + w.CleanupStatus
+		}
+	}
+	frontierBefore := valueHash(before.Plan.Frontier)
+	load := func(why string) (Snapshot, error) {
+		if reason != nil {
+			*reason = why
+		}
+		return a.store.Load(id)
+	}
 	for {
 		if err := a.reconcileWorkerSettlements(id); err != nil {
 			return Snapshot{}, err
@@ -272,6 +324,9 @@ func (a *Agent) WaitWorkers(ctx context.Context, id string, seconds int) (Snapsh
 		}
 		active := false
 		changed := isStopped(snap.Run.Status)
+		if baseline != nil {
+			changed = changed || snap.Plan.Capacity != before.Plan.Capacity || valueHash(snap.Plan.Frontier) != frontierBefore
+		}
 		changed = changed || snap.Run.BudgetCheckpoint != nil && (before.Run.BudgetCheckpoint == nil || !snap.Run.BudgetCheckpoint.RequestedAt.Equal(before.Run.BudgetCheckpoint.RequestedAt))
 		for _, w := range snap.Workers {
 			active = active || w.Status == "running"
@@ -284,12 +339,12 @@ func (a *Agent) WaitWorkers(ctx context.Context, id string, seconds int) (Snapsh
 		}
 		first = false
 		for _, m := range snap.WorkerMessages {
-			changed = changed || (m.To == "parent" && !m.Delivered)
+			changed = changed || (m.To == "parent" && workerMessageWakes(m))
 		}
 		for _, m := range snap.Mailbox {
-			// Follow-ups belong to the next idle conversation turn. Waking for
-			// them here would repeat an input the active loop cannot yet consume.
-			changed = changed || (m.Kind == "steer" && m.Pending())
+			// A natural turn boundary can consume follow-ups; worker_wait
+			// is still inside a tool batch and only accepts steer input.
+			changed = changed || (m.Pending() && (m.Kind == "steer" || baseline != nil && m.Kind == "follow_up"))
 		}
 		if snap.Run.ParentRunID != "" {
 			parent, err := a.store.Observe(snap.Run.ParentRunID)
@@ -301,11 +356,34 @@ func (a *Agent) WaitWorkers(ctx context.Context, id string, seconds int) (Snapsh
 					continue
 				}
 				for _, m := range parent.WorkerMessages {
-					changed = changed || (m.To == w.ID && !m.Delivered)
+					changed = changed || (m.To == w.ID && workerMessageWakes(m))
 				}
 			}
 		}
-		hasRunning := active
+		if baseline != nil {
+			if snap.Run.Status != StatusRunning {
+				return load("control_changed")
+			}
+			if changed {
+				return load("state_changed")
+			}
+			if !active {
+				return load("idle")
+			}
+			if err := ctx.Err(); err != nil {
+				return Snapshot{}, err
+			}
+			if err := a.resumePausedWorkers(ctx, id); err != nil {
+				return Snapshot{}, err
+			}
+			result, err := a.dispatchFrontierResult(ctx, context.Background(), id)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			if len(result.Workers) > 0 {
+				continue
+			}
+		}
 		if !active {
 			for _, w := range snap.Workers {
 				unlock, err := a.store.AcquireRunLock(w.RunID)
@@ -319,14 +397,22 @@ func (a *Agent) WaitWorkers(ctx context.Context, id string, seconds int) (Snapsh
 				unlock()
 			}
 		}
-		if !active || (changed && hasRunning) || isStopped(snap.Run.Status) {
-			return a.store.Load(id)
+		switch {
+		case isStopped(snap.Run.Status):
+			return load("control_changed")
+		case !active:
+			return load("idle")
+		case changed:
+			return load("state_changed")
 		}
 		select {
 		case <-ctx.Done():
+			if reason != nil {
+				*reason = "cancelled"
+			}
 			return Snapshot{}, ctx.Err()
 		case <-timer.C:
-			return a.store.Load(id)
+			return load("timeout")
 		case <-ticker.C:
 		case <-changes:
 		case <-parentChanges:

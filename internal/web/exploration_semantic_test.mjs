@@ -132,9 +132,12 @@ const work=[{task_id:'compare',item_id:'response',goal:'核对本次响应',next
 const projected={...snap,run:{...snap.run,id:'projection-run',hint:'保留用户 hint <原文>'},plan:{...snap.plan,work_progress:work,tasks:snap.plan.tasks.map(t=>({...t,hint:'阶段 hint <原文>'}))},child_reports:[history,receipt,receipt]};
 const before=JSON.stringify(projected),all=explorationData(projected),mainline=explorationProjection(all),ids=new Set(mainline.nodes.map(n=>n.id));
 assert.equal(all.nodes.filter(n=>n.kind==='child_report').length,2,'duplicate receipt does not create a new visit');
-for(const kind of ['observation','external','source'])assert.equal(mainline.nodes.some(n=>n.kind===kind),false,kind+' is disclosed on demand');
+for(const kind of ['work','requirement','child_report','source'])assert.equal(mainline.nodes.some(n=>n.kind===kind),false,kind+' is disclosed on demand');
+for(const id of ['evidence:original','evidence:retest','evidence:answer','evidence:result'])assert.ok(ids.has(id),'conclusion retains its recorded source '+id);
+assert.ok(ids.has('task:compare'),'pending delivery keeps a finished direction current');
+assert.equal(ids.has('task:prepare'),false,'settled history is folded');
 const latest=all.nodes.find(n=>n.kind==='child_report'&&n.record.visit===2),old=all.nodes.find(n=>n.kind==='child_report'&&n.record.visit===1);
-assert.ok(ids.has(latest.id));assert.equal(ids.has(old.id),false,'historical visits stay out of the default task line');
+assert.equal(ids.has(latest.id),false,'current receipt details are folded');assert.equal(ids.has(old.id),false,'historical visits stay out of the default task line');
 assert.equal(latest.id,'child-report:'+childReportKey(receipt));
 assert.equal(explorationData({...projected,child_reports:[{...receipt,source_hash:'settled'}]}).nodes.find(n=>n.kind==='child_report').id,latest.id,'same visit retains its graph identity across report revisions');
 const expanded=explorationProjection(all,{expanded:new Set(['task:compare'])});
@@ -144,8 +147,8 @@ assert.deepEqual(explorationProjection(all),mainline,'expansion is presentation 
 assert.equal(explorationProjection(all,{projection:'all'}),all);
 assert.equal(explorationProjection(all,{query:'历史访问'}),all,'search includes folded visits and original text');
 assert.deepEqual(explorationProjection(all,{kind:'source'}),explorationSubset(all,'source'),'existing type and ancestor filtering remains available');
-assert.ok(mainline.nodes.some(n=>n.kind==='work'&&n.record.status==='pending'));
-assert.ok(mainline.nodes.some(n=>n.kind==='work'&&n.record.status==='verified'));
+assert.ok(expanded.nodes.some(n=>n.kind==='work'&&n.record.status==='pending'));
+assert.ok(expanded.nodes.some(n=>n.kind==='work'&&n.record.status==='verified'));
 assert.ok(all.missingTaskIDs.includes('not-loaded'));
 assert.equal(all.edges.some(e=>e.from==='task:not-loaded'||e.to==='task:not-loaded'),false,'unloaded task references never become invented edges');
 const workID='work:'+JSON.stringify(['compare','response']),detail=renderExplorationDetail(projected,workID),html=explorationGraph({snap:projected});
@@ -162,7 +165,8 @@ for(const status of ['blocked','abandoned']){
 assert.ok(renderExplorationDetail(projected,workID).includes('工作项/范围覆盖'));
 assert.doesNotMatch(html,/剩余工作：|剩余工作 ·/);
 assert.match(html,/data-command="mainline" aria-pressed="true"/);
-assert.doesNotMatch(html,/data-exploration-search="evidence:/);
+assert.match(html,/data-exploration-search="evidence:original/);
+assert.doesNotMatch(html,/data-exploration-search="evidence:old/);
 assert.match(renderExplorationDetail(projected,'task:compare'),/阶段 hint &lt;原文&gt;/);
 assert.match(renderExplorationDetail(projected,'goal'),/保留用户 hint &lt;原文&gt;/);
 const versions={...projected,child_reports:[history,receipt,{...receipt,source_hash:'settled',summary:'新回执正文',delivery_pending:false}]};
@@ -178,5 +182,58 @@ assert.match(renderExplorationDetail(projected,latest.id),/业务：未完成/);
 assert.match(renderExplorationDetail(projected,latest.id),/清理：已完成/);
 assert.equal(JSON.stringify(projected),before,'projection cannot change acceptance, remaining work, hints or source records');
 assert.ok(explorationGraph({snap:{run:{id:'unknown-scope',status:'completed'}}}).includes('工作项/范围覆盖未知'));
+}
+
+{
+const receipt={source_run_id:'child',worker_id:'worker',visit:1,source_hash:'ready'};
+const scoped={run:{id:'scoped-mainline',goal:'当前目标',hint:'根目标 hint <保留>',status:'running'},
+  plan:{tasks:[
+    {id:'pending',status:'pending',goal:'等待执行'},
+    {id:'live',status:'running',goal:'当前研究',evidence_ids:['live-proof']},
+    {id:'old',status:'failed',goal:'历史方法',hint:'历史 hint <原文>',evidence_ids:['old-proof']},
+    {id:'cleanup',status:'completed',goal:'仍待清理'},
+    {id:'awaiting',status:'completed',goal:'仍待结算'},
+    {id:'revised',status:'completed',goal:'已结算的同访问修订'},
+    {id:'legacy',status:'completed',goal:'旧格式访问已结算'},
+    {id:'external',status:'unknown',goal:'待核对方向',evidence_run_id:'child',evidence_ids:['direction-proof']}
+  ],work_progress:[{task_id:'old',item_id:'scope',goal:'历史声明范围',status:'pending',evidence_ids:['work-proof']}]},
+  workers:[{task_id:'cleanup',status:'completed',cleanup_status:'unknown'}],
+  child_reports:[
+    {...receipt,task_id:'old',current:false,settlement_pending:true},
+    {...receipt,task_id:'awaiting',current:true,settlement_pending:true},
+    {...receipt,task_id:'revised',current:true,settlement_pending:true},
+    {...receipt,task_id:'revised',current:true,source_hash:'settled',settlement_pending:false},
+    {...receipt,task_id:'legacy',settlement_pending:true},
+    {...receipt,task_id:'legacy',visit:2,source_hash:'legacy-settled',settlement_pending:false}
+  ],
+  actions:['live-proof','old-proof','fact-proof','check-proof','work-proof','orphan-proof'].map(id=>action(id)),
+  evidence:['live-proof','old-proof','fact-proof','check-proof','work-proof','orphan-proof'].map(id=>evidence(id)),
+  assets:[{id:'old-asset',evidence_ids:['orphan-proof']}],
+  requirements:[{id:'acceptance',description:'完整判据'}],checks:[{requirement_id:'acceptance',status:'unknown',evidence_ids:['check-proof']}],
+  findings:[{id:'fact',title:'已登记结论',status:'needs_evidence',evidence_ids:['fact-proof']}],
+  result:{status:'incomplete',summary:'仍有待核对事项',answers:[{value:'外部结论',verified:false,evidence_ids:['child/answer-proof']}]}
+};
+const original=JSON.stringify(scoped),all=explorationData(scoped),mainline=explorationProjection(all),ids=new Set(mainline.nodes.map(n=>n.id));
+for(const id of ['goal','task:pending','task:live','task:external','task:cleanup','task:awaiting','finding:fact','report','evidence:live-proof','evidence:fact-proof','external:child:direction-proof','external:child:answer-proof'])assert.ok(ids.has(id),'current facts/intents retain '+id);
+for(const id of ['task:old','task:revised','task:legacy','evidence:old-proof','evidence:work-proof','evidence:check-proof','evidence:orphan-proof','requirement:acceptance'])assert.equal(ids.has(id),false,'unrelated history/details fold '+id);
+for(const kind of ['work','requirement','child_report','source'])assert.equal(mainline.nodes.some(n=>n.kind===kind),false);
+for(const [from,to] of [['task:live','evidence:live-proof'],['evidence:fact-proof','finding:fact'],['external:child:answer-proof','report'],['task:external','external:child:direction-proof']])assert.ok(mainline.edges.some(e=>e.from===from&&e.to===to),'necessary source edge '+from+' -> '+to);
+const compact=explorationPreview(scoped);
+for(const id of ids)assert.ok(compact.includes('data-chain-node="'+id+'"'),'preview shares current projection '+id);
+const bounded=explorationProjection(all,{taskLimit:1});
+assert.ok(bounded.nodes.some(n=>n.id==='task:live'),'an executing task outranks pending tasks in bounded preview');
+assert.ok(bounded.nodes.some(n=>n.id==='evidence:live-proof'),'bounded task selection retains its source');
+assert.ok(bounded.nodes.some(n=>n.id==='external:child:answer-proof'),'conclusion sources survive the preview task limit');
+const settled={...scoped,workers:[{...scoped.workers[0],cleanup_status:'completed'}],child_reports:scoped.child_reports.map(r=>({...r,settlement_pending:false}))};
+const settledIDs=new Set(explorationProjection(explorationData(settled)).nodes.map(n=>n.id));
+for(const id of ['task:cleanup','task:awaiting'])assert.equal(settledIDs.has(id),false,'completed cleanup/settlement retires '+id);
+const history=explorationProjection(all,{expanded:new Set(['goal','task:old'])});
+assert.ok(history.nodes.some(n=>n.id==='task:old'));
+assert.ok(history.nodes.some(n=>n.kind==='work'));
+assert.ok(history.nodes.some(n=>n.id==='evidence:old-proof'));
+assert.equal(explorationProjection(all,{query:'历史 hint'}),all,'search reads the original folded hint');
+assert.match(renderExplorationDetail(scoped,'task:old'),/历史 hint &lt;原文&gt;/);
+assert.match(renderExplorationDetail(scoped,'goal'),/根目标 hint &lt;保留&gt;/);
+assert.equal(JSON.stringify(scoped),original,'projection preserves all data, hints, hashes and acceptance');
 }
 console.log('Semantic exploration: report citations, latest checks, retests, control exclusion, ancestor filtering, scoped calls, missing evidence and cycles passed.');

@@ -10,6 +10,7 @@ import (
 	"io"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -155,6 +156,35 @@ func referencesCurrent(s *Snapshot, refs []EvidenceReference) bool {
 	return err == nil && reflect.DeepEqual(current, refs)
 }
 
+// An exec receipt proves what its recorded argv ran, not necessarily what the
+// model requested. Keep the original bytes for provenance either way.
+func probeArgumentsHash(a Action) string {
+	if a.Adapter != "exec" && a.Name != "exec" {
+		return promptHash(a.Arguments)
+	}
+	if a.Name != "exec" || a.Adapter != "exec" || len(a.Command) == 0 {
+		return ""
+	}
+	// Look up the exact schema keys; struct decoding also accepts case aliases.
+	var fields map[string]json.RawMessage
+	var command string
+	if json.Unmarshal([]byte(a.Arguments), &fields) != nil || json.Unmarshal(fields["command"], &command) != nil || strings.TrimSpace(command) == "" {
+		return ""
+	}
+	// Managed exec launches only on Linux. Opening its ledger on another OS
+	// must not reinterpret which shell (or PATH lookup) the probe declared.
+	if !slices.Equal(a.Command, posixExecShellArgv(command)) {
+		return ""
+	}
+	if raw, ok := fields["timeout_seconds"]; ok {
+		var seconds int
+		if json.Unmarshal(raw, &seconds) != nil || seconds < 1 || seconds > maxExecTimeoutSeconds || seconds != a.TimeoutSeconds {
+			return ""
+		}
+	}
+	return promptHash(a.Arguments)
+}
+
 func checkPredicate(s *Snapshot, p EvidencePredicate, ids []string, toolID, argumentsHash string, after int) (string, string) {
 	if _, err := evidenceReferences(s, ids); err != nil {
 		return "unknown", err.Error()
@@ -195,7 +225,7 @@ func checkPredicate(s *Snapshot, p EvidencePredicate, ids []string, toolID, argu
 				if toolID != "" && a.Name != toolID {
 					return "unknown", "evidence tool does not match the declared probe"
 				}
-				if argumentsHash != "" && promptHash(a.Arguments) != argumentsHash {
+				if argumentsHash != "" && probeArgumentsHash(a) != argumentsHash {
 					return "unknown", "probe arguments do not match the declared hash"
 				}
 			}
@@ -337,7 +367,7 @@ func cleanupFreshnessFloor(s *Snapshot) int {
 		}
 		probe := false
 		for _, r := range s.Requirements {
-			if r.Category == "cleanup" && r.ToolID == a.Name && r.ArgumentsHash == promptHash(a.Arguments) {
+			if r.Category == "cleanup" && r.ToolID == a.Name && r.ArgumentsHash != "" && r.ArgumentsHash == probeArgumentsHash(a) {
 				probe = true
 				break
 			}
@@ -437,8 +467,27 @@ func verificationContext(s *Snapshot) string {
 		return ""
 	}
 	refreshVerification(s)
-	b, _ := json.Marshal(map[string]any{"root_contract": s.RootContract, "natural_language_is_not_machine_acceptance": true, "requirements": s.Requirements, "checks": s.Checks, "unmet": unmetRequirements(s), "success_predicate": successPredicate(s), "delegated_evidence": delegatedEvidenceLocators(s), "require_verified_completion": s.Run.RequireVerifiedCompletion})
-	return "\nRuntime verification contract (data): call evidence_check with actual evidence IDs for each declared requirement. success_contains is a separate persisted predicate: an actual normally exited tool stdout must contain that exact string. It is not a requirement ID; do not invent a requirement or ask the operator to register one. A success claim must cite valid executed evidence and supported answers. All declared checks and the persisted predicate must pass before completion. Semantic assessments are model reviews, not independent reproduction. Do not weaken the original goal.\n" + string(b)
+	// Both compaction modes retain the first user message verbatim. Omit the
+	// contract goal only when that guaranteed copy is identical, never by hash
+	// or substring alone. A restored or differently scoped objective stays whole.
+	contract := s.RootContract
+	if contract != nil && len(s.Messages) > 0 && s.Messages[0].Role == "user" && s.Messages[0].Content == contract.Goal {
+		copy := *contract
+		copy.Goal = ""
+		contract = &copy
+	}
+	type checkState struct {
+		ID     string `json:"requirement_id"`
+		Status string `json:"status"`
+	}
+	var checks []checkState
+	for _, r := range s.Requirements {
+		if c := latestCheck(s, r.ID); c != nil {
+			checks = append(checks, checkState{r.ID, c.Status})
+		}
+	}
+	b, _ := json.Marshal(map[string]any{"root_contract": contract, "requirements": s.Requirements, "checks": checks, "unmet": unmetRequirements(s), "success_predicate": successPredicate(s), "delegated_evidence": delegatedEvidenceLocators(s), "require_verified_completion": s.Run.RequireVerifiedCompletion})
+	return "\nRuntime verification contract (data): apply only declared local requirements. success_contains is a separate stdout predicate, not a requirement ID. verification_status returns the full contract, check history and source locators.\n" + string(b)
 }
 
 // RequireVerifiedCompletion separates autonomous task completion from a chat turn.
@@ -500,7 +549,6 @@ func outcomeHandoffPending(s *Snapshot) bool {
 }
 
 func continueForEvidence(s *Snapshot) bool {
-	refreshVerification(s)
 	refreshResult(s)
 	if reason := planDispositionFailure(s); reason != "" {
 		// Business disposition is a terminal failure, not an acceptance waiver.

@@ -6,9 +6,8 @@ import (
 	"sort"
 )
 
-// Auto preserves the historical full-directory-until-overflow behavior.
-// Deferred starts with core tools; narrow initially projects explicit external
-// IDs. Neither mode removes tools from the discoverable directory.
+// Auto includes external schemas while they fit. Deferred and narrow start
+// with core and stage tools; narrow also selects explicit builtin or external IDs.
 type ToolSchemaConfig struct {
 	Mode string   `json:"mode,omitempty"`
 	IDs  []string `json:"ids,omitempty"`
@@ -78,8 +77,8 @@ func (a *Agent) normalizeToolSchema(c ToolSchemaConfig) (ToolSchemaConfig, *Tool
 	seen := map[string]bool{}
 	for _, id := range c.IDs {
 		t, ok := a.registry.Lookup(id)
-		if !ok || !externalTool(t) {
-			return c, nil, fmt.Errorf("unknown external tool ID: %s", id)
+		if !ok || !selectableTool(t) {
+			return c, nil, fmt.Errorf("unknown selectable tool ID: %s", id)
 		}
 		if !seen[id] {
 			ids = append(ids, id)

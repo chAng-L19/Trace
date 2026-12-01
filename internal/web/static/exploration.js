@@ -11,11 +11,13 @@ import {reportDownloads} from './delivery.js';
 // LuaN1aoAgentv2 a035429766746866bcab30550cd0aac9c539be04, GraphView.tsx
 // and graph.test.ts: dim non-neighbors; Trace keeps parallel relations, not a tree.
 // pi 8a7b0c03dfb702663acafb6dc29f8acaa4ffe391, tree-selector.ts (MIT).
+// Sapper title/description/doc layers and Cairn facts/intents guide the mainline.
 // Typed reasoning, provenance disclosure and ancestor-preserving filtering only;
 // this projects Trace Store references, not tool activity or a second graph ledger.
 // Projection/change detection: Cairn 8e7e0ea67552383851dfcabfba0c4e9c8d007878,
 // server/static/index.html buildElements/updateGraph; Sapper v2
 // 7b75e6f1f5d5b4ae0c55878b0dd0994d9b08f1fb, lib/view_template.html refresh.
+const finishedTaskStates=new Set(['completed','verified','failed','cancelled','blocked','abandoned','superseded']);
 const workStates={pending:'待续',scheduled:'已安排续作',verified:'验收通过',unknown:'待核对',blocked:'受阻（显式处置）',abandoned:'已放弃（显式处置）'};
 const kinds={work:'工作项/范围覆盖',goal:'研究目标',intent:'探索方向',observation:'关联证据',requirement:'验收验证',finding:'登记发现',report:'研究报告',child_report:'子报告',source:'固定版本来源',external:'外部证据'};
 const references=record=>[...new Set([...(record?.evidence_ids||[]),...(record?.references||[]).map(ref=>ref.id)].filter(Boolean))];
@@ -41,28 +43,31 @@ export function explorationSubset(data,kind){
   for(let i=0;i<ancestors.length;i++)for(const e of data.edges)if(e.to===ancestors[i]&&!visited.has(e.from)){visible.add(e.from);visited.add(e.from);ancestors.push(e.from)}
   return {nodes:data.nodes.filter(n=>visible.has(n.id)),edges:data.edges.filter(e=>visible.has(e.from)&&visible.has(e.to))};
 }
-export function explorationProjection(data,{projection='mainline',kind='',expanded=new Set(),query=''}={}){
+export function explorationProjection(data,{projection='mainline',kind='',expanded=new Set(),query='',taskLimit=Infinity}={}){
   if(query.trim())return data;
   if(kind)return explorationSubset(data,kind);
   if(projection==='all')return data;
-  const visible=new Set(data.nodes.filter(n=>['goal','intent','work','requirement','finding','report'].includes(n.kind)).map(n=>n.id));
-  const current=new Map(),known=new Set();
-  for(const n of data.nodes.filter(n=>n.kind==='child_report')){
-    const key=n.record.task_id||n.record.source_run_id;
-    if(n.record.current===false)continue;
-    if(n.record.current===true){visible.add(n.id);known.add(key)}
-    else current.set(key,n);
+  const tasks=data.nodes.filter(n=>n.kind==='intent'&&n.current);
+  const priority=n=>n.record.status==='pending'?3:n.record.status==='blocked_capability'?2:finishedTaskStates.has(n.record.status)?1:0;
+  const selected=tasks.sort((a,b)=>priority(a)-priority(b)||(b.recent??-1)-(a.recent??-1)).slice(0,taskLimit);
+  const visible=new Set(data.nodes.filter(n=>['goal','finding','report'].includes(n.kind)).map(n=>n.id));
+  for(const n of selected)visible.add(n.id);
+  const nodes=new Map(data.nodes.map(n=>[n.id,n]));
+  // Keep the recorded sources of current directions and conclusions visible.
+  for(const e of data.edges){
+    if(visible.has(e.from)&&nodes.get(e.from)?.kind==='intent'&&['observation','external'].includes(nodes.get(e.to)?.kind))visible.add(e.to);
+    if(visible.has(e.to)&&['finding','report'].includes(nodes.get(e.to)?.kind)&&['observation','external'].includes(nodes.get(e.from)?.kind))visible.add(e.from);
   }
-  for(const [key,n] of current)if(!known.has(key))visible.add(n.id);
   for(const id of expanded){
-    if(!data.nodes.some(n=>n.id===id))continue;
+    if(!nodes.has(id))continue;
     visible.add(id);
-    const children=data.edges.filter(e=>e.from===id).map(e=>e.to);
-    for(const child of children){
-      visible.add(child);
-      if(data.nodes.some(n=>n.id===child&&n.kind==='child_report'))for(const e of data.edges)if(e.from===child)visible.add(e.to);
+    for(const e of data.edges){
+      if(e.from===id){
+        visible.add(e.to);
+        if(nodes.get(e.to)?.kind==='child_report')for(const source of data.edges)if(source.from===e.to)visible.add(source.to);
+      }
+      if(e.to===id)visible.add(e.from);
     }
-    for(const e of data.edges)if(e.to===id)visible.add(e.from);
   }
   return {nodes:data.nodes.filter(n=>visible.has(n.id)),edges:data.edges.filter(e=>visible.has(e.from)&&visible.has(e.to))};
 }
@@ -94,6 +99,17 @@ export function childReportCounts(snap){
 export function explorationData(snap){
   const nodes=[],edges=[],run=snap.run||{},tasks=snap.plan?.tasks||[],progress=snap.plan?.work_progress||[],evidence=snap.evidence||[];
   const seenEdges=new Set(),missing=new Set(),presentations=new Map(evidence.map(e=>[e.id,evidencePresentation(e,snap)]));
+  const reportGroups=childReportGroups(snap.child_reports),recent=new Map(reportGroups.map((g,i)=>[g.report.task_id,i]));
+  const currentReports=new Map();
+  for(const {report} of reportGroups){
+    if(report.current===false)continue;
+    const key=report.task_id||report.source_run_id;
+    if(report.current===true||currentReports.get(key)?.current!==true)currentReports.set(key,report);
+  }
+  const unsettled=new Set([
+    ...(snap.workers||[]).filter(w=>['starting','running','cancelling','paused','uncertain'].includes(w.status)||w.cleanup_status!=='completed').map(w=>w.task_id),
+    ...[...currentReports.values()].filter(r=>r.delivery_pending||r.settlement_pending).map(r=>r.task_id)
+  ]);
   const add=(id,kind,title,state,record,summary='')=>{
     const t=evidenceText(title,kinds[kind],80),s=evidenceText(summary,'此处保留'+kinds[kind]+'的原始记录；展开详情阅读原文。',180);
     const node={id,kind,title:t.value,summary:s.value,original:{title:t.original,summary:s.original},state,record,search:[id,title,summary,t.value,s.value,state,record.call_id,record.request_id,record.child_run_id,record.hint,record.next_action,record.reason].filter(Boolean).join(' ').toLowerCase()};nodes.push(node);return node;
@@ -113,7 +129,7 @@ export function explorationData(snap){
     return ref.node_id;
   };
   add('goal','goal','研究目标','运行：'+label(run.status),run,run.goal||'尚未填写研究目标');
-  for(const t of tasks){add('task:'+t.id,'intent',t.goal||'探索方向',t.history_incomplete?'历史信息不完整':'运行：'+label(t.status),t,t.error?'执行说明：'+t.error:t.completion_criteria?'完成条件：'+t.completion_criteria:t.success_contains?'精确判据：'+t.success_contains:'计划记录中的探索方向');edge('goal','task:'+t.id,'计划方向');for(const d of t.dependencies||[])edge('task:'+d,'task:'+t.id,'依赖');}
+  for(const t of tasks){const node=add('task:'+t.id,'intent',t.goal||'探索方向',t.history_incomplete?'历史信息不完整':'运行：'+label(t.status),t,t.error?'执行说明：'+t.error:t.completion_criteria?'完成条件：'+t.completion_criteria:t.success_contains?'精确判据：'+t.success_contains:'计划记录中的探索方向');node.current=!finishedTaskStates.has(t.status)||unsettled.has(t.id);node.recent=recent.get(t.id);edge('goal','task:'+t.id,'计划方向');for(const d of t.dependencies||[])edge('task:'+d,'task:'+t.id,'依赖');}
   for(const p of progress){
     const id='work:'+JSON.stringify([p.task_id,p.item_id]);
     add(id,'work',p.goal,'工作项：'+(workStates[p.status]||p.status||'待核对'),p,[p.next_action,p.reason].filter(Boolean).join('；'));
@@ -130,7 +146,7 @@ export function explorationData(snap){
   for(const a of snap.assets||[])if(a.source_task_id&&tasks.some(t=>t.id===a.source_task_id))for(const id of a.evidence_ids||[])edge('task:'+a.source_task_id,evidenceNode(id,a.source_run_id||run.id),'资产引用');
   for(const r of snap.requirements||[]){const c=latest.get(r.id);add('requirement:'+r.id,'requirement',r.description,c?({pass:'判据通过',fail:'判据未通过',unknown:'待核对'}[c.status]||c.status):'待验证',{requirement:r,check:c},c?.reason||'尚无验收检查记录');edge('goal','requirement:'+r.id,'验收要求');for(const id of references(c))edge(evidenceNode(id),'requirement:'+r.id,'检查引用');}
   for(const f of snap.findings||[]){add('finding:'+f.id,'finding',f.title,findingStates[f.status]||label(f.status),f,f.impact||'尚未记录影响说明');for(const id of references(f))edge(evidenceNode(id),'finding:'+f.id,'发现引用');for(const t of f.retests||[])for(const id of references(t))edge(evidenceNode(id),'finding:'+f.id,'复测引用');}
-  for(const group of childReportGroups(snap.child_reports)){
+  for(const group of reportGroups){
     const report=group.report,key=group.key,id='child-report:'+key,source='child-source:'+key;
     add(id,'child_report','子报告 · '+(report.task_id||report.source_run_id),'运行：'+label(report.run_status)+' · 业务：'+label(report.result_status),report,report.summary).versions=group.versions;
     edge(tasks.some(t=>t.id===report.task_id)?'task:'+report.task_id:'goal',id,'子结算报告');
@@ -270,7 +286,7 @@ export function explorationGraph(s){
   return `<div class="exploration-view" data-exploration-run="${esc(s.snap.run.id)}">${replay}
     <p class="note mono">来源运行 ${esc(s.snap.run.id)} · ${all.nodes.filter(n=>n.kind==='intent').length} 个方向 · ${all.nodes.filter(n=>n.kind==='observation').length} 条关联观测${view.kind?' · 当前类型筛选：'+kinds[view.kind]:''}</p><div class="exploration-toolbar"><label>查找探索节点<input id="exploration-search" data-ephemeral="true" type="search" value="${esc(query)}" placeholder="目标、方向、证据或报告…"></label>${btn('exploration-locate','定位下一个')}<span id="exploration-match-count" class="note" role="status">${query?'匹配 '+matches.length+' 个节点':nodes.length+' / '+all.nodes.length+' 个节点 · '+edges.length+' 条关系'}</span></div>
     <div class="exploration-legend" aria-label="按节点类型查看">${btn('exploration-control','任务主线',`data-command="mainline" aria-pressed="${view.projection==='mainline'&&!view.kind}"`)}${btn('exploration-control','全部 · '+all.nodes.length,`data-command="kind" data-kind="" aria-pressed="${view.projection==='all'&&!view.kind}"`)}${view.expanded.size?btn('exploration-control','收起明细','data-command="collapse"'):''}${Object.entries(kinds).map(([k,v])=>btn('exploration-control',v+' · '+all.nodes.filter(n=>n.kind===k).length,`data-command="kind" data-kind="${k}" aria-pressed="${view.kind===k}"`)).join('')}</div>
-    <div class="exploration-controls" aria-label="探索图视图控制">${btn('exploration-control','−','data-command="out" aria-label="缩小探索图"')}${btn('exploration-control','+','data-command="in" aria-label="放大探索图"')}<output class="exploration-zoom" aria-live="polite">${Math.round(view.zoom*100)}%</output>${btn('exploration-control','适应全图','data-command="fit"')}${btn('exploration-control','100%','data-command="actual"')}<span class="note">${query.trim()?'搜索覆盖全量节点 · ':view.kind?'所选类型、上游链路与直接下游 · ':view.projection==='mainline'?'任务主线 · 从节点详情展开来源、证据与历史 visit · ':''}拖动空白平移 · 右下角拖动尺寸 · 点击连线高亮 · 节点打开详情</span></div>
+    <div class="exploration-controls" aria-label="探索图视图控制">${btn('exploration-control','−','data-command="out" aria-label="缩小探索图"')}${btn('exploration-control','+','data-command="in" aria-label="放大探索图"')}<output class="exploration-zoom" aria-live="polite">${Math.round(view.zoom*100)}%</output>${btn('exploration-control','适应全图','data-command="fit"')}${btn('exploration-control','100%','data-command="actual"')}<span class="note">${query.trim()?'搜索覆盖全量节点 · ':view.kind?'所选类型、上游链路与直接下游 · ':view.projection==='mainline'?'当前方向与结论 · 保留引用来源，工作项、判据与历史按需展开 · ':''}拖动空白平移 · 右下角拖动尺寸 · 点击连线高亮 · 节点打开详情</span></div>
     <div class="exploration-selection" aria-live="polite"><span class="note">选择连线或节点查看上下游链路</span>${btn('exploration-control','清除高亮','data-command="clear"')}</div>
     <div class="graph-shell exploration-canvas" data-scroll="execution-lineage" tabindex="0" style="${view.size||''}" aria-label="探索图视口，可用方向键或滚动条移动，右下角拖动调整尺寸"><svg data-natural-width="${width}" data-natural-height="${height}" width="${width*view.zoom}" height="${height*view.zoom}" viewBox="0 0 ${width} ${height}" role="group" aria-label="研究目标、探索方向、观测与发现关系图"><defs><marker id="exploration-arrow" markerWidth="7" markerHeight="7" refX="6" refY="3" orient="auto"><path d="M0,0 L6,3 L0,6" fill="currentColor"/></marker></defs>
     ${edges.map((e,i)=>{const {d,x,y,detour}=routes[i];return `<g id="${esc('exploration-edge-'+s.snap.run.id+'-'+encodeURIComponent(JSON.stringify([e.from,e.to,e.relation])))}" class="exploration-edge ${e.from==='goal'?'membership':''} ${detour?'detour':''}" data-action="exploration-chain" data-from="${esc(e.from)}" data-to="${esc(e.to)}" data-relation="${esc(e.relation)}" role="button" tabindex="0" aria-label="高亮链路：${esc(e.relation)}" aria-pressed="false"><path class="edge-hit" d="${d}"/><path class="edge-line" d="${d}" marker-end="url(#exploration-arrow)"/><text x="${x}" y="${y}">${esc(e.relation)}</text><title>${esc(e.relation)}</title></g>`}).join('')}

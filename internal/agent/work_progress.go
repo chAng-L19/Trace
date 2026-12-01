@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -16,10 +17,12 @@ type WorkItem struct {
 }
 
 type RemainingWork struct {
-	ID          string   `json:"id"`
-	Goal        string   `json:"goal"`
-	NextAction  string   `json:"next_action"`
-	EvidenceIDs []string `json:"evidence_ids,omitempty"`
+	ID           string   `json:"id"`
+	Goal         string   `json:"goal"`
+	NextAction   string   `json:"next_action"`
+	EvidenceIDs  []string `json:"evidence_ids,omitempty"`
+	SourceRunID  string   `json:"source_run_id,omitempty"`
+	SourceItemID string   `json:"source_item_id,omitempty"`
 }
 
 type WorkReference struct {
@@ -158,7 +161,8 @@ func validateWorkLinks(tasks []PlanTask) error {
 }
 
 func sameTaskWork(a, b PlanTask) bool {
-	return valueHash(a.WorkItems) == valueHash(b.WorkItems) && valueHash(a.Continues) == valueHash(b.Continues)
+	// The requested deliverable follows the work, including across a replacement.
+	return a.ReportPolicy == b.ReportPolicy && valueHash(a.WorkItems) == valueHash(b.WorkItems) && valueHash(a.Continues) == valueHash(b.Continues)
 }
 
 // Merge only source-bound work declarations. Missing later claims cannot erase
@@ -168,7 +172,13 @@ func mergeRemainingWork(t *PlanTask, child *Snapshot) bool {
 		return false
 	}
 	changed := false
-	for _, item := range child.Result.Remaining {
+	items := append([]RemainingWork(nil), child.Result.Remaining...)
+	sort.Slice(items, func(i, j int) bool { return items[i].ID < items[j].ID })
+	for _, item := range items {
+		if _, reason := unresolvedLegacyRemaining(*t, child, item); reason != "" {
+			continue
+		}
+		item, _ = inheritedRemainingWork(*t, child, item)
 		known := false
 		for _, declared := range t.WorkItems {
 			known = known || declared.ID == item.ID
@@ -182,6 +192,108 @@ func mergeRemainingWork(t *PlanTask, child *Snapshot) bool {
 		}
 	}
 	return changed
+}
+
+// Child declarations and finite task items have separate source identities.
+// A collision is received under its original run/item pair; the raw child
+// declaration stays unchanged and no work is dispatched by this projection.
+func inheritedRemainingWork(task PlanTask, child *Snapshot, item RemainingWork) (RemainingWork, string) {
+	if previous, reason := unresolvedLegacyRemaining(task, child, item); reason != "" {
+		return previous, reason
+	}
+	original := item.ID
+	item.SourceRunID, item.SourceItemID = child.Run.ID, original
+	conflict := ""
+	for _, declared := range task.WorkItems {
+		if declared.ID == original && declared.Goal != item.Goal {
+			conflict = declared.Goal
+			break
+		}
+	}
+	for _, declared := range task.Remaining {
+		if declared.ID == original && (declared.Goal != item.Goal || declared.NextAction != item.NextAction || declared.SourceRunID != child.Run.ID || declared.SourceItemID != original) {
+			conflict = declared.Goal
+			break
+		}
+	}
+	for _, previous := range task.Remaining {
+		if previous.SourceRunID == child.Run.ID && previous.SourceItemID == original && previous.Goal == item.Goal && previous.NextAction == item.NextAction {
+			item.ID = previous.ID
+			if conflict != "" {
+				return item, inheritedRemainingConflict(task, child, item, original, conflict)
+			}
+			return item, ""
+		}
+	}
+	if conflict == "" {
+		return item, ""
+	}
+
+	item.ID = child.Run.ID + "/" + original
+	for {
+		reserved := false
+		for _, declared := range child.Result.Remaining {
+			reserved = reserved || declared.ID == item.ID
+		}
+		for _, declared := range task.WorkItems {
+			reserved = reserved || declared.ID == item.ID
+		}
+		for _, declared := range task.Remaining {
+			reserved = reserved || declared.ID == item.ID
+		}
+		if !reserved {
+			break
+		}
+		item.ID = child.Run.ID + "/" + item.ID
+	}
+	return item, inheritedRemainingConflict(task, child, item, original, conflict)
+}
+
+// A display ID cannot identify the original child after a retry. Consider only
+// declarations not already pinned by a complete source identity.
+func legacyRemainingCandidates(task PlanTask, child *Snapshot, previous RemainingWork) []string {
+	if previous.SourceRunID != "" || previous.SourceItemID != "" {
+		return nil
+	}
+	var candidates []string
+	for _, item := range child.Result.Remaining {
+		if item.Goal != previous.Goal || item.NextAction != previous.NextAction {
+			continue
+		}
+		bound := false
+		for _, row := range task.Remaining {
+			bound = bound || row.SourceRunID == child.Run.ID && row.SourceItemID == item.ID && row.Goal == item.Goal && row.NextAction == item.NextAction
+		}
+		if bound {
+			continue
+		}
+		encoded := previous.ID
+		for encoded != item.ID && strings.HasPrefix(encoded, child.Run.ID+"/") {
+			encoded = strings.TrimPrefix(encoded, child.Run.ID+"/")
+		}
+		if encoded == item.ID {
+			candidates = append(candidates, item.ID)
+		}
+	}
+	return candidates
+}
+
+func legacyRemainingReason(task PlanTask, child *Snapshot, previous RemainingWork, candidates []string) string {
+	return fmt.Sprintf("legacy remaining %s/%s has no pinned source identity; candidate child %s items %s require explicit provenance reconciliation; existing continuation references are preserved", task.ID, previous.ID, child.Run.ID, strings.Join(candidates, ", "))
+}
+
+func unresolvedLegacyRemaining(task PlanTask, child *Snapshot, item RemainingWork) (RemainingWork, string) {
+	for _, previous := range task.Remaining {
+		candidates := legacyRemainingCandidates(task, child, previous)
+		if hasString(candidates, item.ID) {
+			return previous, legacyRemainingReason(task, child, previous, candidates)
+		}
+	}
+	return RemainingWork{}, ""
+}
+
+func inheritedRemainingConflict(task PlanTask, child *Snapshot, item RemainingWork, original, conflict string) string {
+	return fmt.Sprintf("task %s item %s goal %q conflicts with child %s remaining %s goal %q; received separately as %s; explicitly continue this obligation without changing either source", task.ID, original, conflict, child.Run.ID, original, item.Goal, item.ID)
 }
 
 func progressTasks(s *Snapshot, ref WorkReference, includeOrigin bool) []PlanTask {
@@ -214,9 +326,6 @@ func progressTasks(s *Snapshot, ref WorkReference, includeOrigin bool) []PlanTas
 	return out
 }
 
-func workItemProof(source *Snapshot, t PlanTask, item WorkItem) []string {
-	return workItemProofs(source, t, []WorkItem{item})[valueHash(item)]
-}
 func workItemProofs(source *Snapshot, t PlanTask, items []WorkItem) map[string][]string {
 	if source == nil || source.Run.Deleted || !taskDone(t) || !taskScopeMatches(source, t) {
 		return nil
@@ -254,6 +363,8 @@ func refreshWorkProgress(s *Snapshot, sourceFor func(string) *Snapshot) {
 	// Validate each source ledger once for all its declared finite items.
 	proofs := map[string]map[string][]string{}
 	bindings := map[string]bool{}
+	continuations := map[string]bool{}
+	conflicts := map[WorkReference]string{}
 	for _, task := range s.Plan.Tasks {
 		if !taskDone(task) && !settledStage(s, task) {
 			continue
@@ -269,8 +380,19 @@ func refreshWorkProgress(s *Snapshot, sourceFor func(string) *Snapshot) {
 		if task.ChildRunID != "" && source != nil {
 			_, issues := collectRemainingDeclarations(source)
 			var reasons []string
+			for _, previous := range task.Remaining {
+				if candidates := legacyRemainingCandidates(task, source, previous); len(candidates) > 0 {
+					reasons = append(reasons, legacyRemainingReason(task, source, previous, candidates))
+				}
+			}
 			for _, issue := range issues {
 				reasons = append(reasons, issue.Repair)
+			}
+			for _, item := range source.Result.Remaining {
+				qualified, reason := inheritedRemainingWork(task, source, item)
+				if reason != "" {
+					conflicts[workReference(task, qualified.ID)] = reason
+				}
 			}
 			if len(reasons) > 0 {
 				s.Plan.WorkProgress = append(s.Plan.WorkProgress, WorkProgress{WorkReference: WorkReference{TaskID: task.ID}, Status: "invalid", Reason: strings.Join(reasons, "; ")})
@@ -283,6 +405,7 @@ func refreshWorkProgress(s *Snapshot, sourceFor func(string) *Snapshot) {
 		if !bindings[task.ID] {
 			continue
 		}
+		continuations[task.ID] = remainingContinuationVerified(task, source)
 		items := append([]WorkItem(nil), task.WorkItems...)
 		for _, ref := range task.Continues {
 			if origin, err := planTask(s, ref.TaskID); err == nil {
@@ -317,13 +440,13 @@ func refreshWorkProgress(s *Snapshot, sourceFor func(string) *Snapshot) {
 			s.Plan.WorkProgress = append(s.Plan.WorkProgress, p)
 		}
 		for _, item := range source.Remaining {
-			p := WorkProgress{WorkReference: workReference(source, item.ID), Goal: item.Goal, NextAction: item.NextAction, Status: "pending"}
+			p := WorkProgress{WorkReference: workReference(source, item.ID), Goal: item.Goal, NextAction: item.NextAction, Status: "pending", Reason: conflicts[workReference(source, item.ID)]}
 			for _, candidate := range progressTasks(s, p.WorkReference, false) {
 				if candidate.ID == source.ID {
 					continue
 				}
 				p.TaskIDs = append(p.TaskIDs, candidate.ID)
-				if taskDone(candidate) && bindings[candidate.ID] {
+				if taskDone(candidate) && continuations[candidate.ID] {
 					p.Status, p.Reason = "verified", ""
 					break
 				}
@@ -349,27 +472,28 @@ func workProgressGaps(s *Snapshot) []string {
 	}
 	for _, t := range s.Plan.Tasks {
 		for _, item := range t.WorkItems {
-			if !workProgressResolved(s.Plan, workReference(t, item.ID), false) {
+			if workProgressStatus(s.Plan, workReference(t, item.ID)) != "verified" {
 				gaps = append(gaps, "unmet finite work coverage: "+t.ID+"/"+item.ID)
 			}
 		}
 		for _, item := range t.Remaining {
-			if !workProgressResolved(s.Plan, workReference(t, item.ID), true) {
-				gaps = append(gaps, "remaining work requires a settled continuation or explicit stage disposition: "+t.ID+"/"+item.ID)
+			if workProgressStatus(s.Plan, workReference(t, item.ID)) != "verified" {
+				gaps = append(gaps, "unverified remaining work: "+t.ID+"/"+item.ID)
 			}
 		}
 	}
 	return append(gaps, rootWorkProgressGaps(s)...)
 }
 
-func workProgressResolved(p PlanState, ref WorkReference, disposition bool) bool {
+func workProgressStatus(p PlanState, ref WorkReference) string {
 	for _, progress := range p.WorkProgress {
 		if progress.WorkReference == ref {
-			return progress.Status == "verified" || disposition && (progress.Status == "blocked" || progress.Status == "abandoned") && progress.Reason != ""
+			return progress.Status
 		}
 	}
-	return false
+	return "pending"
 }
+
 func workItemsSchema() map[string]any {
 	predicate := map[string]any{"type": "object", "properties": map[string]any{
 		"kind":  map[string]any{"type": "string", "enum": []string{"contains", "equals", "regex", "json_equals"}},
@@ -395,6 +519,30 @@ func cloneRemainingWork(items []RemainingWork) []RemainingWork {
 		out[i].EvidenceIDs = append([]string(nil), out[i].EvidenceIDs...)
 	}
 	return out
+}
+
+// A lifecycle completion is not proof of an outstanding goal. Apply the
+// continuation's declared predicates to its bound observations without adding
+// new machine criteria to ordinary research tasks.
+func remainingContinuationVerified(task PlanTask, source *Snapshot) bool {
+	if source == nil || unresolvedWorkActions(source) || !taskScopeMatches(source, task) || task.SuccessContains == "" && len(task.Requirements) == 0 {
+		return false
+	}
+	if task.ChildRunID != "" && !businessResultReady(source) {
+		return false
+	}
+	if len(task.Requirements) > 0 && !taskRequirementsSatisfied(source, task) {
+		return false
+	}
+	if task.SuccessContains == "" {
+		return true
+	}
+	for _, id := range acceptanceEvidenceIDs(source) {
+		if output, ok := verifiedOutput(source, id); ok && strings.Contains(output, task.SuccessContains) {
+			return true
+		}
+	}
+	return false
 }
 
 // Reuse the established complete task/worker/context/visit/settlement binding.
@@ -461,8 +609,8 @@ func continuationSourceReady(parent *Snapshot, task PlanTask, source *Snapshot, 
 }
 func (a *Agent) checkContinuationsLocked(parent *Snapshot, task PlanTask) error {
 	for _, ref := range task.Continues {
-		if workProgressResolved(parent.Plan, ref, true) {
-			return &WorkAlreadyResolvedError{Reference: ref}
+		if err := continuationHold(parent.Plan, ref); err != nil {
+			return err
 		}
 		sourceTask, err := continuationSourceTask(parent, ref)
 		if err != nil {
@@ -488,4 +636,14 @@ type WorkAlreadyResolvedError struct{ Reference WorkReference }
 
 func (e *WorkAlreadyResolvedError) Error() string {
 	return fmt.Sprintf("work %s/%s is already resolved; declare a new explicit obligation for new work", e.Reference.TaskID, e.Reference.ItemID)
+}
+
+// Verified work cannot be dispatched again. A retired task remains retired,
+// while an explicit new task may continue its still-unverified obligation.
+func continuationHold(plan PlanState, ref WorkReference) error {
+	switch status := workProgressStatus(plan, ref); status {
+	case "verified":
+		return &WorkAlreadyResolvedError{Reference: ref}
+	}
+	return nil
 }

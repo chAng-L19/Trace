@@ -76,7 +76,7 @@ func TestMCPDisabledSelectionSaveResumeAndReenable(t *testing.T) {
 			if _, err = off.AddMCP(ctx, mcp.Config{Name: cfg.Name, Disabled: true}); err != nil {
 				t.Fatal(err)
 			}
-			if found, err := off.SearchTools("", 0, 10); err != nil || found.Total != 0 {
+			if found, err := off.SearchTools(cfg.Name, 0, 10); err != nil || found.Total != 0 {
 				t.Fatalf("disabled directory: %+v %v", found, err)
 			}
 			saved, err := off.store.Load(id)

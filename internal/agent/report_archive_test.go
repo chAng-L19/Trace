@@ -320,28 +320,49 @@ func TestU7ReportMilestonesAndTranslationNegativeControls(t *testing.T) {
 func u7TranslationResponse(request ModelRequest) (ModelResponse, error) {
 	for i := len(request.Messages) - 1; i >= 0; i-- {
 		m := request.Messages[i]
-		at := strings.Index(m.Content, "Pending source-bound documents: ")
-		if at < 0 {
+		payload, ok := strings.CutPrefix(m.Content, reportDeliveryInstruction)
+		if m.Role != "user" || !ok {
 			continue
 		}
-		// JSON uses source/subject snake-case, decode those explicitly.
-		var docs []map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(m.Content[at+len("Pending source-bound documents: "):]), &docs); err != nil {
+		var docs []reportDeliveryDocument
+		if err := json.Unmarshal([]byte(payload), &docs); err != nil {
 			return ModelResponse{}, err
 		}
-		body := u7Text
-		for _, doc := range docs {
-			var kind string
-			json.Unmarshal(doc["kind"], &kind)
-			if kind == "final" {
-				json.Unmarshal(doc["source_digest"], &body.SourceDigest)
+		if len(docs) != 1 || docs[0].SourceDigest == "" || docs[0].SubjectID == "" {
+			return ModelResponse{}, fmt.Errorf("expected one source-bound delivery document")
+		}
+		doc := docs[0]
+		body := doc.Existing
+		body.SourceDigest = doc.SourceDigest
+		language := ""
+		switch {
+		case len(doc.MissingLanguages) == 1:
+			language = doc.MissingLanguages[0]
+		case len(doc.MissingLanguages) == 0 && len(doc.MissingAttachments) > 0:
+			language = "en"
+			if len(reportMissingImages(ReportText{ZhCN: body.ZhCN}, doc.Source.Attachments)) != 0 {
+				language = "zh-CN"
 			}
 		}
-		if body.SourceDigest == "" {
-			return ModelResponse{}, fmt.Errorf("missing final digest")
+		switch language {
+		case "zh-CN":
+			body.ZhCN = u7Text.ZhCN
+		case "en":
+			body.En = u7Text.En
+		default:
+			return ModelResponse{}, fmt.Errorf("expected one language or attachment correction for %s", doc.SubjectID)
 		}
-		raw, _ := json.Marshal(map[string]any{"trace_report": body})
-		return ModelResponse{Content: string(raw)}, nil
+		var submission reportSubmission
+		switch doc.Kind {
+		case "final":
+			submission.ReportText = body
+		case "stage", "finding":
+			submission.Documents = []reportTranslation{{Kind: doc.Kind, SubjectID: doc.SubjectID, ReportText: body}}
+		default:
+			return ModelResponse{}, fmt.Errorf("unknown report kind %q", doc.Kind)
+		}
+		raw, err := json.Marshal(map[string]reportSubmission{"trace_report": submission})
+		return ModelResponse{Content: string(raw)}, err
 	}
 	return ModelResponse{}, fmt.Errorf("missing delivery request")
 }
@@ -377,31 +398,32 @@ func TestU7PiGoalOnlyBilingualDeliveryAndToolGate(t *testing.T) {
 			a.SetSuccessContains("u7-proof")
 			id := createTestRun(t, a)
 			s, err := a.Run(context.Background(), id)
-			wantCalls := 3
-			if mode == "missing" || mode == "tool" {
-				wantCalls = 4
-			}
-			if err != nil && mode != "provider_error" || calls != wantCalls || len(s.Actions) != 1 || len(pendingToolCalls(&s)) != 0 || s.Result.Status != "success" || s.Result.CleanupStatus != "unknown" {
+			if err != nil || calls != 3 || len(s.Actions) != 1 || len(pendingToolCalls(&s)) != 0 || s.Result.Status != "success" || s.Result.CleanupStatus != "unknown" {
 				t.Fatalf("delivery changed execution/business: calls=%d actions=%d result=%+v err=%v", calls, len(s.Actions), s.Result, err)
 			}
-			if mode != "provider_error" {
-				if s.Run.Status != StatusCompleted || s.Reports[len(s.Reports)-1].TranslationStatus != "complete" {
-					t.Fatalf("goal-only bilingual delivery: %+v", s)
+			if mode != "translate" {
+				reason := "report_delivery_no_progress"
+				if mode == "provider_error" {
+					reason = "report_delivery_error"
 				}
-			} else {
-				if s.Run.Status != StatusFailed || s.Run.PauseReason != "" || !s.ReportDelivery.Pending {
-					t.Fatalf("missing content claimed completion: %+v", s.Run)
+				if s.Run.Status != StatusPaused || s.Run.PauseReason != reason || !reportDeliveryPending(&s) || s.ReportDelivery.Error == "" || store.ReportFilesComplete(&s) {
+					t.Fatalf("expected a durable %s pause, got %+v / %+v", reason, s.Run, s.ReportDelivery)
 				}
+				actions := valueHash(s.Actions)
 				a.provider = settlementProviderFunc(func(_ context.Context, r ModelRequest) (ModelResponse, error) {
-					if len(r.Tools) > 0 {
-						t.Error("resume exposed tools")
+					calls++
+					if len(r.Tools) != 0 || r.Purpose != "report_delivery" {
+						return ModelResponse{}, fmt.Errorf("explicit resume left report-only delivery")
 					}
 					return u7TranslationResponse(r)
 				})
 				s, err = a.Run(context.Background(), id)
-				if err != nil || s.Run.Status != StatusCompleted || len(s.Actions) != 1 || s.Result.Status != "success" {
-					t.Fatalf("report-only resume: %+v %v", s.Run, err)
+				if err != nil || calls != 4 || valueHash(s.Actions) != actions {
+					t.Fatalf("explicit report resume replayed work: calls=%d err=%v", calls, err)
 				}
+			}
+			if s.Run.Status != StatusCompleted || reportDeliveryPending(&s) || !store.ReportFilesComplete(&s) || s.Result.Status != "success" || s.Result.CleanupStatus != "unknown" {
+				t.Fatalf("goal-only bilingual delivery: %+v / %+v", s.Run, s.Result)
 			}
 			s, err = store.Update(id, func(s *Snapshot) error { s.Evidence[0].Content += "tampered"; return nil })
 			if err != nil || s.Result.Status == "success" || s.Evidence[0].Verification == "verified" || s.Reports[len(s.Reports)-1].TranslationStatus == "complete" {
@@ -423,11 +445,11 @@ func TestU7MissingTranslationPreservesBusinessFailureAndPlainChat(t *testing.T) 
 	}
 	s.Run.Status = StatusCompleted
 	s.Messages = append(s.Messages, Message{Role: "assistant", ReportOnly: true, Content: `{"trace_result":{"status":"success","summary":"fake success"}}`})
-	if !continueForReport(&s) {
-		t.Fatal("missing translation silently completed")
+	if continueForReport(&s) || !reportDeliveryBlocked(&s) {
+		t.Fatal("invalid translation did not stop with pending delivery")
 	}
 	refreshResult(&s)
-	if s.Result.Status != "failed" || s.Run.Status != StatusRunning || s.Run.PauseReason != "" || strings.Contains(s.Result.Summary, "fake") {
+	if s.Result.Status != "failed" || s.Run.Status != StatusPaused || s.Run.PauseReason != "report_delivery_no_progress" || strings.Contains(s.Result.Summary, "fake") {
 		t.Fatalf("translation replaced business result: %+v", s.Result)
 	}
 }
@@ -472,7 +494,7 @@ func TestU7PendingSourceRefreshAndSharedFailure(t *testing.T) {
 		}
 	}
 	s, err = a.fail(id, errors.New("pi bridge failed during report delivery"))
-	if err == nil || s.Run.Status != StatusFailed || s.Run.PauseReason != "" || s.Result.Status != "failed" || len(s.Actions) != 1 {
+	if err != nil || s.Run.Status != StatusPaused || s.Run.PauseReason != "report_delivery_error" || !reportDeliveryPending(&s) || s.ReportDelivery.Error != "pi bridge failed during report delivery" || s.Result.Status != "failed" || len(s.Actions) != 1 {
 		t.Fatalf("shared failure changed business: %+v %+v %v", s.Run, s.Result, err)
 	}
 }

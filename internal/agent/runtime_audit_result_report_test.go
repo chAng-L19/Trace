@@ -94,7 +94,11 @@ func TestRuntimeAuditResultReportFencePreservesBusinessSource(t *testing.T) {
 	translated.SourceDigest = digest
 	s.ReportDelivery = &ReportDeliveryState{Pending: true}
 	s.Run.Status = StatusRunning
-	s.Messages = append(s.Messages, Message{Role: "assistant", ReportOnly: true, Content: reportFence(translated)})
+	instruction, err := json.Marshal([]reportDeliveryDocument{{Kind: "final", SubjectID: "result", SourceDigest: digest, Existing: original, MissingLanguages: []string{"en"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Messages = append(s.Messages, Message{Role: "user", Content: reportDeliveryInstruction + string(instruction)}, Message{Role: "assistant", ReportOnly: true, Content: reportFence(translated)})
 	check("source-bound translation", translated)
 	if body, missing := final().bodies(); len(missing) != 0 || body != u7Text {
 		t.Fatalf("fixed source rejected its translation: body=%+v missing=%v", body, missing)

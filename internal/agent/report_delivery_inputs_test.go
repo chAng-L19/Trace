@@ -170,7 +170,7 @@ func TestU7ReportDeliveryDefersBusinessInputs(t *testing.T) {
 					a.SetSuccessContains("u7-original-marker")
 					// The receiver executes reads; routing/report-only assertions
 					// remain independent of root orchestration policy.
-					run, err := a.CreateConfigured("Read the original file, then deliver its bilingual report.", RunConfiguration{role: "worker"})
+					run, err := a.CreateConfigured("Read the original file, then deliver its bilingual report.", RunConfiguration{role: "worker", ReportPolicy: "all"})
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -202,6 +202,24 @@ func TestU7ReportDeliveryDefersBusinessInputs(t *testing.T) {
 						a.workerRunID, a.workerVisit = receiver, 1
 					}
 					s, err := a.Run(context.Background(), receiver)
+					if retry {
+						if err != nil || !reportDeliveryBlocked(&s) || s.Run.PauseReason != "report_delivery_no_progress" || calls != 3 {
+							t.Fatalf("unchanged delivery did not stop: %+v calls=%d err=%v", s.Run, calls, err)
+						}
+						if err := checkInput(false); err != nil {
+							t.Fatal(err)
+						}
+						s, err = a.Run(context.Background(), receiver)
+						if input != "worker_child" {
+							if err != nil || s.Run.Status != StatusCompleted || s.Result.Status != "success" || calls != nextBusiness-1 || len(s.Actions) != 1 || reportDeliveryPending(&s) {
+								t.Fatalf("explicit root report resume executed business: %+v calls=%d actions=%d err=%v", s.Run, calls, len(s.Actions), err)
+							}
+							if err := checkInput(false); err != nil {
+								t.Fatal(err)
+							}
+							return
+						}
+					}
 					if err != nil {
 						t.Fatal(err)
 					}

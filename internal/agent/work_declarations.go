@@ -28,8 +28,21 @@ func collectRemainingDeclarations(s *Snapshot) ([]RemainingWork, []ResultValidat
 		invalid[key] = ResultValidationIssue{Code: "invalid_remaining_work", Field: "trace_result.remaining", Blocking: true,
 			Repair: fmt.Sprintf("%s: %s; restate the ID with the same nonempty goal and next_action; for an unidentified entry or invalid array, explicitly restate the complete remaining array including every known obligation", field, reason)}
 	}
+	start := 0
+	if s.Run.ParentTaskID == "" && s.Run.ParentMessageID != "" {
+		found := false
+		for i, message := range s.Messages {
+			if message.ID == s.Run.ParentMessageID {
+				start, found = i+1, true
+				break
+			}
+		}
+		if !found {
+			return nil, []ResultValidationIssue{{Code: "invalid_remaining_work", Field: "parent_message_id", Blocking: true, Repair: "branch history is missing its saved source boundary; restore that immutable message before interpreting branch-local remaining work"}}
+		}
+	}
 	for mi, message := range s.Messages {
-		if message.Role != "assistant" || message.ReportOnly {
+		if mi < start || message.Role != "assistant" || message.ReportOnly {
 			continue
 		}
 		claim, _ := traceEnvelope[map[string]json.RawMessage](message.Content, "trace_result")

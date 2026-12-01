@@ -169,10 +169,19 @@ func (store *Store) ReportBundle(id, reportID, language string) (string, *os.Fil
 	if err = add("report."+language+".md", strings.NewReader(body)); err != nil {
 		return "", nil, err
 	}
+	// The bundle manifest is a delivery index, not an export of evidence metadata.
+	// Original filenames, purposes, previews, and mask positions stay in the ledger.
+	display := ReportArchive{ID: receipt.ID, Kind: receipt.Kind, Version: receipt.Version, FormatVersion: receipt.FormatVersion, SourceDigest: receipt.SourceDigest, DocumentDigest: receipt.DocumentDigest, TranslationStatus: receipt.TranslationStatus}
+	for _, f := range receipt.Files {
+		display.Files = append(display.Files, ArtifactRef{Hash: f.Hash, Bytes: f.Bytes})
+	}
+	for _, a := range receipt.Attachments {
+		display.Attachments = append(display.Attachments, ReportAttachment{EvidenceID: a.EvidenceID, Artifact: ArtifactRef{Hash: a.Artifact.Hash, Bytes: a.Artifact.Bytes}})
+	}
 	manifest, err := json.MarshalIndent(struct {
 		RunID  string        `json:"run_id"`
 		Report ReportArchive `json:"report"`
-	}{id, *receipt}, "", "  ")
+	}{id, display}, "", "  ")
 	if err != nil {
 		return "", nil, err
 	}

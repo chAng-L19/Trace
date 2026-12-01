@@ -75,7 +75,7 @@ func TestLocalToolPersistenceAndFailure(t *testing.T) {
 			if mode == "fail" && (ledger[0].Verification != "unverified" || action.Result.ExitCode != 7 || action.Result.Stderr != "tool failure") {
 				t.Fatalf("failure: %+v", action.Result)
 			}
-			if len(snap.Requests) != 2 || len(snap.Requests[0].Tools) != 2+len(builtinDefinitions()) {
+			if len(snap.Requests) != 2 || !responsibilityHasTool(snap.Requests[0], manifest.StableID()) || !responsibilityHasTool(snap.Requests[0], "tool_search") {
 				t.Fatal("model registry or tool continuation missing")
 			}
 			last := lastConversationMessage(snap.Requests[1])

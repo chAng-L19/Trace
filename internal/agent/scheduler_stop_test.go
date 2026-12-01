@@ -358,8 +358,11 @@ func TestSchedulerWorkerResumePreservesExecutedAction(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	child, _ = store.Load(w.RunID)
-	if child.Result.Status != "success" || len(child.Actions) != 1 || len(s.Workers) != 1 {
+	child, err = store.Load(w.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Run.Status != StatusCompleted || child.Result.Status != "success" || len(child.Actions) != 1 || len(s.Workers) != 1 || s.Workers[0].Status != "completed" || !store.ReportFilesComplete(&child) {
 		t.Fatalf("resume replayed action or lost result: %+v actions=%d workers=%d", child.Result, len(child.Actions), len(s.Workers))
 	}
 	if _, err = a.ResumeWorker(context.Background(), id, w.ID); err == nil {

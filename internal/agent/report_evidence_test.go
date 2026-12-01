@@ -143,7 +143,7 @@ func TestReportEvidenceExportExcludesUncitedBookkeeping(t *testing.T) {
 		t.Fatalf("execution fixture: %+v %v", snap.Result, err)
 	}
 	if snap.Evidence[0].Verification != "verified" || snap.Evidence[1].Verification != "verified" {
-		t.Fatal("both bookkeeping and observation must have valid execution sources")
+		t.Fatalf("both bookkeeping and observation must have valid execution sources: evidence=%+v actions=%+v responses=%+v", snap.Evidence, snap.Actions, snap.Responses)
 	}
 	report, err := store.Report(snap.Run.ID)
 	if err != nil || !strings.Contains(report, "# Trace 研究报告") || !strings.Contains(report, "状态：成功（success）") || !strings.Contains(report, "### 证据 "+snap.Evidence[1].ID) || strings.Contains(report, "### 证据 "+snap.Evidence[0].ID+"\n") {

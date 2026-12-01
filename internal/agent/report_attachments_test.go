@@ -159,6 +159,9 @@ func TestReportScreenshotArchiveAndBundleJSONSQLite(t *testing.T) {
 				var manifest struct {
 					Report ReportArchive `json:"report"`
 				}
+				if strings.Contains(string(files["manifest.json"]), "步骤截图.png") || strings.Contains(string(files["manifest.json"]), "report screenshot") {
+					t.Fatal("bundle exported raw attachment metadata")
+				}
 				if json.Unmarshal(files["manifest.json"], &manifest) != nil || manifest.Report.ID != receipt.ID {
 					t.Fatal("independent manifest lost fixed receipt")
 				}

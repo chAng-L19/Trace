@@ -306,11 +306,14 @@ func TestPresetsHTTPExplicitTLSVerification(t *testing.T) {
 	if _, ok := tools["http-request"]; !ok {
 		t.Skip("curl_cffi not installed")
 	}
+	var calls atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
 		_, _ = io.WriteString(w, "<title>TLS fixture</title>")
 	}))
 	defer server.Close()
 	for _, name := range []string{"http-request", "page-fetch"} {
+		before := calls.Load()
 		out := invokePreset(t, tools[name], map[string]any{"url": server.URL}, true)
 		if out["error"].(map[string]any)["type"] != "CertificateVerifyError" {
 			t.Fatalf("%s accepted an untrusted certificate: %+v", name, out)
@@ -327,6 +330,9 @@ func TestPresetsHTTPExplicitTLSVerification(t *testing.T) {
 			t.Fatalf("page title: %+v", out)
 		}
 		out = invokePreset(t, tools[name], map[string]any{"url": server.URL, "verify_tls": "false"}, true)
+		if calls.Load() != before+1 {
+			t.Fatalf("%s: only the explicit override should reach the HTTP handler", name)
+		}
 		if out["error"].(map[string]any)["type"] != "ValueError" {
 			t.Fatalf("%s invalid TLS option: %+v", name, out)
 		}

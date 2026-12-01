@@ -3,6 +3,7 @@
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -59,8 +60,8 @@ class BenchmarkContract(unittest.TestCase):
         self.assertEqual(len(lines), 16)
         self.assertIn('--no-index --require-hashes --find-links "$bundle" --no-compile --upgrade', installer)
         self.assertIn('--target /opt/trace/runtime/site-packages -r "$(dirname "$lock")/http-requirements.txt"', installer)
-        for command in ("curl", "curl-cffi"):
-            self.assertIn(f"install -m 0755 /opt/trace/runtime/site-packages/bin/curl-cffi /usr/local/bin/{command}\n", installer)
+        self.assertIn("install -m 0755 /opt/trace/runtime/site-packages/bin/curl-cffi /usr/local/bin/curl-cffi\n", installer)
+        self.assertNotIn("install -m 0755 /opt/trace/runtime/site-packages/bin/curl-cffi /usr/local/bin/curl\n", installer)
         locked = {name: digest for digest, name in (line.split() for line in lines)}
         self.assertEqual(len(locked), 16)
         requirements = [line for line in (root / "scripts/http-requirements.txt").read_text().splitlines()
@@ -99,10 +100,12 @@ class BenchmarkContract(unittest.TestCase):
             ("licenses/", "/opt/trace/licenses/"),
         ):
             self.assertIn(f"COPY {source} {destination}", hosted)
-        self.assertIn("RUN rm -rf /opt/trace/tools/web-analysis", hosted)
-        removal = hosted.split("COPY tools/web-analysis/", 1)[0]
-        for skill in ("asc", "cloakbrowser", "frida", "web-analysis"):
-            self.assertIn(f"/opt/trace/.trace/skills/{skill}", removal)
+        before_copy = hosted.split("COPY tools/web-analysis/", 1)[0].replace("\\\n", " ")
+        required = {"/opt/trace/tools/web-analysis"}
+        required.update(f"/opt/trace/.trace/skills/{skill}" for skill in ("asc", "cloakbrowser", "frida", "web-analysis"))
+        removals = re.findall(r"(?m)^[ \t]*RUN[ \t]+rm[ \t]+-rf[ \t]+([^\n;&|#]+)", before_copy)
+        self.assertTrue(any(required.issubset(args.split()) for args in removals),
+                        "expected one RUN rm -rf to remove the old tools and skills before COPY")
         self.assertIn("FROM updated", hosted)
         pack = (root / "docker/pack-p2.sh").read_text()
         self.assertIn("capabilities.sha256 lightpanda.sha256;", pack)

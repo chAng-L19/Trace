@@ -121,6 +121,7 @@ type RunConfiguration struct {
 	runID              string
 	workerTask         *PlanTask
 	workerContext      *WorkerContext
+	ReportPolicy       string
 	CompletionCriteria string
 	inheritedRun       *Run
 	RootContract       *RootContract
@@ -139,6 +140,9 @@ type RunConfiguration struct {
 func (a *Agent) CreateConfigured(goal string, config RunConfiguration, attachments ...InputAttachment) (Snapshot, error) {
 	if strings.TrimSpace(goal) == "" {
 		return Snapshot{}, fmt.Errorf("goal is required")
+	}
+	if config.ReportPolicy != "" && config.ReportPolicy != "all" && config.ReportPolicy != "final" && config.ReportPolicy != "on_request" {
+		return Snapshot{}, fmt.Errorf("report policy must be all, final or on_request")
 	}
 	if err := ValidateResourceLimits(config.ResourceLimits); err != nil {
 		return Snapshot{}, err
@@ -198,8 +202,21 @@ func (a *Agent) CreateConfigured(goal string, config RunConfiguration, attachmen
 	return a.store.createInitializedWithID(config.runID, goal, prompt, promptHash(prompt), func(s *Snapshot) error {
 		s.Run.Exec, s.Run.ToolSchema, s.Run.ToolSelection = execConfig, toolSchema, toolSelection
 		s.Run.Responsibility = ResponsibilityCoordinator
+		s.Run.ReportPolicy = config.ReportPolicy
+		if config.workerTask != nil && config.workerTask.ReportPolicy != "" {
+			s.Run.ReportPolicy = config.workerTask.ReportPolicy
+		}
+		if s.Run.ReportPolicy == "" {
+			s.Run.ReportPolicy = "final"
+		}
 		if config.role == "worker" {
 			s.Run.Responsibility = ResponsibilityWorker
+			if config.ReportPolicy == "" && (config.workerTask == nil || config.workerTask.ReportPolicy == "") {
+				s.Run.ReportPolicy = "on_request"
+				if config.inheritedRun != nil && (config.inheritedRun.ReportPolicy == "" || config.inheritedRun.ReportPolicy == "all") {
+					s.Run.ReportPolicy = config.inheritedRun.ReportPolicy
+				}
+			}
 		}
 		if config.ResourceLimits != nil {
 			limits := *config.ResourceLimits
@@ -275,7 +292,7 @@ func (a *Agent) CreateConfigured(goal string, config RunConfiguration, attachmen
 			if s.Run.ToolSelection != nil && len(task.RequiredToolIDs) > 0 {
 				ids := append([]string(nil), s.Run.ToolSelection.IDs...)
 				for _, toolID := range task.RequiredToolIDs {
-					if tool, ok := a.registry.Lookup(toolID); ok && externalTool(tool) && !hasString(ids, toolID) {
+					if tool, ok := a.registry.Lookup(toolID); ok && selectableTool(tool) && !hasString(ids, toolID) {
 						ids = append(ids, toolID)
 					}
 				}
@@ -303,7 +320,7 @@ func (a *Agent) Run(ctx context.Context, id string) (Snapshot, error) {
 }
 
 func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, runErr error) {
-	snapshot, err := a.reconcileExecResourcesLocked(id, worker.ReconcileResourceOwner)
+	snapshot, err := a.store.Load(id)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -312,6 +329,18 @@ func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, ru
 	}
 	if snapshot.Run.ParentTaskID != "" && a.workerRunID != id {
 		return a.resumeWorkerLocked(parent, snapshot)
+	}
+	if snapshot.Run.ParentTaskID == "" && (reportDeliveryPending(&snapshot) || childReportResumePending(&snapshot)) {
+		if len(pendingToolCalls(&snapshot)) > 0 {
+			return snapshot, fmt.Errorf("report delivery cannot resume an unresolved tool batch")
+		}
+		parent = context.WithValue(parent, reportResumeKey{}, workerBusinessSourceHash(&snapshot))
+	}
+	if !reportResumeOnly(parent) {
+		snapshot, err = a.reconcileExecResourcesLocked(id, worker.ReconcileResourceOwner)
+		if err != nil {
+			return Snapshot{}, err
+		}
 	}
 	a, err = a.withRunModel(snapshot.Run)
 	if err != nil {
@@ -322,11 +351,41 @@ func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, ru
 	}
 	restoredWaiting := false
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
-		if s.Run.Status == StatusCompleted || s.Run.Status == StatusCancelled {
+		if s.Run.Status == StatusCancelled || s.Run.Status == StatusCompleted && !s.HasPendingInput() {
 			return fmt.Errorf("run is %s", s.Run.Status)
 		}
-		if err := a.checkWorkerAncestors(s); err != nil {
-			return err
+		if workerReportOnly(parent) {
+			if !workerReportSourceCurrent(parent, s) || !reportDeliveryPending(s) {
+				return fmt.Errorf("report delivery business source changed before resume")
+			}
+			if err := a.checkWorkerAncestry(s, true); err != nil {
+				return err
+			}
+		} else if !reportResumeOnly(parent) {
+			if err := a.checkActiveWorkerAncestors(s); err != nil {
+				return err
+			}
+		}
+		if source, ok := parent.Value(reportResumeKey{}).(string); ok {
+			if workerBusinessSourceHash(s) != source {
+				return fmt.Errorf("report delivery business source changed before resume")
+			}
+			if childReportResumePending(s) || len(pendingReportDocuments(s)) == 0 {
+				if pending, err := a.deferForChildReportDelivery(s); err != nil || pending {
+					if pending {
+						s.Run.Status, s.Run.PauseReason = StatusPaused, "child_report_delivery_pending"
+					}
+					return err
+				}
+				s.Run.Status, s.Run.PauseReason = StatusCompleted, ""
+				if !continueForReport(s) {
+					if ready, err := a.finalReportFilesLocked(s); err != nil || !ready {
+						return err
+					}
+					addEvent(s, "run_completed", "子报告交付已核实；保留排队业务输入供独立恢复处理", nil)
+					return nil
+				}
+			}
 		}
 		settleBudgetTime(s)
 		applyBudget(s, a.budget)
@@ -371,7 +430,7 @@ func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, ru
 		return Snapshot{}, err
 	}
 	// An operator resume never silently executes an outstanding paused action.
-	if restoredWaiting || isStopped(snap.Run.Status) {
+	if restoredWaiting || isStopped(snap.Run.Status) || snap.Run.Status == StatusCompleted {
 		return snap, nil
 	}
 	ctx, stop, err := a.beginBudgetContext(parent, id)
@@ -379,7 +438,7 @@ func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, ru
 		return Snapshot{}, err
 	}
 	defer func() {
-		if saved, err := a.store.Load(id); err == nil && saved.Run.Status == StatusPaused {
+		if saved, err := a.store.Load(id); err == nil && saved.Run.Status == StatusPaused && !reportPause(saved.Run) {
 			a.pauseSnapshotWorkers(saved)
 		}
 		stop()
@@ -420,16 +479,14 @@ func (a *Agent) fail(id string, cause error) (Snapshot, error) {
 			return nil
 		}
 		if reportDeliveryPending(s) {
-			// Report translation is a delivery concern, not an operator gate.
-			// Keep the business result and source ledger, but terminate on a
-			// non-retryable delivery failure instead of pausing for confirmation.
-			s.Run.Status, s.Run.PauseReason = StatusFailed, ""
-			addEvent(s, "report_translation_failed", "报告交付失败；保留业务结果与原始来源", map[string]string{"error": cause.Error()})
+			pauseReportDelivery(s, "report_delivery_error", cause.Error())
 		} else {
 			s.Run.Status = StatusFailed
 			addEvent(s, "run_error", "运行失败", map[string]string{"error": cause.Error()})
 		}
-		s.Run.Error = cause.Error()
+		if !reportDeliveryPending(s) {
+			s.Run.Error = cause.Error()
+		}
 		return nil
 	})
 	if err != nil {
@@ -532,16 +589,20 @@ func (a *Agent) Pause(id string) (Snapshot, error) {
 	if run.Deleted {
 		return Snapshot{}, fmt.Errorf("run was deleted from archive")
 	}
-	if run.Status != StatusRunning && run.Status != StatusWaitingTool {
+	if run.Status != StatusRunning && run.Status != StatusWaitingTool && !reportPause(run) {
 		return Snapshot{}, fmt.Errorf("run is not active")
 	}
 	snap, err := a.store.updatePause(id, func(s *Snapshot) error {
-		if s.Run.Status != StatusRunning && s.Run.Status != StatusWaitingTool {
+		if s.Run.Status != StatusRunning && s.Run.Status != StatusWaitingTool && !reportPause(s.Run) {
 			return fmt.Errorf("run is not active")
+		}
+		var pauseData any
+		if waitingForChildReports(s.Run) {
+			pauseData = map[string]any{"report_pause_reason": s.Run.PauseReason}
 		}
 		s.Run.Status = StatusPaused
 		s.Run.PauseReason = "operator_pause"
-		addEvent(s, "run_paused", "已请求暂停运行", nil)
+		addEvent(s, "run_paused", "已请求暂停运行", pauseData)
 		return nil
 	})
 	if err == nil {

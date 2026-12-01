@@ -263,3 +263,103 @@ func TestDelegatedAcceptanceLegacyDisposedSourceNotReadJSONSQLite(t *testing.T) 
 		})
 	}
 }
+
+func TestDelegatedAcceptanceCleanupRootPreflightBoundaryJSONSQLite(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, boundary := range []string{"before", "overlap", "after", "missing_result_event", "wrong_request", "wrong_event_identity", "manual_result_event", "uncertain"} {
+			t.Run(backend+"/"+boundary, func(t *testing.T) {
+				ctx := context.Background()
+				call := ToolCall{ID: "preflight", Name: "exec", Arguments: `{"command":"printf ready","timeout_seconds":5}`}
+				a, store := responsibilityAgent(t, backend, manualProvider(call))
+				reqs := delegatedRequirements()
+				root, err := a.CreateConfigured("preflight then delegate cleanup", RunConfiguration{Requirements: reqs})
+				if err != nil {
+					t.Fatal(err)
+				}
+				id := root.Run.ID
+				waitTestRun(t, a, id)
+				// Reserve a slot for the two ordering controls. Neither rewrites the
+				// original result sequence, its evidence ID or the order of child events.
+				var slotSeq int
+				if _, err := store.Update(id, func(s *Snapshot) error {
+					addEvent(s, "fixture_bookkeeping", "before preflight", nil)
+					slotSeq = s.Run.EventSeq
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+				pre, err := a.executePendingTool(ctx, id, call)
+				if err != nil || len(pre.Actions) != 1 || len(pre.Evidence) != 1 || len(pre.Workers) != 0 {
+					t.Fatalf("expected one root preflight before dispatch: %+v, %v", pre.Actions, err)
+				}
+				action, e := pre.Actions[0], pre.Evidence[0]
+				if action.Result == nil || action.Result.Stdout != "ready" || action.Result.ExitCode != 0 || action.Result.EvidenceID != e.ID || verifyEvidence(&pre, &e) != "verified" {
+					t.Fatalf("missing real root exec receipt: %+v", action)
+				}
+				if _, err := a.SetPlan(id, []PlanTask{{ID: "work", Goal: "execute both original probes"}}); err != nil {
+					t.Fatal(err)
+				}
+				a.provider = manualProvider(ToolCall{ID: "goal", Name: "exec", Arguments: `{"command":"printf delegated-original-proof"}`}, ToolCall{ID: "cleanup", Name: "exec", Arguments: `{"command":"printf clean"}`})
+				f := delegatedFixtureSettle(t, a, store, id, "work", false)
+				if boundary == "before" {
+					delegatedRootCheck(t, f)
+					return
+				}
+				delegatedRawMutation(t, f, id, func(s *Snapshot) {
+					eventAt := func(seq int) *Event {
+						for i := range s.Events {
+							if s.Events[i].Sequence == seq {
+								return &s.Events[i]
+							}
+						}
+						t.Fatalf("missing fixture event %d", seq)
+						return nil
+					}
+					switch boundary {
+					case "overlap", "after":
+						dispatch, _ := delegatedWorkerBoundary(s, f.worker)
+						slot, visit := eventAt(slotSeq), eventAt(dispatch)
+						if boundary == "overlap" {
+							// Move the bound action start earlier, keeping the real result in
+							// place; its old start becomes the dispatch slot.
+							start := eventAt(actionStartSequence(s, action))
+							slot.Type, slot.Data = start.Type, start.Data
+							slot = start
+						}
+						slot.Type, slot.Data = visit.Type, visit.Data
+						visit.Type, visit.Data = "fixture_bookkeeping", nil
+					case "missing_result_event":
+						eventAt(e.SourceEventSequence).Type = "fixture_bookkeeping"
+					case "wrong_request":
+						s.Evidence[0].RequestID = action.RequestID + "-other"
+					case "wrong_event_identity", "manual_result_event":
+						event := eventAt(e.SourceEventSequence)
+						raw, err := json.Marshal(event.Data)
+						if err != nil {
+							t.Fatal(err)
+						}
+						var fields map[string]string
+						if err := json.Unmarshal(raw, &fields); err != nil {
+							t.Fatal(err)
+						}
+						if boundary == "wrong_event_identity" {
+							fields["evidence_id"] = e.ID + "-other"
+						} else {
+							fields["source"] = "manual"
+						}
+						event.Data = fields
+					case "uncertain":
+						s.Actions[0].Status = "uncertain"
+					}
+				})
+				s, err := a.CheckEvidence(ctx, id, reqs[1].ID, []string{f.qualified(1)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if check := latestCheck(&s, reqs[1].ID); check == nil || check.Status != "unknown" {
+					t.Fatalf("expected unknown for %s, got %+v", boundary, check)
+				}
+			})
+		}
+	}
+}

@@ -8,6 +8,10 @@ import (
 	"testing"
 )
 
+func buildActivityRecords(fields map[string]json.RawMessage, records *activityRecords) (ActivityProjection, error) {
+	return buildActivityPage(fields, records, MessagePageQuery{}, "activity")
+}
+
 func TestActivityProjectionBoundedAndDetached(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {

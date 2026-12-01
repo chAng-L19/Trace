@@ -157,7 +157,7 @@ func TestGeneralAgentCrossTaskAcceptance(t *testing.T) {
 				steps = append(steps, generalAcceptanceStep{"report", "write", generalArgs(FileRequest{Path: output, Content: content})})
 			}
 			requirements = append(requirements, generalRequirement("deliverable", "read", "/content", content))
-			steps = append(steps, generalAcceptanceStep{"review", "read", generalArgs(FileRequest{Path: output})}, generalCheck("deliverable-check", "review", "deliverable"), generalAcceptanceStep{"register", "artifact_register", generalArgs(ArtifactRegistration{Path: output, Name: mode, Purpose: "verified content deliverable"})})
+			steps = append(steps, generalAcceptanceStep{"review", "read", generalArgs(FileRequest{Path: output})}, generalCheck("deliverable-check", "review", "deliverable"), generalAcceptanceStep{"select-register", "tool_select", generalArgs(map[string]any{"ids": []string{"artifact_register"}})}, generalAcceptanceStep{"register", "artifact_register", generalArgs(ArtifactRegistration{Path: output, Name: mode, Purpose: "verified content deliverable"})})
 			runGeneralAcceptance(t, mode, marker, "review", output, requirements, steps, nil)
 		})
 	}
@@ -198,6 +198,6 @@ result={'text':page.locator('#result').inner_text()}`
 		t.Fatal(err)
 	}
 	requirements[1].ArgumentsHash = promptHash(string(raw))
-	steps := []generalAcceptanceStep{{"select", "tool_select", generalArgs(map[string]any{"ids": []string{browser.StableID()}})}, {"browse", browser.StableID(), generalArgs(browseArgs)}, generalCheck("effect-check", "browse", "effect"), generalCheck("cleanup-check", "browse", "cleanup"), {"register", "artifact_register", generalArgs(ArtifactRegistration{Path: path, Name: "browser effect", Purpose: "actual headed screenshot"})}}
+	steps := []generalAcceptanceStep{{"select", "tool_select", generalArgs(map[string]any{"ids": []string{browser.StableID(), "artifact_register"}})}, {"browse", browser.StableID(), generalArgs(browseArgs)}, generalCheck("effect-check", "browse", "effect"), generalCheck("cleanup-check", "browse", "cleanup"), {"register", "artifact_register", generalArgs(ArtifactRegistration{Path: path, Name: "browser effect", Purpose: "actual headed screenshot"})}}
 	runGeneralAcceptance(t, "browser interaction and observed effect", "G7-browser", "browse", path, requirements, steps, []localtool.Manifest{browser})
 }

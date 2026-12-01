@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"trace/internal/localtool"
 )
 
 // Deterministic model decisions traverse the installed pi loop, real dispatch,
@@ -46,7 +48,7 @@ func TestRunResponsibilityPiRootDispatchWorkerReceiptAcceptance(t *testing.T) {
 					return ModelResponse{}, err
 				}
 				if runID != rootID {
-					if current.Run.Responsibility != ResponsibilityWorker || !responsibilityHasTool(request, "read") || !responsibilityHasTool(request, "worker_dispatch") {
+					if current.Run.Responsibility != ResponsibilityWorker || !responsibilityHasTool(request, "read") || !responsibilityHasTool(request, "write") || !responsibilityHasTool(request, "artifact_register") || !responsibilityHasTool(request, "worker_dispatch") {
 						return ModelResponse{}, fmt.Errorf("dispatched Worker lost execution/subdispatch capability")
 					}
 					switch n {
@@ -65,17 +67,20 @@ func TestRunResponsibilityPiRootDispatchWorkerReceiptAcceptance(t *testing.T) {
 					}
 					return ModelResponse{}, fmt.Errorf("unexpected Worker turn %d", n)
 				}
-				for _, name := range []string{"exec", "read", "write", "source_search", "task_claim", "task_complete"} {
+				if !responsibilityHasTool(request, "read") || !responsibilityHasTool(request, "exec") {
+					return ModelResponse{}, fmt.Errorf("root lost its core tools on turn %d", n)
+				}
+				for _, name := range []string{"write", "edit", "read_skill", "artifact_register", "source_search", "task_claim", "task_complete"} {
 					if responsibilityHasTool(request, name) {
 						return ModelResponse{}, fmt.Errorf("root exposed %s on turn %d", name, n)
 					}
 				}
 				switch n {
 				case 1:
-					if current.Run.Responsibility != ResponsibilityCoordinator || len(current.Workers) != 0 || !strings.Contains(requestRuntimeObservations(rootID, request), "from the first turn") {
+					if current.Run.Responsibility != ResponsibilityCoordinator || len(current.Workers) != 0 || request.PromptHash != current.Run.PromptHash || len(request.Messages) == 0 || !strings.HasPrefix(request.Messages[0].Content, current.Prompt) {
 						return ModelResponse{}, fmt.Errorf("first root turn was not coordinator")
 					}
-					return tool("plan-work", "plan", map[string]any{"capacity": 2, "tasks": []PlanTask{{ID: "produce", Goal: "Write, read and archive " + path, SuccessContains: marker, ResourceKeys: []string{"file:" + path}}}})
+					return tool("plan-work", "plan", map[string]any{"capacity": 2, "tasks": []PlanTask{{ID: "produce", Goal: "Write, read and archive " + path, SuccessContains: marker, RequiredToolIDs: []string{"write", "worker_dispatch", "artifact_register"}, ResourceKeys: []string{"file:" + path}}}})
 				case 2:
 					return tool("dispatch-work", "worker_dispatch", map[string]string{"task_id": "produce"})
 				case 3:
@@ -128,6 +133,9 @@ func TestRunResponsibilityPiRootDispatchWorkerReceiptAcceptance(t *testing.T) {
 				t.Fatal(err)
 			}
 			rootID = root.Run.ID
+			if _, err := a.SelectTools(rootID, []string{"worker_history"}, false); err != nil {
+				t.Fatal(err)
+			}
 			s, err := a.Run(piMigrationContext(t), rootID)
 			if err != nil || s.Run.Status != StatusCompleted || s.Result.Status != "success" || len(s.Workers) != 1 || len(s.ChildReports) == 0 {
 				t.Fatalf("orchestration loop failed: run=%+v result=%+v err=%v", s.Run, s.Result, err)
@@ -183,30 +191,87 @@ func TestRunResponsibilityDispatchFailureDoesNotTakeOverExecution(t *testing.T) 
 				t.Fatalf("dispatch did not preserve blocker: %+v %v", s.Plan, err)
 			}
 			before := len(s.Actions)
-			path := filepath.Join(t.TempDir(), "forbidden-takeover")
-			call = ToolCall{ID: "takeover", Name: "write", Arguments: string(mustResponsibilityJSON(t, map[string]string{"path": path, "content": "fallback"}))}
+			// No Worker owns this blocked task. An unrelated local read is admitted,
+			// but its receipt cannot claim or complete the blocked work.
+			path := filepath.Join(t.TempDir(), "independent-note")
+			if err := os.WriteFile(path, []byte("local observation"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			call = ToolCall{ID: "independent", Name: "read", Arguments: string(mustResponsibilityJSON(t, map[string]string{"path": path}))}
 			responsibilityPending(t, a, root.Run.ID, call)
 			s, err = a.executePendingTool(context.Background(), root.Run.ID, call)
-			if err != nil || len(s.Actions) != before || len(s.Workers) != 0 || s.Run.Responsibility != ResponsibilityCoordinator || s.Plan.Tasks[0].Status != "blocked_capability" {
-				t.Fatalf("dispatch failure changed role/ownership: %+v %v", s.Run, err)
-			}
-			var result ToolResult
-			if err := json.Unmarshal([]byte(s.Evidence[len(s.Evidence)-1].Content), &result); err != nil || result.Diagnostic == nil || result.Diagnostic.Code != "run_role_restricted" {
-				t.Fatal("missing takeover denial")
-			}
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Fatal("root took over failed dispatch")
+			if err != nil || len(s.Actions) != before+1 || s.Actions[before].CallID != call.ID || s.Actions[before].PlanTaskID != "" || s.Actions[before].Result == nil || s.Actions[before].Result.ExitCode != 0 || !strings.Contains(s.Actions[before].Result.Stdout, "local observation") {
+				t.Fatalf("independent read not recorded separately: actions=%+v err=%v", s.Actions, err)
 			}
 			saved, err := store.Load(root.Run.ID)
-			if err != nil || saved.Plan.Tasks[0].Status != "blocked_capability" || len(saved.Workers) != 0 {
-				t.Fatal("blocker was not durable")
+			if err != nil || saved.Run.Responsibility != ResponsibilityCoordinator || len(saved.Plan.Tasks) != 1 || len(saved.Workers) != 0 {
+				t.Fatalf("dispatch failure changed ownership: %+v %v", saved.Run, err)
+			}
+			task := saved.Plan.Tasks[0]
+			if task.Status != "blocked_capability" || task.WorkerID != "" || task.ChildRunID != "" || len(task.EvidenceIDs) != 0 {
+				t.Fatalf("independent observation was credited to the blocked task: %+v", task)
 			}
 		})
 	}
 }
 
-// A provider may return a tool hidden from its request schema. pi's validation
-// failure must settle as a runtime observation without crossing execution.
+// Check the selection receipt against what the provider actually received,
+// not the registry or the selection saved on the Run.
+func TestCoordinatorSelectionReceiptMatchesProviderSchema(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			manifest := localManifest(t, "echo")
+			externalID := manifest.StableID()
+			args := string(mustResponsibilityJSON(t, map[string]any{"ids": []string{"assets", externalID}, "replace": true}))
+			p := &scriptedProvider{responses: []ModelResponse{
+				{ToolCalls: []ToolCall{{ID: "select", Name: "tool_select", Arguments: args}}},
+				{ToolCalls: []ToolCall{{ID: "hidden", Name: "asset_upsert", Arguments: `{"id":"fixture","kind":"file","value":"fixture"}`}}},
+			}}
+			a, _ := responsibilityAgent(t, backend, p)
+			if err := a.AddLocalTools([]localtool.Manifest{manifest}); err != nil {
+				t.Fatal(err)
+			}
+			root, err := a.CreateConfigured("inspect the local asset ledger", RunConfiguration{Budget: &Budget{MaxModelRequests: 2}, ToolSchema: ToolSchemaConfig{Mode: "deferred"}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := a.Run(piMigrationContext(t), root.Run.ID)
+			if err != nil || len(p.requests) != 2 {
+				t.Fatalf("provider requests=%d, err=%v", len(p.requests), err)
+			}
+			if len(s.Actions) != 1 || s.Actions[0].CallID != "select" || s.Actions[0].Arguments != args || s.Actions[0].Result == nil || s.Actions[0].Result.ExitCode != 0 {
+				t.Fatalf("expected only the original selection action: %+v", s.Actions)
+			}
+			var receipt struct {
+				Selected []string `json:"selected_ids"`
+			}
+			if err := json.Unmarshal([]byte(s.Actions[0].Result.Stdout), &receipt); err != nil {
+				t.Fatal(err)
+			}
+			first, next := p.requests[0], p.requests[1]
+			if len(receipt.Selected) != 2 {
+				t.Fatalf("unexpected selection receipt: %v", receipt.Selected)
+			}
+			for _, id := range []string{"assets", externalID} {
+				if !hasString(receipt.Selected, id) || responsibilityHasTool(first, id) || !responsibilityHasTool(next, id) {
+					t.Fatalf("%s selection receipt does not match provider schemas: %v", id, receipt.Selected)
+				}
+			}
+			if responsibilityHasTool(next, "asset_upsert") || len(s.Assets) != 0 {
+				t.Fatal("unselected mutation was exposed or changed the ledger")
+			}
+			for _, ev := range s.Evidence {
+				if ev.CallID == "hidden" && ev.Type == "runtime_observation" && verifyEvidence(&s, &ev) != "verified" {
+					return
+				}
+			}
+			t.Fatal("missing non-execution observation for the unselected call")
+		})
+	}
+}
+
+// A provider may return a tool hidden from its request schema. The unavailable
+// call must settle as a runtime observation without crossing execution.
 func TestRunResponsibilityPiHiddenExecutionToolHasNoSideEffects(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
@@ -219,7 +284,10 @@ func TestRunResponsibilityPiHiddenExecutionToolHasNoSideEffects(t *testing.T) {
 				t.Fatal(err)
 			}
 			s, err := a.Run(piMigrationContext(t), root.Run.ID)
-			responsibilityDenied(t, s, err)
+			responsibilityNotExecuted(t, s, err)
+			if s.Evidence[0].CallID != "hidden-write" {
+				t.Fatalf("schema rejection settled the wrong call: %s", s.Evidence[0].CallID)
+			}
 			if s.Run.Status != StatusCompleted || len(s.Requests) != 2 || len(s.Workers) != 0 {
 				t.Fatalf("hidden call did not settle once: run=%+v requests=%d", s.Run, len(s.Requests))
 			}

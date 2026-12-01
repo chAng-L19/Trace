@@ -163,7 +163,7 @@ func refreshResult(s *Snapshot) {
 			result.TerminalReason = s.Run.Error
 		}
 	}
-	pausedResult := s.Run.Status == StatusPaused && (s.Run.PauseReason == "report_translation_missing" || s.Run.PauseReason == "child_report_delivery_pending" || s.Run.PauseReason == "completion_blocked")
+	pausedResult := childReportResumePending(s) || s.Run.Status == StatusPaused && (s.Run.PauseReason == "report_translation_missing" || s.Run.PauseReason == "completion_blocked")
 	// Delivery failure stops the executor without rewriting a source-verified
 	// business conclusion. Recompute from its original claim and ledger so a
 	// changed evidence source still revokes success.
@@ -213,9 +213,7 @@ func refreshResult(s *Snapshot) {
 		result.TerminalReason = resultValidationSummary(result.ValidationIssues)
 	}
 	if claim != nil {
-		if claim.Report != nil && result.Report == nil {
-			result.Report = claim.Report
-		}
+		result.Report = mergeFinalReport(s.ReportDelivery, result.Report, claim.Report)
 		result.Summary = claim.Summary
 		result.Remaining = declarations
 		result.Answers = claim.Answers
@@ -415,7 +413,6 @@ func (s *Store) Result(id string) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	refreshResult(&snapshot)
 	return snapshot.Result, nil
 }
 func (s *Store) EvidenceLedger(id string) ([]Evidence, error) {
@@ -423,7 +420,6 @@ func (s *Store) EvidenceLedger(id string) ([]Evidence, error) {
 	if err != nil {
 		return nil, err
 	}
-	refreshResult(&snapshot)
 	if snapshot.Evidence == nil {
 		return []Evidence{}, nil
 	}
@@ -442,14 +438,50 @@ func (s *Store) readReportSource(id string) (Snapshot, error) {
 	return s.verifySourceLocked(id, map[string]bool{}, readSourceOnly)
 }
 
-// Fixed exports render only the detached, revalidated snapshot. Ordinary
-// reports also check the current external sources without writing them back.
-func (s *Store) ReportVersion(id, hash string) (string, error) {
-	snapshot, err := s.readReportSource(id)
+// ChildReportVersion serves only an issued parent receipt. Stripping a new
+// view pin does not grant access to the raw legacy rendering. Existing issued
+// legacy links still select their exact original bytes.
+func (s *Store) ChildReportVersion(id, hash, view string) (string, error) {
+	child, err := s.readReportSource(id)
 	if err != nil {
 		return "", err
 	}
+	if child.Run.Deleted || child.Run.ParentRunID == "" || childReportHash(&child) != hash {
+		return "", fmt.Errorf("source report version changed or unavailable")
+	}
+	parent, err := s.readReportSource(child.Run.ParentRunID)
+	if err != nil {
+		return "", err
+	}
+	path := fmt.Sprintf("/api/runs/%s/export?format=report&source_hash=%s", id, hash)
+	if view != "" {
+		path += "&view_sha256=" + view
+	}
+	for _, r := range parent.ChildReports {
+		if r.SourceRunID != id || r.SourceHash != hash || r.ReportPath != path {
+			continue
+		}
+		body := renderReportSnapshot(&child, nil, ChildReportReceipts(child, 0))
+		if view == "" && len(r.ReportMask) == 0 {
+			return body, nil
+		}
+		masked, ok := applyReportMask(body, r.ReportMask)
+		if ok && promptHash(masked) == view {
+			return masked, nil
+		}
+		break
+	}
+	return "", fmt.Errorf("fixed report display receipt unavailable")
+}
+
+// Fixed exports render only the detached, revalidated snapshot. Ordinary
+// reports also check the current external sources without writing them back.
+func (s *Store) ReportVersion(id, hash string) (string, error) {
 	if hash != "" {
+		snapshot, err := s.readReportSource(id)
+		if err != nil {
+			return "", err
+		}
 		if snapshot.Run.Deleted {
 			return "", os.ErrNotExist
 		}
@@ -457,6 +489,10 @@ func (s *Store) ReportVersion(id, hash string) (string, error) {
 			return "", fmt.Errorf("source report version changed or unavailable")
 		}
 		return renderReportSnapshot(&snapshot, nil, ChildReportReceipts(snapshot, 0)), nil
+	}
+	snapshot, inherited, err := s.currentReportSource(id)
+	if err != nil {
+		return "", err
 	}
 	refreshUsage(&snapshot)
 	chains := map[string]EvidenceChainEntry{}
@@ -473,7 +509,8 @@ func (s *Store) ReportVersion(id, hash string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return renderReportSnapshotView(&snapshot, chains, reports, true), nil
+	keys := s.reportSecretsFor(&snapshot, append([]string{snapshot.Run.Goal, snapshot.Result.Summary}, snapshot.Result.ReproductionSteps...))
+	return contextRedactor(append(keys, inherited...)).Replace(renderReportSnapshotView(&snapshot, chains, reports, true)), nil
 }
 
 // A nil chains map denotes a fixed export: local chain records are detached,

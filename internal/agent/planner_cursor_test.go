@@ -91,36 +91,59 @@ func TestPlannerRequestRoleFollowsDelegation(t *testing.T) {
 			if _, err := a.SetPlan(id, []PlanTask{{ID: "collect", Goal: "collect a local fixture", ResourceKeys: []string{"fixture:one"}}}); err != nil {
 				t.Fatal(err)
 			}
-			request := func(agent *Agent, run string) string {
+			request := func(agent *Agent, run, prompt string) string {
 				t.Helper()
 				req, err := agent.preparePiRequest(context.Background(), run)
-				if err != nil {
-					t.Fatal(err)
+				if err != nil || len(req.Messages) == 0 || req.Messages[0].Role != "system" || !strings.HasPrefix(req.Messages[0].Content, prompt) || req.PromptHash != promptHash(prompt) {
+					t.Fatalf("request for %s lost its role prompt: hash=%s err=%v", run, req.PromptHash, err)
 				}
-				return requestRuntimeObservations(run, req)
+				text := requestRuntimeObservations(run, req)
+				_, planner, ok := strings.Cut(text, "Planner observations (data): ")
+				if !ok {
+					t.Fatalf("request for %s lacks planner observations", run)
+				}
+				return planner
 			}
-			if text := request(a, id); strings.Contains(text, "execute simple work directly") || !strings.Contains(text, "from the first turn") {
-				t.Fatal("new root lacks coordinator role before dispatch")
+			if root.Run.Responsibility != ResponsibilityCoordinator || len(root.Workers) != 0 {
+				t.Fatal("root must be a coordinator before first dispatch")
+			}
+			first := request(a, id, a.prompt)
+			if !strings.Contains(first, "worker_wait") || !strings.Contains(first, "fixture:one") {
+				t.Fatal("first root request lost scheduling guidance or declared resource")
 			}
 			local, worker := capacityFixtureChild(t, a, id, "collect")
-			text := request(a, id)
-			for _, required := range []string{"Coordinate delegated work", "resource_keys", "review outcomes and cleanup", "produce the final report", "worker_wait", "fixture:one"} {
-				if !strings.Contains(text, required) {
-					t.Fatalf("delegated request missing %q: %s", required, text)
+			delegated := request(a, id, a.prompt)
+			for _, ownerField := range []string{"fixture:one", worker.ID, worker.RunID} {
+				if !strings.Contains(delegated, ownerField) {
+					t.Fatalf("delegated request missing owner field %q", ownerField)
 				}
-			}
-			if strings.Contains(text, "execute simple work directly") {
-				t.Fatal("delegated root still receives a conflicting execution role")
 			}
 			if _, err := local.SetPlan(worker.RunID, []PlanTask{{ID: "read", Goal: "read the assigned fixture"}}); err != nil {
 				t.Fatal(err)
 			}
-			if text := request(local, worker.RunID); !strings.Contains(text, "execute simple work directly") || strings.Contains(text, "Coordinate delegated work") {
-				t.Fatal("assigned worker lost its execution role")
+			child, err := store.Load(worker.RunID)
+			if err != nil || child.Run.Responsibility != ResponsibilityWorker || child.Run.ParentRunID != id || child.Run.ParentTaskID != "collect" || child.Prompt == root.Prompt {
+				t.Fatalf("assigned child lost worker identity: %+v %v", child.Run, err)
+			}
+			childPlan := request(local, worker.RunID, local.workerPrompt)
+			if !strings.Contains(childPlan, "read the assigned fixture") {
+				t.Fatal("worker request lost its own plan")
+			}
+			// Compare role guidance without the changing JSON plan and fact payload.
+			workerGuidance, _, _ := strings.Cut(childPlan, "\n")
+			for _, rootPlan := range []string{first, delegated} {
+				rootGuidance, _, _ := strings.Cut(rootPlan, "\n")
+				if rootGuidance == workerGuidance {
+					t.Fatal("coordinator and assigned worker received identical planner guidance")
+				}
 			}
 			saved, err := store.Load(id)
-			if err != nil || saved.Plan.Tasks[0].ResourceKeys[0] != "fixture:one" || saved.Workers[0].RunID != worker.RunID {
-				t.Fatal("request role changed task ownership")
+			if err != nil || len(saved.Plan.Tasks) != 1 || len(saved.Workers) != 1 {
+				t.Fatalf("missing delegated task or worker: %v", err)
+			}
+			task := saved.Plan.Tasks[0]
+			if saved.Run.Responsibility != ResponsibilityCoordinator || task.Status != "running" || task.WorkerID != worker.ID || task.ChildRunID != worker.RunID || len(task.ResourceKeys) != 1 || task.ResourceKeys[0] != "fixture:one" || saved.Workers[0].RunID != worker.RunID {
+				t.Fatal("projecting parent or child requests changed the active owner")
 			}
 		})
 	}

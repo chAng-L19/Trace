@@ -7,7 +7,7 @@ import "fmt"
 const rootWorkTaskID = "$run"
 
 func rootWorkSource(parent *Snapshot) (PlanTask, bool) {
-	if parent.Run.ParentRunID != "" || parent.Run.ParentTaskID != "" {
+	if parent.Run.ParentTaskID != "" {
 		return PlanTask{}, false
 	}
 	items := remainingDeclarations(parent)
@@ -45,7 +45,7 @@ func validateRootWorkLinks(parent *Snapshot, tasks []PlanTask) error {
 }
 
 func rootWorkProgressGaps(s *Snapshot) []string {
-	if s.Run.ParentRunID != "" || s.Run.ParentTaskID != "" {
+	if s.Run.ParentTaskID != "" {
 		return nil
 	}
 	declarations, issues := collectRemainingDeclarations(s)
@@ -55,20 +55,20 @@ func rootWorkProgressGaps(s *Snapshot) []string {
 	}
 	for _, item := range declarations {
 		ref := WorkReference{TaskID: rootWorkTaskID, ItemID: item.ID}
-		if !workProgressResolved(s.Plan, ref, true) {
-			gaps = append(gaps, "remaining work requires a settled continuation or explicit stage disposition: "+ref.TaskID+"/"+ref.ItemID)
+		if workProgressStatus(s.Plan, ref) != "verified" {
+			gaps = append(gaps, "unverified remaining work: "+ref.TaskID+"/"+ref.ItemID)
 		}
 	}
 	return gaps
 }
 
 func pendingRemainingDeclarations(s *Snapshot, items []RemainingWork) []RemainingWork {
-	if s.Run.ParentRunID != "" || s.Run.ParentTaskID != "" {
+	if s.Run.ParentTaskID != "" {
 		return items
 	}
 	var pending []RemainingWork
 	for _, item := range items {
-		if !workProgressResolved(s.Plan, WorkReference{TaskID: rootWorkTaskID, ItemID: item.ID}, true) {
+		if workProgressStatus(s.Plan, WorkReference{TaskID: rootWorkTaskID, ItemID: item.ID}) != "verified" {
 			pending = append(pending, item)
 		}
 	}

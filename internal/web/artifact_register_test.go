@@ -42,6 +42,9 @@ func TestRegisteredFileDownloadMatchesRecordedSource(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := a.SelectTools(created.Run.ID, []string{"artifact_register"}, true); err != nil {
+		t.Fatal(err)
+	}
 	snap, err := a.Run(context.Background(), created.Run.ID)
 	if err != nil || len(snap.Actions) != 1 || snap.Actions[0].Result == nil || len(snap.Actions[0].Result.Artifacts) != 1 {
 		t.Fatalf("file registration: %+v %v", snap.Actions, err)

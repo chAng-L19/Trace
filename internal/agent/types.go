@@ -31,6 +31,7 @@ const (
 )
 
 type Run struct {
+	ReportPolicy              string            `json:"report_policy,omitempty"`
 	Responsibility            RunResponsibility `json:"responsibility,omitempty"`
 	Exec                      *ExecConfig       `json:"exec,omitempty"`
 	ToolSchema                ToolSchemaConfig  `json:"tool_schema,omitempty"`
@@ -88,7 +89,16 @@ type Event struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+// SystemPrefixPin binds the unchanged source prompt to the exact prefix of
+// this archived request. No retired credential or replacement table is stored.
+type SystemPrefixPin struct {
+	SourceHash string `json:"source_sha256"`
+	ViewHash   string `json:"view_sha256"`
+	Bytes      int    `json:"bytes"`
+}
+
 type ModelRequest struct {
+	SystemPrefix *SystemPrefixPin `json:"system_prefix,omitempty"`
 	// Process-local preparation clocks; copied into the response diagnostic only.
 	prepareMillis   *int64
 	archiveMillis   *int64
@@ -219,8 +229,9 @@ type ToolResult struct {
 }
 
 type ResponseRecord struct {
-	RequestID string        `json:"request_id"`
-	Response  ModelResponse `json:"response"`
-	Error     string        `json:"error,omitempty"`
-	CreatedAt time.Time     `json:"created_at"`
+	FinalReport *businessReportPin `json:"final_report_pin,omitempty"`
+	RequestID   string             `json:"request_id"`
+	Response    ModelResponse      `json:"response"`
+	Error       string             `json:"error,omitempty"`
+	CreatedAt   time.Time          `json:"created_at"`
 }

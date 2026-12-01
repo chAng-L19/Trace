@@ -38,22 +38,10 @@ export {explorationGraph} from './exploration.js';
 // Workspace already has the plan and source-pinned child receipts. Reuse those
 // references without loading full evidence/assets or creating a second ledger.
 export function explorationPreview(snap){
-  const all=explorationData({run:snap.run,plan:snap.plan,child_reports:snap.child_reports,result:snap.result}),mainline=explorationProjection(all);
-  const reports=all.nodes.filter(n=>n.kind==='child_report'),tasks=all.nodes.filter(n=>n.kind==='intent');
-  const recent=new Map(reports.map((n,i)=>['task:'+n.record.task_id,i]));
-  const active=n=>['starting','running','claimed','paused','uncertain','cancelling'].includes(n.record.status)||(snap.workers||[]).some(w=>w.task_id===n.record.id&&(['starting','running','cancelling','paused','uncertain'].includes(w.status)||w.cleanup_status!=='completed'))||reports.some(r=>r.record.task_id===n.record.id&&(r.record.delivery_pending||r.record.settlement_pending));
-  const priority=n=>active(n)?0:n.record.status==='blocked_capability'||n.record.blocked_reason?1:recent.has(n.id)?2:3;
-  const selectedTasks=tasks.map((n,i)=>({n,i})).sort((a,b)=>priority(a.n)-priority(b.n)||(recent.get(b.n.id)??-1)-(recent.get(a.n.id)??-1)||a.i-b.i).slice(0,8).map(x=>x.n);
-  const taskIDs=new Set(selectedTasks.map(n=>n.id)),activeIDs=new Set(selectedTasks.filter(active).map(n=>n.id));
-  const reportPriority=n=>activeIDs.has('task:'+n.record.task_id)||n.record.delivery_pending||n.record.settlement_pending?0:1;
-  const selectedReports=mainline.nodes.filter(n=>n.kind==='child_report').map((n,i)=>({n,i})).filter(({n})=>taskIDs.has('task:'+n.record.task_id)||!tasks.some(t=>t.id==='task:'+n.record.task_id)).sort((a,b)=>reportPriority(a.n)-reportPriority(b.n)||b.i-a.i).slice(0,6).sort((a,b)=>a.i-b.i).map(x=>x.n);
-  const ids=new Set(['goal','report',...selectedTasks.map(n=>n.id),...selectedReports.map(n=>n.id)]);
-  const progress=all.nodes.filter(n=>n.kind==='work'&&taskIDs.has('task:'+n.record.task_id));
-  const workPriority=n=>n.record.status==='verified'?2:['blocked','abandoned'].includes(n.record.status)?1:0;
-  const selectedProgress=progress.map((n,i)=>({n,i})).sort((a,b)=>workPriority(a.n)-workPriority(b.n)||a.i-b.i).slice(0,6).map(({n})=>n);
-  for(const n of selectedProgress)ids.add(n.id);
-  const columns={goal:0,intent:1,child_report:2,report:2,work:2};
-  const nodes=all.nodes.filter(n=>ids.has(n.id)).map(n=>({id:n.id,column:columns[n.kind],title:n.title,subtitle:n.state,status:n.kind,action:'exploration-detail',attrs:`data-current="true" data-id="${esc(n.id)}"`,page:'activity'}));
-  const edges=all.edges.filter(e=>ids.has(e.from)&&ids.has(e.to)).map(e=>({...e,label:e.relation}));
-  return `<div class="exploration-preview" data-exploration-run="${esc(snap.run.id)}" data-exploration-preview="true" aria-label="探索链路简图"><div class="exploration-selection"><span class="note">点击连线高亮 · 右下角拖动尺寸</span>${btn('exploration-control','清除高亮','data-command="clear"')}</div>${graph(nodes,edges,'workspace-lineage',explorationViewStyle(snap.run.id,true),snap.run.id)}</div><p class="note">当前快照：${tasks.length} 个方向 · ${childReportCounts(snap)}；简图显示 ${selectedTasks.length} 个方向、${selectedReports.length} 个访问组；省略 ${tasks.length-selectedTasks.length} 个方向、${reports.length-selectedReports.length} 个载入访问组。工作项显示 ${selectedProgress.length} / ${all.nodes.filter(n=>n.kind==='work').length} 项。${workProgressSummary(snap.plan?.work_progress)}默认任务主线；点节点按需读取来源、证据与历史 visit，完整探索图保留全量视图和搜索。拖动空白平移；连线只表示已保存的关系。</p>`;
+  const all=explorationData(snap),mainline=explorationProjection(all,{taskLimit:8});
+  const tasks=all.nodes.filter(n=>n.kind==='intent'),shown=mainline.nodes.filter(n=>n.kind==='intent');
+  const nodes=mainline.nodes.map(n=>({id:n.id,column:0,title:n.title,subtitle:n.state,status:n.kind,action:'exploration-detail',attrs:`data-current="true" data-id="${esc(n.id)}"`,page:'activity'}));
+  const edges=mainline.edges.map(e=>({...e,label:e.relation}));
+  return `<div class="exploration-preview" data-exploration-run="${esc(snap.run.id)}" data-exploration-preview="true" aria-label="探索链路简图"><div class="exploration-selection"><span class="note">点击连线高亮 · 右下角拖动尺寸</span>${btn('exploration-control','清除高亮','data-command="clear"')}</div>${graph(nodes,edges,'workspace-lineage',explorationViewStyle(snap.run.id,true),snap.run.id)}</div><p class="note">当前快照：${tasks.length} 个方向 · ${childReportCounts(snap)}；简图显示 ${shown.length} 个当前方向；省略 ${tasks.length-shown.length} 个方向。${workProgressSummary(snap.plan?.work_progress)}默认当前方向与结论及引用来源；工作项、判据、回执和历史按需读取，完整探索图保留全量视图和搜索。拖动空白平移；连线只表示已保存的关系。</p>`;
+
 }

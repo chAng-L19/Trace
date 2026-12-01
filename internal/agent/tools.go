@@ -252,14 +252,11 @@ func (a *Agent) ExecuteTool(parent context.Context, id, callID string, command [
 	if snapshot.Run.Status != StatusWaitingTool || !ok {
 		return snapshot, fmt.Errorf("unknown pending tool call: %s", callID)
 	}
-	// Allowed historical calls must pass through their original manual
-	// continuation and child admission before consuming the observation.
-	if !a.registry.permitsRunTool(snapshot.Run, call.Name, "exec") {
-		if observed, handled, admissionErr := a.observePendingToolAdmission(snapshot, call, "exec"); handled || admissionErr != nil {
-			return observed, admissionErr
-		}
+	historical := hasHistoricalToolIntent(&snapshot, call)
+	if !historical && !a.registry.permitsRunTool(snapshot.Run, call.Name, "exec") {
+		return snapshot, fmt.Errorf("--exec requires an admitted exec registration for pending tool %q", call.Name)
 	}
-	if len(command) == 0 && !hasHistoricalToolIntent(&snapshot, call) {
+	if len(command) == 0 && !historical {
 		return snapshot, fmt.Errorf("command is required")
 	}
 	operation := func(agent *Agent, ctx context.Context, id string) (Snapshot, error) {
@@ -357,11 +354,7 @@ func (a *Agent) executePendingTool(ctx context.Context, id string, call ToolCall
 	if json.Unmarshal([]byte(call.Arguments), &args) != nil || strings.TrimSpace(args.Command) == "" {
 		snap, err = a.recordManualTool(id, call.ID, `{"stdout":"","stderr":"","exit_code":-1,"error":"invalid exec arguments"}`)
 	} else {
-		command := []string{"/bin/sh", "-c", args.Command}
-		if runtime.GOOS == "windows" {
-			command = []string{"cmd.exe", "/d", "/s", "/c", args.Command}
-		}
-		snap, err = a.executeProcess(ctx, id, call.ID, command, args.Command)
+		snap, err = a.executeProcess(ctx, id, call.ID, execShellArgv(args.Command), args.Command)
 	}
 	if err != nil {
 		return snap, err
@@ -370,6 +363,17 @@ func (a *Agent) executePendingTool(ctx context.Context, id string, call ToolCall
 		return snap, nil
 	}
 	return a.store.Load(id)
+}
+
+func execShellArgv(command string) []string {
+	if runtime.GOOS == "windows" {
+		return []string{"cmd.exe", "/d", "/s", "/c", command}
+	}
+	return posixExecShellArgv(command)
+}
+
+func posixExecShellArgv(command string) []string {
+	return []string{"/bin/sh", "-c", command}
 }
 
 func (a *Agent) executeCommand(ctx context.Context, id, callID string, command []string) (Snapshot, error) {
@@ -406,9 +410,9 @@ func (a *Agent) executeProcess(ctx context.Context, id, callID string, command [
 		call = pendingToolCalls(&snapshot)[callID]
 	}
 	timeoutArgs := call.Arguments
-	// ExecuteTool can resolve an external/manual call with explicit argv. Its
-	// foreign JSON schema must not be interpreted as exec timeout configuration.
-	if call.Name != "exec" {
+	// Manual argv is supplied by the caller; only schema-driven shell execution
+	// reads timeout_seconds from the pending model arguments.
+	if shellCommand == "" || call.Name != "exec" {
 		timeoutArgs = `{}`
 	}
 	seconds, err := execTimeout(snapshot.Run, timeoutArgs)
@@ -636,10 +640,10 @@ func (a *Agent) executeActionWithResourceIdentity(ctx context.Context, id, callI
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		checkOwnership = adapter != "builtin" || !a.registry.permitsRunTool(Run{Responsibility: ResponsibilityCoordinator}, call.Name, adapter)
+		checkOwnership = a.registry.requiresExecutionOwnership(call.Name, adapter)
 		if checkOwnership {
 			var err error
-			ownership, err = a.executorOwnershipLocked(s)
+			ownership, err = a.executorOwnershipLocked(s, a.registry.claimControl(call.Name, adapter))
 			if err != nil {
 				return err
 			}

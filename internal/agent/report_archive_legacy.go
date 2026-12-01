@@ -40,7 +40,23 @@ func deliveryReportCandidates(s *Snapshot) []reportCandidate {
 			}
 		}
 	}
-	return out
+	if s.Run.ReportPolicy == "" || s.Run.ReportPolicy == "all" {
+		return out
+	}
+	selected := out[:0]
+	for _, c := range out {
+		required := s.Run.ReportPolicy == "final" && c.source.Kind == "final" && reportSourceNeedsDelivery(s) || c.text != nil
+		for _, receipt := range s.Reports {
+			if receipt.Kind == c.source.Kind && receipt.SubjectID == c.source.SubjectID {
+				required = true
+				break
+			}
+		}
+		if required {
+			selected = append(selected, c)
+		}
+	}
+	return selected
 }
 
 func (c reportCandidate) missingImages(body ReportText) []string {

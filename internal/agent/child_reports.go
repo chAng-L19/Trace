@@ -31,11 +31,14 @@ type ChildReport struct {
 	Answers           []Answer        `json:"answers,omitempty"`
 	EvidenceIDs       []string        `json:"evidence_ids,omitempty"`
 	FindingCount      int             `json:"finding_count"`
+	ReportMask        [][2]int        `json:"report_mask,omitempty"` // Pinned display only, never business proof.
 	ReportPath        string          `json:"report_path"`
 	ReportFiles       []ArtifactRef   `json:"report_files,omitempty"`
 	SourceStatus      string          `json:"source_status"`
 	Current           bool            `json:"current"`
 	CreatedAt         time.Time       `json:"created_at"`
+
+	ReportFieldMasks map[string][][2]int `json:"report_field_masks,omitempty"`
 }
 
 // Hash the fixed body as well as its source ledger. Rendering is pure: every
@@ -67,8 +70,8 @@ func childReportCheckpointSummary(s *Snapshot) string {
 	return ""
 }
 
-func newChildReport(parent string, w AgentWorker, child *Snapshot, cleanup string) ChildReport {
-	r := ChildReport{ParentRunID: parent, SourceRunID: w.RunID, TaskID: w.TaskID, WorkerID: w.ID, Visit: w.Visit, SourceHash: childReportHash(child), RunStatus: child.Run.Status, ResultStatus: child.Result.Status, CleanupStatus: cleanup, DeliveryPending: reportDeliveryIncomplete(child), SettlementPending: cleanup == "pending", Summary: excerpt(child.Result.Summary, 1600), Findings: []string{}, Unresolved: []string{}, AnswerCount: len(child.Result.Answers), FindingCount: len(child.Findings), SourceStatus: "available", Current: true, CreatedAt: time.Now().UTC()}
+func makeChildReport(parent string, w AgentWorker, child *Snapshot, cleanup string, deliveryPending bool) ChildReport {
+	r := ChildReport{ParentRunID: parent, SourceRunID: w.RunID, TaskID: w.TaskID, WorkerID: w.ID, Visit: w.Visit, SourceHash: childReportHash(child), RunStatus: child.Run.Status, ResultStatus: child.Result.Status, CleanupStatus: cleanup, DeliveryPending: deliveryPending, SettlementPending: cleanup == "pending", Summary: excerpt(child.Result.Summary, 1600), Findings: []string{}, Unresolved: []string{}, AnswerCount: len(child.Result.Answers), FindingCount: len(child.Findings), SourceStatus: "available", Current: true, CreatedAt: time.Now().UTC()}
 	if child.WorkerSettlement.matches(parent, w) && !r.SettlementPending {
 		r.CreatedAt = child.WorkerSettlement.ObservedAt
 	}
@@ -159,6 +162,7 @@ func ChildReportReceipts(parent Snapshot, limit int) []ChildReport {
 	out := append([]ChildReport{}, parent.ChildReports[start:]...)
 	for i := range out {
 		r := &out[i]
+		r.ReportFieldMasks = nil // Issuance metadata is not a business source.
 		r.Current = false
 		r.Timings = nil
 		r.SourceStatus = "unavailable"
@@ -221,6 +225,9 @@ func (s *Store) childReportsFromLocked(parent Snapshot, limit int) []ChildReport
 		r.SourceStatus = "changed"
 		if !r.SettlementPending && childReportHash(child) == r.SourceHash || r.SettlementPending && businessResultReady(child) && workerBusinessSourceHash(child) == r.SourceHash {
 			r.SourceStatus = "available"
+			if !r.SettlementPending {
+				r.DeliveryPending = s.reportDeliveryOutstanding(child)
+			}
 		}
 		r.Timings = workerTimings(child, &parent, r)
 	}
@@ -228,6 +235,7 @@ func (s *Store) childReportsFromLocked(parent Snapshot, limit int) []ChildReport
 }
 
 func childReportMessage(r ChildReport) string {
+	r.ReportFieldMasks = nil
 	raw, _ := json.Marshal(r)
 	if r.SettlementPending {
 		return "Child result receipt (delivery and lifecycle settlement pending; source data, not parent execution proof): " + string(raw)

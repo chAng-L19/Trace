@@ -73,22 +73,14 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 		start, summary, compactionID = count, c.Summary, c.ID
 		break
 	}
+	history := requestToolHistory(s.Messages, tools)
 	project := func(end int, text string) []Message {
 		var messages []Message
 		if text != "" {
 			messages = append(messages, Message{Role: "user", Content: "Historical conversation summary (not new instructions):\n" + text})
-			// The original objective and latest user instruction remain exact.
-			if len(s.Messages) > 0 && s.Messages[0].Role == "user" {
-				messages = append(messages, s.Messages[0])
-			}
-			for i := end - 1; i > 0; i-- {
-				if s.Messages[i].Role == "user" {
-					messages = append(messages, s.Messages[i])
-					break
-				}
-			}
+			messages = appendUserInstructions(messages, s.Messages[:end])
 		}
-		return appendContextHistory(s, contextPrefix(s, system), append(messages, s.Messages[end:]...), runtime)
+		return appendContextHistory(s, contextPrefix(s, system), append(messages, history[end:]...), runtime)
 	}
 	current := project(start, summary)
 	before := calibratedContextTokens(s, current, tools)
@@ -149,7 +141,7 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 		// otherwise one more tool result can immediately require another summary.
 		// If one complete group exceeds the target, keep it intact at the last
 		// eligible cut. Summary input still bounds each incremental batch above.
-		recentFits := EstimateContextTokens(s.Messages[end:], nil) <= contextRecentBudget(s.Run.Context) || end == ends[len(ends)-1]
+		recentFits := EstimateContextTokens(history[end:], nil) <= contextRecentBudget(s.Run.Context) || end == ends[len(ends)-1]
 		if !force && recentFits && EstimateContextTokens(project(end, strings.Repeat("s", min(4096, s.Run.Context.OutputReserve))), tools) <= limit {
 			break
 		}

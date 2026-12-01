@@ -64,6 +64,7 @@ func TestRootContractAPIRejectsRunningChildAndInvalidInputs(t *testing.T) {
 					snapshot.Requests = []agent.ModelRequest{{ID: "past"}}
 				case "child":
 					snapshot.Run.ParentRunID = "parent"
+					snapshot.Run.ParentTaskID = "delegated-task"
 				}
 				return nil
 			}); err != nil {

@@ -53,9 +53,28 @@ func (a *Agent) SubmitFinding(id string, f Finding) (Snapshot, error) {
 		f.CreatedSequence = s.Run.EventSeq + 1
 		f.UpdatedAt = time.Now().UTC()
 		if old := findingByID(s, f.ID); old != nil {
+			values, err := replacedFindingSecrets(s, f.ID)
+			if err != nil {
+				return err
+			}
 			f.Retests = old.Retests
 			f.Triage = old.Triage
 			*old = f
+			if len(values) != 0 {
+				candidate, err := findingReportCandidate(s, f.ID)
+				if err != nil {
+					return err
+				}
+				body, _ := candidate.bodies()
+				fields := reportFields(*candidate, body)
+				s.pendingFieldMasks = make(map[string][][2]int)
+				forms := secretSpellings(values)
+				for _, field := range fields {
+					if spans := reportMask(field, forms, reportCandidate{}, ReportArchive{}); len(spans) != 0 {
+						s.pendingFieldMasks[reportFieldKey(field)] = spans
+					}
+				}
+			}
 		} else {
 			s.Findings = append(s.Findings, f)
 		}

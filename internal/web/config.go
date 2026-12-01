@@ -42,6 +42,25 @@ type Config struct {
 	PromptPath     string                              `json:"prompt_path,omitempty"`
 }
 
+// ConfigureReportSecrets needs no dependency discovery, model provider or MCP
+// connection. Collect the same operator-owned values for CLI and Web exports.
+func (c Config) ConfigureReportSecrets(store *agent.Store) {
+	values := []string{c.Provider.APIKey}
+	for _, p := range c.Providers {
+		values = append(values, p.APIKey)
+	}
+	for _, src := range c.SearchSources {
+		values = append(values, src.APIKey, src.Email)
+	}
+	for _, m := range c.LocalTools {
+		values = append(values, agent.ToolCredentialValues(m.Env, nil)...)
+	}
+	for _, m := range c.MCP {
+		values = append(values, agent.ToolCredentialValues(m.Env, m.Headers)...)
+	}
+	store.ConfigureReportSecrets(values)
+}
+
 const hiddenSecret = "[stored secret]"
 
 // ConfigLoadResult identifies saved configuration versus missing-file bootstrap.
@@ -362,6 +381,7 @@ func (s *Server) applyConfig(ctx context.Context, next Config) (map[string]any, 
 	}
 	old := s.a
 	s.a, s.config = a, next
+	next.ConfigureReportSecrets(s.store)
 	s.mcpAttempts = nil
 	result := map[string]any{"saved": true, "config": redactConfig(next)}
 	if err = old.CloseMCP(); err != nil {

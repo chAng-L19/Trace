@@ -45,7 +45,13 @@ func serveCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer store.Close()
+	// Do not close SQLite underneath an owner that outlived the shutdown deadline.
+	closeStore := true
+	defer func() {
+		if closeStore {
+			_ = store.Close()
+		}
+	}()
 	result, err := loadServiceConfig(*configPath, dataDir)
 	if err != nil {
 		return err
@@ -63,6 +69,7 @@ func serveCommand(args []string) error {
 	if err != nil {
 		return err
 	}
+	config.ConfigureReportSecrets(store)
 	if err = runner.RecoverExecResources(); err != nil {
 		return errors.Join(err, runner.CloseMCP())
 	}
@@ -75,7 +82,6 @@ func serveCommand(args []string) error {
 		listener.Close()
 		return errors.Join(err, runner.CloseMCP())
 	}
-	defer app.Close()
 	server := &http.Server{Handler: app.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
@@ -83,13 +89,16 @@ func serveCommand(args []string) error {
 	select {
 	case err = <-done:
 		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+			err = nil
 		}
-		return err
+		cleanupErr := app.Close()
+		closeStore = cleanupErr == nil
+		return errors.Join(err, cleanupErr)
 	case <-ctx.Done():
 	}
 	// Stop runtime lifetimes before closing event streams; disconnect never controls a run.
 	if err = app.Close(); err != nil {
+		closeStore = false
 		_ = server.Close()
 		return err
 	}
@@ -213,13 +222,16 @@ func initialWebConfig() (web.Config, error) {
 }
 
 func mergeWebPresets(c *web.Config, presets []localtool.Manifest) {
-	custom := map[string]bool{}
-	for _, m := range c.LocalTools {
-		custom[m.Name] = true
+	saved := make(map[string]int, len(c.LocalTools))
+	for i, m := range c.LocalTools {
+		saved[m.Name] = i
 	}
 	for _, m := range presets {
-		if !custom[m.Name] {
-			c.LocalTools = append(c.LocalTools, m)
+		if i, ok := saved[m.Name]; ok {
+			localtool.RefreshBuiltinHTTP(&c.LocalTools[i], m)
+			continue
 		}
+		saved[m.Name] = len(c.LocalTools)
+		c.LocalTools = append(c.LocalTools, m)
 	}
 }

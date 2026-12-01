@@ -158,7 +158,7 @@ func TestManualCommandUsesRunBoundaryNotForeignArguments(t *testing.T) {
 	}
 	a, store := newTestAgent(t, successProvider{})
 	id := createTestRun(t, a)
-	call := ToolCall{ID: "manual", Name: "external", Arguments: `{"command":123,"timeout_seconds":"foreign field"}`}
+	call := ToolCall{ID: "manual", Name: "exec", Arguments: `{"command":123,"timeout_seconds":"foreign field"}`}
 	_, err := store.Update(id, func(s *Snapshot) error {
 		s.Run.Status = StatusWaitingTool
 		s.Messages = append(s.Messages, Message{Role: "assistant", ToolCalls: []ToolCall{call}})
@@ -170,6 +170,9 @@ func TestManualCommandUsesRunBoundaryNotForeignArguments(t *testing.T) {
 	s, err := a.executeCommand(context.Background(), id, call.ID, []string{"/bin/sh", "-c", "printf manual"})
 	if err != nil || len(s.Actions) != 1 || s.Actions[0].TimeoutSeconds != 300 || s.Actions[0].Result == nil || s.Actions[0].Result.Stdout != "manual" {
 		t.Fatalf("foreign args interpreted as exec: %+v %v", s.Actions, err)
+	}
+	if s.Actions[0].Name != call.Name || s.Actions[0].Arguments != call.Arguments {
+		t.Fatal("manual argv replaced the archived call identity or arguments")
 	}
 	if s.Actions[0].RequestID == "" || s.Actions[0].ResourceOwner != worker.ResourceOwner(id, s.Actions[0].RequestID, call.ID) || len(s.Requests) != 0 || len(s.Responses) != 0 {
 		t.Fatal("manual execution lacks durable ownership or fabricated model history")
@@ -184,7 +187,7 @@ func TestManualBatchExecutionIdentityIsDurableAndDistinct(t *testing.T) {
 	id := createTestRun(t, a)
 	snap, err := store.Update(id, func(s *Snapshot) error {
 		s.Run.Status = StatusWaitingTool
-		s.Messages = append(s.Messages, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Name: "external", Arguments: `{}`}, {ID: "two", Name: "external", Arguments: `{}`}}})
+		s.Messages = append(s.Messages, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Name: "exec", Arguments: `{}`}, {ID: "two", Name: "exec", Arguments: `{}`}}})
 		return nil
 	})
 	if err != nil {
@@ -194,12 +197,12 @@ func TestManualBatchExecutionIdentityIsDurableAndDistinct(t *testing.T) {
 	if !strings.HasPrefix(first, "manual-batch:") {
 		t.Fatal("manual batch has no owned identity")
 	}
-	for _, call := range []string{"one", "two"} {
+	for i, call := range []string{"one", "two"} {
 		snap, err = a.executeAction(context.Background(), id, call, "exec", nil, func() ToolResult { return ToolResult{Stdout: "observed"} })
-		if err != nil {
-			t.Fatal(err)
+		if err != nil || len(snap.Actions) != i+1 {
+			t.Fatalf("call %s: want %d actions, got %d: %v", call, i+1, len(snap.Actions), err)
 		}
-		action := snap.Actions[len(snap.Actions)-1]
+		action := snap.Actions[i]
 		if action.RequestID != first || action.ResourceOwner != worker.ResourceOwner(id, first, call) {
 			t.Fatal("same batch split ownership")
 		}
@@ -219,7 +222,7 @@ func TestManualBatchExecutionIdentityIsDurableAndDistinct(t *testing.T) {
 	}
 	snap, err = store.Update(id, func(s *Snapshot) error {
 		s.Run.Status = StatusWaitingTool
-		s.Messages = append(s.Messages, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Name: "external", Arguments: `{}`}}})
+		s.Messages = append(s.Messages, Message{Role: "assistant", ToolCalls: []ToolCall{{ID: "one", Name: "exec", Arguments: `{}`}}})
 		return nil
 	})
 	if err != nil {
@@ -390,6 +393,17 @@ func rawManualBatchFixture(t *testing.T, backend string, action *Action) (*Agent
 	return a, store, id, call
 }
 
+// Register the old name for fresh attempts without rewriting any archived call.
+func registerLegacyManualExec(t *testing.T, a *Agent, name string) {
+	t.Helper()
+	tool, ok := a.registry.Lookup("exec")
+	if !ok || tool.Adapter != "exec" {
+		t.Fatal("fixture requires the registered exec adapter")
+	}
+	tool.Definition.Function.Name = name
+	a.registry.tools[name] = tool
+}
+
 func TestManualBatchRawLegacyExecutionMigratesBeforeLaunch(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX fixture")
@@ -397,6 +411,7 @@ func TestManualBatchRawLegacyExecutionMigratesBeforeLaunch(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			a, store, id, call := rawManualBatchFixture(t, backend, nil)
+			registerLegacyManualExec(t, a, call.Name)
 			release, err := store.AcquireRunLock(id)
 			if err != nil {
 				t.Fatal(err)
@@ -546,6 +561,7 @@ func TestManualBatchLegacyReceiptDoesNotCaptureNewSameCall(t *testing.T) {
 		for _, status := range []string{"completed", "result_ready"} {
 			t.Run(backend+"/"+status, func(t *testing.T) {
 				a, store, id, call, original := legacyRepeatedBatchFixture(t, backend, status, "exact")
+				registerLegacyManualExec(t, a, call.Name)
 				snap, err := store.Load(id)
 				if err != nil {
 					t.Fatal(err)

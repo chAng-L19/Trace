@@ -46,7 +46,7 @@ func plannerContextFrom(s *Snapshot) (string, int) {
 			continue
 		}
 		switch event.Type {
-		case "tool_result", "asset_added", "asset_updated", "relation_added", "worker_finished", "worker_result_ready", "verification_invalidated", "task_retry_requested", "task_disposed", "task_blocked_capability", "task_capability_restored", "budget_checkpoint_requested":
+		case "tool_result", "asset_added", "asset_updated", "relation_added", "worker_finished", "worker_result_ready", "worker_ceiling_observed", "verification_invalidated", "task_retry_requested", "task_disposed", "task_blocked_capability", "task_capability_restored", "budget_checkpoint_requested":
 			facts = append(facts, event)
 		}
 	}
@@ -55,15 +55,23 @@ func plannerContextFrom(s *Snapshot) (string, int) {
 		facts = facts[:20]
 		observedThrough = facts[len(facts)-1].Sequence
 	}
-	data, _ := json.Marshal(map[string]any{"plan": compactPlan(s.Plan), "coverage": Coverage(*s), "new_facts": facts, "scheduling_window": schedulingWindow(s)})
+	window := schedulingWindow(s)
+	window["estimate_is_deadline"] = false
+	if s.Run.ParentTaskID == "" {
+		window["tree_max_active_seconds"] = s.Run.TreeBudget.MaxSeconds
+		if s.Run.ResourceLimits != nil && s.Run.ResourceLimits.WorkerCeiling != nil {
+			window["worker_ceiling"] = s.Run.ResourceLimits.WorkerCeiling
+		}
+		if s.Run.Budget.MaxSeconds == 0 && s.Run.TreeBudget.MaxSeconds == 0 {
+			window["time_budget"] = "no run or tree time limit"
+		}
+	}
+	data, _ := json.Marshal(map[string]any{"plan": compactPlan(s.Plan), "coverage": Coverage(*s), "new_facts": facts, "scheduling_window": window})
 	role := "execute simple work directly; plan only near-term work."
-	if s.Run.Responsibility == "" && s.Run.ParentRunID == "" && len(s.Workers) > 0 {
-		role = "Coordinate delegated work: define task contracts and resource_keys, dispatch or message task owners, review outcomes and cleanup, and produce the final report. Delegate investigation and execution; do not repeat work owned by an active worker or create a separate queue."
+	if s.Run.Responsibility == ResponsibilityCoordinator || s.Run.Responsibility == "" && s.Run.ParentRunID == "" && len(s.Workers) > 0 {
+		role = "Review receipts and execute simple work directly from the first turn, including short VPN/network health preflights with registered tools. Delegate complex independent work; use stable object or shared-write resource_keys and check active ownership and cleanup before taking over."
 	}
-	if s.Run.Responsibility == ResponsibilityCoordinator {
-		role = "Coordinate delegated work: define task contracts and resource_keys, dispatch or message task owners, review outcomes and cleanup, and produce the final report. Delegate investigation and execution from the first turn, including simple tasks, to at least one Worker. Read existing receipts and ledgers for acceptance and correction. If dispatch fails, report the reason and coordinate recovery; never fall back to coordinator execution or create a separate queue."
-	}
-	return "Planner observations (data): " + role + " This compact view includes active/next tasks and their dependency contracts; use plan({}) for all tasks. Dispatch ready independent work or worker_wait for new outcomes. Failed/cancelled work needs explicit task_dispose (blocked/abandoned/superseded) or a valid retry/resume; disposition is never a successful dependency. Replan pending dependencies explicitly to a replacement with the same goal and preserved acceptance requirements. Predicates and cleanup still require verification.\n" + string(data), observedThrough
+	return "Planner observations (data): " + role + " work_items are optional; keep batch reads together unless independent ownership or handoff is needed. Capacity is a ceiling, not a target; lower it for an observed limit. Use worker_wait for active children, not to poll an external blocker. A wait timeout is not a task deadline. Before retiring a method, record its findings, original references and remaining work in the existing handoff. Disposition settles only the attempt, not required goals or dependencies. Check explicit requirements in the run that declares them; child-local IDs are not parent acceptance. Use plan({}) for the full plan.\n" + string(data), observedThrough
 }
 
 // Keep the next capacity-sized frontier and its direct dependency contracts.
@@ -111,7 +119,7 @@ func compactPlan(p PlanState) map[string]any {
 			tasks = append(tasks, task)
 		}
 	}
-	return map[string]any{"capacity": capacity, "total": len(p.Tasks), "counts": counts, "frontier": p.Frontier[:min(len(p.Frontier), capacity)], "ready_total": len(p.Frontier), "tasks": tasks, "work_progress": p.WorkProgress, "history_tool": "worker_history"}
+	return map[string]any{"capacity": p.Capacity, "total": len(p.Tasks), "counts": counts, "frontier": p.Frontier[:min(len(p.Frontier), capacity)], "ready_total": len(p.Frontier), "tasks": tasks, "work_progress": p.WorkProgress, "history_tool": "worker_history"}
 }
 
 func compactWorkerState(s Snapshot) map[string]any {
@@ -127,5 +135,17 @@ func compactWorkerState(s Snapshot) map[string]any {
 		}
 	}
 	helps, openTotal, resolvedTotal := compactWorkerHelps(s.WorkerMessages)
-	return map[string]any{"workers": currentWorkerView(s.Workers), "worker_total": len(s.Workers), "messages": messages, "pending_message_total": pendingTotal, "history_tool": "worker_history", "help_requests": helps, "open_help_total": openTotal, "resolved_help_total": resolvedTotal, "plan": compactPlan(s.Plan)}
+	return map[string]any{"workers": currentWorkerView(s.Workers), "worker_total": len(s.Workers), "running_children": runningChildCount(s.Workers), "messages": messages, "pending_message_total": pendingTotal, "history_tool": "worker_history", "help_requests": helps, "open_help_total": openTotal, "resolved_help_total": resolvedTotal, "plan": compactPlan(s.Plan)}
+}
+
+// This is not occupiedWorkerSlots: unsettled cleanup still occupies capacity,
+// but is not a running child that can produce a new business result.
+func runningChildCount(workers []AgentWorker) int {
+	count := 0
+	for _, w := range workers {
+		if w.Status == "running" {
+			count++
+		}
+	}
+	return count
 }

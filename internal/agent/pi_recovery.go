@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,6 +9,26 @@ import (
 )
 
 var errPiRecoveryArchiveMissing = errors.New("pending tool batch has no archived request")
+
+func piCancellationOnly(err error, ctx context.Context) bool {
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		causes := wrapped.Unwrap()
+		if len(causes) == 0 {
+			return false
+		}
+		for _, cause := range causes {
+			if !piCancellationOnly(cause, ctx) {
+				return false
+			}
+		}
+		return true
+	case interface{ Unwrap() error }:
+		return piCancellationOnly(wrapped.Unwrap(), ctx)
+	default:
+		return err != nil && (errors.Is(err, errPiHalt) || errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx)))
+	}
+}
 
 type piRecovery struct {
 	Response ModelResponse

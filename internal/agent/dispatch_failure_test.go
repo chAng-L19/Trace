@@ -96,6 +96,77 @@ func dispatchAssertRetainedClaim(t *testing.T, a *Agent, store *Store, id string
 	}
 }
 
+func TestDispatchReservationPublishFailureLeavesNoChildLock(t *testing.T) {
+	a, store, id, provider := dispatchFailureFixture(t)
+	childID, err := newID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restore func()
+	store.beforePersist = func(got string) {
+		if got == id && restore == nil {
+			restore = dispatchBlockRename(t, store, id)
+		}
+	}
+	_, unlock, err := a.reserveDispatchTask(context.Background(), id, "work", "worker", childID)
+	store.beforePersist = nil
+	if restore != nil {
+		restore()
+	}
+	if unlock != nil {
+		unlock()
+		t.Fatal("failed reservation returned a child lock")
+	}
+	if !dispatchRenameCauses(err)[filepath.Join(store.root, id+".json")] {
+		t.Fatalf("missing parent publication failure: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(store.root, childID+".lock")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed parent publication left a child lock: %v", err)
+	}
+	s, err := store.Load(id)
+	if err != nil || s.Plan.Tasks[0].Started || len(s.Workers) != 0 || provider.calls.Load() != 0 {
+		t.Fatalf("unpublished claim ran work: %+v %v", s.Plan, err)
+	}
+}
+
+func TestDispatchReservedLockFailureRemainsRecoverable(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store := treeCapacityAgent(t, backend, MockProvider{})
+			id := createTestRun(t, a)
+			if _, err := a.SetPlan(id, capacityTasks(1)); err != nil {
+				t.Fatal(err)
+			}
+			childID, err := newID()
+			if err != nil {
+				t.Fatal(err)
+			}
+			release, err := store.AcquireRunLock(childID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer release()
+			_, unlock, err := a.reserveDispatchTask(context.Background(), id, "0", "worker", childID)
+			if unlock != nil {
+				unlock()
+				t.Fatal("contender acquired the child lock")
+			}
+			if !errors.Is(err, ErrRunLockBusy) {
+				t.Fatalf("lost child lock error: %v", err)
+			}
+			s, err := store.Load(id)
+			if err != nil || s.Plan.Tasks[0].ChildRunID != childID || s.Plan.Tasks[0].DispatchPhase != "preparing" || len(s.Workers) != 0 {
+				t.Fatalf("missing recoverable reservation: %+v %v", s.Plan, err)
+			}
+			release()
+			s, err = a.RecoverWorkers(id)
+			if err != nil || s.Plan.Tasks[0].Status != "pending" || s.Plan.Tasks[0].ChildRunID != "" || len(s.Workers) != 0 {
+				t.Fatalf("zero-effect recovery: %+v %v", s.Plan, err)
+			}
+		})
+	}
+}
+
 func TestDispatchFailureCreatedChildCleanup(t *testing.T) {
 	for _, stage := range []string{"creation", "registration", "cancel", "stopped", "settlement"} {
 		t.Run(stage, func(t *testing.T) {
@@ -235,7 +306,7 @@ func TestDispatchPreparationRecovery(t *testing.T) {
 						unlock()
 					}
 				}()
-				s, err := a.claimTaskWithChild(context.Background(), id, "work", "preparing-worker", 30, childID)
+				s, err := a.claimTaskWithChild(context.Background(), id, "work", "preparing-worker", 30, childID, store.Update)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -397,7 +468,7 @@ func TestDispatchRegistrationRejectsTerminalChild(t *testing.T) {
 					t.Fatal(err)
 				}
 				defer unlock()
-				parent, err := a.claimTaskWithChild(context.Background(), id, "work", "preparing-worker", 30, childID)
+				parent, err := a.claimTaskWithChild(context.Background(), id, "work", "preparing-worker", 30, childID, store.Update)
 				if err != nil {
 					t.Fatal(err)
 				}

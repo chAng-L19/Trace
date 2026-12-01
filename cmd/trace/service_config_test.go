@@ -291,3 +291,32 @@ func TestDirectoryUsesSavedConnectionsWithoutRunBudget(t *testing.T) {
 		t.Fatal("execution accepted an invalid run budget")
 	}
 }
+
+func TestCLIReportUsesSavedRedactionConfig(t *testing.T) {
+	isolateServiceConfigEnv(t)
+	const key = "cli-fixture-private"
+	root := os.Getenv("TRACE_DATA_DIR")
+	cfg := filepath.Join(root, "fixture-config.json")
+	t.Setenv("TRACE_CONFIG_FILE", cfg)
+	b, _ := json.Marshal(web.Config{Provider: web.ProviderConfig{APIKey: key}})
+	if err := os.WriteFile(cfg, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	st, err := agent.NewStore(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := st.Create("keep hint: "+key, "prompt", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+	dest := filepath.Join(root, "out.md")
+	if err := run([]string{"report", s.Run.ID, dest}); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(dest)
+	if err != nil || strings.Contains(string(out), key) || !strings.Contains(string(out), "keep hint: [redacted]") {
+		t.Fatal("CLI report omitted configured projection")
+	}
+}

@@ -163,6 +163,7 @@ func (a *Agent) assessEvidence(ctx context.Context, id string, subject any, ids 
 		}
 		s.Run.RequestSeq++
 		request = ModelRequest{Purpose: "evidence_review", ID: fmt.Sprintf("%s-%04d", id, s.Run.RequestSeq), PromptHash: s.Run.PromptHash, Messages: messages, CreatedAt: time.Now().UTC(), ContextTokens: n, MaxOutputTokens: s.Run.Context.OutputReserve}
+		request = a.redactModelRequest(request)
 		request.ContextManifest = buildContextManifest(s, request, a.registry.Definitions())
 		a.stampRequest(&request)
 		if err := a.admitTreeRequestLocked(s, request); err != nil {

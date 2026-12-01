@@ -156,7 +156,7 @@ func TestBudgetEnvironmentParsing(t *testing.T) {
 }
 
 func TestTimeBudgetInterruptsToolAndArchivesEvidence(t *testing.T) {
-	p := manualProvider(ToolCall{ID: "one", Name: "external", Arguments: "{}"})
+	p := manualProvider(ToolCall{ID: "one", Name: "exec", Arguments: `{"command":"blocking fixture"}`})
 	a, s := newTestAgent(t, p)
 	id := createTestRun(t, a)
 	waitTestRun(t, a, id)

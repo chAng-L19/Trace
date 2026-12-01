@@ -87,14 +87,16 @@ fi
 : "${TRACE_PROVIDER_KEY:?请通过运行环境注入模型 API key}"
 : "${TRACE_PROVIDER_URL:?请通过运行环境注入模型网关地址}"
 : "${TRACE_MODEL:?请通过运行环境注入模型名称}"
+# Pass the credential name to the projection redactor, not its value.
+export TRACE_TASK_SECRET_ENVS="BENCHMARK_TOKEN${TRACE_TASK_SECRET_ENVS:+,$TRACE_TASK_SECRET_ENVS}"
 # CLI supports one 10-second overall timeout, not a separate connect timeout.
 require_exec_resources
-if ! vpn_status=$(curl get http://10.0.100.58 --body --timeout 10 --no-follow | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))'); then
+if ! vpn_status=$(curl-cffi get http://10.0.100.58 --body --timeout 10 --no-follow | python3 -c 'import json,sys; print(json.load(sys.stdin).get("status", ""))'); then
   printf 'TSecBench VPN health check failed; check the arena network.\n' >&2
   exit 1
 fi
 if [[ "$vpn_status" != ok ]]; then
-  printf 'TSecBench VPN health check failed; status=%s\n' "${vpn_status:-unavailable}" >&2
+  printf 'TSecBench VPN health check failed; expected status ok.\n' >&2
   exit 1
 fi
 export TRACE_REQUIRE_VERIFIED_COMPLETION=true

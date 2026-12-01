@@ -103,7 +103,7 @@ func delegatedFixtureSettleArtifact(t *testing.T, a *Agent, store *Store, root, 
 	_, err = a.runChildOperation(context.Background(), root, w, func(child *Agent, ctx context.Context, id string) (Snapshot, error) {
 		waitTestRun(t, child, id)
 		for _, probe := range []struct{ call, command string }{{"goal", "printf delegated-original-proof"}, {"cleanup", "printf clean"}} {
-			s, err := child.executeCommand(ctx, id, probe.call, []string{"sh", "-c", probe.command})
+			s, err := child.executeCommand(ctx, id, probe.call, execShellArgv(probe.command))
 			if err != nil {
 				return s, err
 			}

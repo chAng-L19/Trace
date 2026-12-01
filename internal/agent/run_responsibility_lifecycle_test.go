@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,11 +16,11 @@ import (
 	"trace/internal/mcp"
 )
 
-func TestRunResponsibilityRegisteredEntrypointsDenyBeforeInvocation(t *testing.T) {
+func TestRunResponsibilityRegisteredEntrypointsCheckAdapterAndArguments(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
-			a, _ := responsibilityAgent(t, backend, MockProvider{})
-			server, calls, _ := integrationServer(t, "success")
+			a, store := responsibilityAgent(t, backend, MockProvider{})
+			server, calls, started := integrationServer(t, "success")
 			addIntegrationMCP(t, a, mcp.Config{Name: "fixture", URL: server.URL})
 			marker := filepath.Join(t.TempDir(), "local-started")
 			manifest := localManifest(t, "echo")
@@ -29,47 +30,77 @@ func TestRunResponsibilityRegisteredEntrypointsDenyBeforeInvocation(t *testing.T
 				t.Fatal(err)
 			}
 			remoteID := mcp.ToolID("fixture", "echo")
+			fixtureCommand := append([]string{manifest.Command}, manifest.Args...)
 			for _, test := range []struct {
-				name, tool string
-				run        func(string, ToolCall) (Snapshot, error)
+				name, tool, argumentError string
+				run                       func(string, ToolCall) (Snapshot, error)
 			}{
-				{"manual-exec", "plan", func(id string, c ToolCall) (Snapshot, error) {
-					return a.ExecuteTool(context.Background(), id, c.ID, []string{manifest.Command})
+				{"manual-exec", "plan", "", func(id string, c ToolCall) (Snapshot, error) {
+					return a.ExecuteTool(context.Background(), id, c.ID, fixtureCommand)
 				}},
-				{"process", "exec", func(id string, c ToolCall) (Snapshot, error) {
-					return a.executeProcess(context.Background(), id, c.ID, []string{manifest.Command}, "")
+				{"process", "plan", "", func(id string, c ToolCall) (Snapshot, error) {
+					return a.executeProcess(context.Background(), id, c.ID, fixtureCommand, "")
 				}},
-				{"builtin", "write", func(id string, c ToolCall) (Snapshot, error) { return a.executeBuiltin(context.Background(), id, c) }},
-				{"registered-local", manifest.StableID(), func(id string, c ToolCall) (Snapshot, error) {
+				{"builtin", remoteID, "", func(id string, c ToolCall) (Snapshot, error) { return a.executeBuiltin(context.Background(), id, c) }},
+				{"registered-local", manifest.StableID(), "local tool arguments", func(id string, c ToolCall) (Snapshot, error) {
 					return a.ExecuteRegistered(context.Background(), id, c.ID, c.Name)
 				}},
-				{"registered-local-locked", manifest.StableID(), func(id string, c ToolCall) (Snapshot, error) {
+				{"registered-local-locked", manifest.StableID(), "local tool arguments", func(id string, c ToolCall) (Snapshot, error) {
 					return a.executeRegisteredLocked(context.Background(), id, c.ID, c.Name)
 				}},
-				{"local", manifest.StableID(), func(id string, c ToolCall) (Snapshot, error) {
-					return a.executeLocal(context.Background(), id, c, &manifest, []string{manifest.Command})
+				{"local", "plan", "", func(id string, c ToolCall) (Snapshot, error) {
+					return a.executeLocal(context.Background(), id, c, &manifest, fixtureCommand)
 				}},
-				{"registered-mcp", remoteID, func(id string, c ToolCall) (Snapshot, error) {
+				{"registered-mcp", remoteID, "MCP tool arguments", func(id string, c ToolCall) (Snapshot, error) {
 					return a.ExecuteRegistered(context.Background(), id, c.ID, c.Name)
 				}},
-				{"mcp", remoteID, func(id string, c ToolCall) (Snapshot, error) {
+				{"mcp", remoteID, "MCP tool arguments", func(id string, c ToolCall) (Snapshot, error) {
 					return a.ExecuteMCP(context.Background(), id, c.ID, c.Name)
 				}},
-				{"mcp-locked", remoteID, func(id string, c ToolCall) (Snapshot, error) {
+				{"mcp-locked", remoteID, "MCP tool arguments", func(id string, c ToolCall) (Snapshot, error) {
 					return a.executeRegisteredLocked(context.Background(), id, c.ID, c.Name)
 				}},
-				{"mcp-action", remoteID, func(id string, c ToolCall) (Snapshot, error) { return a.executeMCP(context.Background(), id, c) }},
-				{"unavailable", "future-adapter", func(id string, c ToolCall) (Snapshot, error) { return a.recordUnavailableTool(id, c.ID, c.Name) }},
+				{"mcp-action", "plan", "", func(id string, c ToolCall) (Snapshot, error) { return a.executeMCP(context.Background(), id, c) }},
+				{"unavailable", "future-adapter", "", func(id string, c ToolCall) (Snapshot, error) { return a.recordUnavailableTool(id, c.ID, c.Name) }},
 			} {
 				t.Run(test.name, func(t *testing.T) {
-					root, err := a.Create("coordinate only")
+					root, err := a.Create("check a registered fixture")
 					if err != nil {
 						t.Fatal(err)
 					}
-					call := ToolCall{ID: "blocked", Name: test.tool, Arguments: "not-json"}
-					responsibilityPending(t, a, root.Run.ID, call)
+					call := ToolCall{ID: "blocked", Name: test.tool, Arguments: `{}`}
+					if test.argumentError != "" {
+						call.Arguments = "not-json"
+					}
+					before := responsibilityPending(t, a, root.Run.ID, call)
 					s, err := test.run(root.Run.ID, call)
-					responsibilityDenied(t, s, err)
+					if test.name == "manual-exec" {
+						if err == nil || !strings.Contains(err.Error(), "--exec requires an admitted exec registration") || !strings.Contains(err.Error(), call.Name) {
+							t.Fatalf("expected an exec registration error for %q, got %v", call.Name, err)
+						}
+						if s.Run.Status != StatusWaitingTool || pendingToolCalls(&s)[call.ID] != call {
+							t.Fatal("manual exec rejection did not return the original pending call")
+						}
+						saved, err := store.Load(root.Run.ID)
+						if err != nil {
+							t.Fatal(err)
+						}
+						if saved.Run.Status != StatusWaitingTool || pendingToolCalls(&saved)[call.ID] != call || len(saved.Messages) != len(before.Messages) || len(saved.Actions) != 0 || len(saved.Evidence) != 0 {
+							t.Fatal("manual exec rejection consumed the call or persisted side effects")
+						}
+					} else if test.name == "unavailable" {
+						responsibilityNotExecuted(t, s, err)
+					} else if test.argumentError == "" {
+						responsibilityDenied(t, s, err)
+					} else {
+						if err == nil || !strings.Contains(err.Error(), test.argumentError+" must be a JSON object") {
+							t.Fatalf("wrong validation error: %v", err)
+						}
+						saved, err := store.Load(root.Run.ID)
+						if err != nil || len(saved.Actions) != 0 || len(saved.Evidence) != 0 || pendingToolCalls(&saved)[call.ID] != call {
+							t.Fatalf("bad arguments consumed the call or created an action: %v", err)
+						}
+					}
 					if calls.Load() != 0 {
 						t.Fatal("coordinator reached MCP server")
 					}
@@ -78,63 +109,99 @@ func TestRunResponsibilityRegisteredEntrypointsDenyBeforeInvocation(t *testing.T
 					}
 				})
 			}
-			// Manual execution continues through the real model loop. Supply its
-			// final report so this positive control does not enter delivery retries.
-			a.provider = &scriptedProvider{responses: []ModelResponse{{Content: "MCP observation complete."}}}
-			worker, err := a.CreateConfigured("execute MCP", RunConfiguration{role: "worker"})
-			if err != nil {
-				t.Fatal(err)
-			}
-			call := ToolCall{ID: "allowed", Name: remoteID, Arguments: "{}"}
-			responsibilityPending(t, a, worker.Run.ID, call)
-			s, err := a.ExecuteMCP(context.Background(), worker.Run.ID, call.ID, remoteID)
-			if err != nil || calls.Load() != 1 || len(s.Actions) != 1 || s.Actions[0].Result == nil || s.Actions[0].Result.ExitCode != 0 {
-				t.Fatalf("worker MCP did not execute once: %v", err)
+			for _, role := range []string{"coordinator", "worker"} {
+				p := &scriptedProvider{responses: []ModelResponse{
+					{ToolCalls: []ToolCall{{ID: "echo", Name: remoteID, Arguments: `{}`}}},
+				}}
+				a.provider = p
+				run, err := a.CreateConfigured("check loopback echo", RunConfiguration{role: role, Budget: &Budget{MaxModelRequests: 1}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				before := calls.Load()
+				s, err := a.Run(piMigrationContext(t), run.Run.ID)
+				if err != nil || len(p.requests) != 1 || !responsibilityHasTool(p.requests[0], remoteID) || calls.Load() != before+1 || len(s.Actions) != 1 {
+					t.Fatalf("%s echo: requests=%d upstream calls=%d actions=%d err=%v", role, len(p.requests), calls.Load()-before, len(s.Actions), err)
+				}
+				select {
+				case <-started:
+				default:
+					t.Fatal("missing loopback invocation")
+				}
+				action := s.Actions[0]
+				if action.Adapter != "mcp" || action.Name != remoteID || action.CallID != "echo" || action.Result == nil || action.Result.ExitCode != 0 || !actionMatchesResponse(&s, action) {
+					t.Fatalf("%s echo lost its registered source: %+v", role, action)
+				}
 			}
 		})
 	}
 }
 
-func TestRunResponsibilitySourceSearchNeverReservesOrRequests(t *testing.T) {
+func TestRunResponsibilitySourceSearchSelectionAndPageLimit(t *testing.T) {
 	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); fmt.Fprint(w, "{}") }))
 	defer server.Close()
 	for _, backend := range []string{"json", "sqlite"} {
-		t.Run(backend, func(t *testing.T) {
-			a, _ := responsibilityAgent(t, backend, MockProvider{})
-			if err := a.ConfigureSearchSources(map[string]SearchSourceConfig{"fofa": {Enabled: true, APIKey: "fixture", BaseURL: server.URL}}); err != nil {
-				t.Fatal(err)
-			}
-			root, err := a.Create("delegate discovery")
-			if err != nil {
-				t.Fatal(err)
-			}
-			args := string(mustResponsibilityJSON(t, map[string]string{"source": "fofa", "query": "fixture"}))
-			call := ToolCall{ID: "search", Name: "source_search", Arguments: args}
-			responsibilityPending(t, a, root.Run.ID, call)
-			s, err := a.executePendingTool(context.Background(), root.Run.ID, call)
-			responsibilityDenied(t, s, err)
-			if calls.Load() != 0 || len(s.SearchUsage) != 0 {
-				t.Fatal("denied search consumed upstream requests/quota")
-			}
-		})
+		for _, selected := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/selected=%t", backend, selected), func(t *testing.T) {
+				call := ToolCall{ID: "search", Name: "source_search", Arguments: `{"source":"fofa","query":"fixture","page":2}`}
+				p := &scriptedProvider{responses: []ModelResponse{{ToolCalls: []ToolCall{call}}}}
+				a, _ := responsibilityAgent(t, backend, p)
+				if err := a.ConfigureSearchSources(map[string]SearchSourceConfig{"fofa": {Enabled: true, APIKey: "loopback-test-key", BaseURL: server.URL, MaxPages: 1}}); err != nil {
+					t.Fatal(err)
+				}
+				cfg := RunConfiguration{Budget: &Budget{MaxModelRequests: 1}}
+				if selected {
+					cfg.ToolSchema = ToolSchemaConfig{Mode: "narrow", IDs: []string{call.Name}}
+				}
+				root, err := a.CreateConfigured("inspect local search limits", cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				s, err := a.Run(piMigrationContext(t), root.Run.ID)
+				if err != nil || len(p.requests) != 1 || responsibilityHasTool(p.requests[0], call.Name) != selected || calls.Load() != 0 || len(s.SearchUsage) != 0 {
+					t.Fatalf("selection=%t requests=%d upstream=%d usage=%+v err=%v", selected, len(p.requests), calls.Load(), s.SearchUsage, err)
+				}
+				if !selected {
+					if len(s.Actions) != 0 || len(s.Evidence) != 1 || s.Evidence[0].CallID != call.ID || s.Evidence[0].Type != "runtime_observation" || verifyEvidence(&s, &s.Evidence[0]) != "unverified" {
+						t.Fatal("unselected source_search created an action or claimed verified evidence")
+					}
+					return
+				}
+				if len(s.Actions) != 1 || s.Actions[0].Result == nil || s.Actions[0].CallID != call.ID || s.Actions[0].Result.ExitCode == 0 {
+					t.Fatal("selected source_search did not return its own page-limit receipt")
+				}
+				var result SourceSearchResult
+				if err := json.Unmarshal([]byte(s.Actions[0].Result.Stdout), &result); err != nil || result.Status != "page_limit" || !result.LimitReached || result.Raw != nil {
+					t.Fatalf("wrong page-limit receipt: %+v err=%v", result, err)
+				}
+			})
+		}
 	}
 }
 
 func TestRunResponsibilityPauseReopenResumePreservesRoleAndPrompt(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "must-not-exist")
-			args := string(mustResponsibilityJSON(t, map[string]string{"path": path, "content": "forbidden"}))
+			path := filepath.Join(t.TempDir(), "resume-note")
+			const initial = "original bytes"
+			if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
+				t.Fatal(err)
+			}
+			args := string(mustResponsibilityJSON(t, FileRequest{Path: path, Content: "stale write", ExpectedHash: promptHash(initial)}))
 			call := ToolCall{ID: "resume-write", Name: "write", Arguments: args}
 			a, store := responsibilityAgent(t, backend, &scriptedProvider{responses: []ModelResponse{{ToolCalls: []ToolCall{call}}}})
-			root, err := a.Create("delegate execution after resume")
+			root, err := a.Create("apply a conditional edit to the local note")
+			if err != nil {
+				t.Fatal(err)
+			}
+			root, err = a.SelectTools(root.Run.ID, []string{call.Name}, false)
 			if err != nil {
 				t.Fatal(err)
 			}
 			ctx := piMigrationContext(t)
 			// Archive a real provider response at the pre-dispatch boundary;
-			// do not synthesize a request or grant the root an execution schema.
+			// running again must not authorize a stale write after a file change.
 			retries := 0
 			request, err := a.preparePiConversation(ctx, root.Run.ID, &retries)
 			if err != nil {
@@ -158,10 +225,14 @@ func TestRunResponsibilityPauseReopenResumePreservesRoleAndPrompt(t *testing.T) 
 			}
 			defer reopened.Close()
 			saved, err := reopened.Load(root.Run.ID)
-			if err != nil || saved.Run.Status != StatusPaused || len(saved.Responses) != 1 || saved.Responses[0].RequestID != request.ID || pendingToolCalls(&saved)[call.ID].Arguments != args {
+			if err != nil || saved.Run.Status != StatusPaused || saved.Run.ToolSelection == nil || !hasString(saved.Run.ToolSelection.IDs, call.Name) || len(saved.Responses) != 1 || saved.Responses[0].RequestID != request.ID || pendingToolCalls(&saved)[call.ID].Arguments != args {
 				t.Fatalf("reopen lost the paused provider boundary: %+v %v", saved.Run, err)
 			}
-			provider := &scriptedProvider{responses: []ModelResponse{{Content: "The saved call was declined; execution requires a Worker."}}}
+			const updated = "updated while paused"
+			if err := os.WriteFile(path, []byte(updated), 0600); err != nil {
+				t.Fatal(err)
+			}
+			provider := &scriptedProvider{responses: []ModelResponse{{Content: "The saved edit was stale; the updated note was preserved."}}}
 			restarted, err := New(reopened, provider, "")
 			if err != nil {
 				t.Fatal(err)
@@ -174,21 +245,22 @@ func TestRunResponsibilityPauseReopenResumePreservesRoleAndPrompt(t *testing.T) 
 				t.Fatalf("resume crossed the pending boundary: %+v %v", s.Run, err)
 			}
 			s, err = restarted.ExecuteRegistered(ctx, root.Run.ID, call.ID, call.Name)
-			responsibilityDenied(t, s, err)
-			if len(provider.requests) != 0 {
-				t.Fatal("denied manual resolution requested a model turn")
-			}
-			s, err = restarted.Run(ctx, root.Run.ID)
 			if err != nil || s.Run.Status != StatusCompleted || s.Run.Responsibility != ResponsibilityCoordinator || s.Prompt != root.Prompt || s.Run.PromptHash != root.Run.PromptHash || len(s.Requests) != 2 || len(s.Responses) != 2 || len(provider.requests) != 1 {
-				t.Fatalf("resume changed identity/role/prompt or failed to continue: %+v %v", s.Run, err)
+				t.Fatalf("explicit resolution changed identity/role/prompt or failed to continue: %+v %v", s.Run, err)
 			}
-			responsibilityDenied(t, s, nil)
-			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Fatal("resume executed forbidden pending write")
+			if len(s.Actions) != 1 || s.Actions[0].RequestID != request.ID || s.Actions[0].CallID != call.ID || s.Actions[0].Arguments != args || !actionMatchesResponse(&s, s.Actions[0]) {
+				t.Fatal("resolution lost the archived call or created a duplicate action")
+			}
+			result := s.Actions[0].Result
+			if result == nil || result.ExitCode == 0 || !strings.Contains(result.Error, "expected hash mismatch") {
+				t.Fatalf("expected the file precondition to reject the edit: %+v", result)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != updated {
+				t.Fatalf("resolution changed the newer file: %q %v", data, err)
 			}
 			for _, req := range s.Requests {
-				if responsibilityHasTool(req, "write") {
-					t.Fatal("paused or resumed request exposed execution schema")
+				if !responsibilityHasTool(req, call.Name) || req.PromptHash != root.Run.PromptHash || len(req.Messages) == 0 || !strings.HasPrefix(req.Messages[0].Content, root.Prompt) {
+					t.Fatal("paused or resumed request lost its schema or saved prompt")
 				}
 			}
 		})
@@ -216,8 +288,8 @@ func TestRunResponsibilityLegacyMissingFieldKeepsExecutionAndPrompt(t *testing.T
 			if err != nil || !responsibilityHasTool(req, "read") {
 				t.Fatalf("legacy schema lost read: %v", err)
 			}
-			if strings.Contains(requestRuntimeObservations(legacy.Run.ID, req), "from the first turn") {
-				t.Fatal("legacy request acquired coordinator prompt")
+			if req.PromptHash != legacy.Run.PromptHash || len(req.Messages) == 0 || !strings.HasPrefix(req.Messages[0].Content, savedPrompt) || strings.Contains(requestRuntimeObservations(legacy.Run.ID, req), "Planner observations (data):") {
+				t.Fatal("legacy request lost its saved prompt or acquired a coordinator planner section")
 			}
 			s, err := a.Run(piMigrationContext(t), legacy.Run.ID)
 			if err != nil || s.Run.Status != StatusCompleted || len(s.Actions) != 1 || s.Actions[0].Result == nil || !strings.Contains(s.Actions[0].Result.Stdout, "legacy-observation") {
@@ -235,12 +307,18 @@ func TestRunResponsibilityBranchesKeepCoordinatorAdmission(t *testing.T) {
 		for _, role := range []RunResponsibility{"", ResponsibilityCoordinator, ResponsibilityWorker} {
 			t.Run(backend+"/"+string(role), func(t *testing.T) {
 				a, store := responsibilityAgent(t, backend, MockProvider{})
-				source, err := a.Create("branch fixture")
+				var source Snapshot
+				var err error
+				if role == "" {
+					const historical = "Historical branch fixture."
+					source, err = store.Create("branch fixture", historical, promptHash(historical))
+				} else {
+					source, err = a.CreateConfigured("branch fixture", RunConfiguration{role: string(role)})
+				}
 				if err != nil {
 					t.Fatal(err)
 				}
 				source, err = store.Update(source.Run.ID, func(s *Snapshot) error {
-					s.Run.Responsibility = role
 					s.Messages = append(s.Messages, Message{Role: "user", Content: "branch boundary"})
 					return nil
 				})
@@ -256,8 +334,18 @@ func TestRunResponsibilityBranchesKeepCoordinatorAdmission(t *testing.T) {
 					want = ""
 				}
 				req, err := a.preparePiRequest(context.Background(), branch.Run.ID)
-				if err != nil || branch.Run.Responsibility != want || responsibilityHasTool(req, "write") != (role == "") || branch.Prompt != source.Prompt {
-					t.Fatalf("branch bypassed responsibility: %+v %v", branch.Run, err)
+				if err != nil || source.Run.Responsibility != role || branch.Run.Responsibility != want || branch.Prompt != source.Prompt || branch.Run.PromptHash != source.Run.PromptHash || req.PromptHash != source.Run.PromptHash || len(req.Messages) == 0 || !strings.HasPrefix(req.Messages[0].Content, source.Prompt) {
+					t.Fatalf("branch lost source prompt or role: %+v %v", branch.Run, err)
+				}
+				if !responsibilityHasTool(req, "exec") || !responsibilityHasTool(req, "read") || responsibilityHasTool(req, "asset_relate") {
+					t.Fatal("branch request lost core schemas or exposed a deferred builtin")
+				}
+				if want == ResponsibilityCoordinator {
+					for _, id := range []string{"write", "edit", "read_skill"} {
+						if responsibilityHasTool(req, id) {
+							t.Fatalf("coordinator branch exposed unselected %s", id)
+						}
+					}
 				}
 			})
 		}

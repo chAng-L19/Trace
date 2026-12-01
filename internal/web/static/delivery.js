@@ -1,4 +1,4 @@
-import {esc,btn} from './ui.js';
+import {esc,btn,label} from './ui.js';
 import {detailSnapshot,historyDetail} from './history-projection.js';
 
 // Same kind order and language suffixes as ReportDocument. Historical files
@@ -10,23 +10,48 @@ function currentReport(snap,finalOnly=false){
     if(r)return r;
   }
 }
-const hasLanguage=(r,language)=>r?.files.some(f=>f.name?.endsWith('.'+language+'.md'));
+const hasLanguage=(r,language)=>r?.files?.some(f=>f.name?.endsWith('.'+language+'.md'));
+export function reportFilesMissing(report){
+  if(!report.id||report.source_status==='not_checked')return [];
+  const languages=['zh-CN','en'];
+  const expected=report.translation_status==='complete'?languages:Array.isArray(report.missing_languages)?languages.filter(lang=>!report.missing_languages.includes(lang)):[];
+  return expected.filter(lang=>!hasLanguage(report,lang));
+}
+export function reportRepairButton(snap){
+  if(Number.isSafeInteger(snap?.history_sequence))return '';
+  if(!snap?.report_delivery?.pending&&!(snap?.reports||[]).some(r=>r.source_status==='current'&&reportFilesMissing(r).length))return '';
+  return btn('report-repair','显式修复报告 CAS','data-run="'+esc(snap.run.id)+'"');
+}
+export function reportDeliveryStatus(snap){
+  if(!snap?.report_delivery?.pending)return '';
+  const reason=snap.run?.pause_reason;
+  return '报告交付待处理'+(reason==='report_delivery_no_progress'?' · 补交无进展，已暂停':reason==='report_delivery_error'?' · 补交失败，已暂停':snap.report_delivery.error?' · 补交失败':' · 等待补交');
+}
+export function reportDeliveryNotice(snap){
+  const text=reportDeliveryStatus(snap);if(!text)return '';
+  const resume=snap.run?.status==='paused'?(snap.run.parent_run_id?'请从父运行通过 worker_resume 显式继续报告交付。':'请使用现有“恢复运行”按钮继续报告交付。'):'';
+  return '<span class="note" role="status">'+esc(text)+'；业务结果：'+esc(snap.result?label(snap.result.status):'尚未载入')+'。'+(snap.report_delivery.error?'<span class="inline-error">交付错误：'+esc(snap.report_delivery.error)+'</span>':'')+esc(resume)+'</span>';
+}
 function reportState(snap,finalOnly=false){
   const rows=(snap?.reports||[]).filter(r=>!finalOnly||r.kind==='final');
   if(snap?.projection==='planner'||rows.some(r=>r.source_status==='not_checked')||(snap?.projection==='activity'&&snap.totals?.reports&&!rows.length))return '归档状态待核对';
+  if(rows.some(r=>reportFilesMissing(r).length))return '报告 CAS 文件缺失或不可读 · 需显式修复';
+  if(snap?.run?.report_policy==='on_request'&&!snap.report_delivery?.pending)return '按需报告 · 未请求时无需双语归档';
   if(rows.some(r=>r.source_status==='changed'&&r.files?.length))return '仅有历史归档';
   return finalOnly?'最终报告未归档':'报告未归档';
 }
 export function reportDownloads(snap,finalOnly=false){
-  const r=currentReport(snap,finalOnly);
+  const r=currentReport(snap,finalOnly),optional=snap?.run?.report_policy==='on_request'&&!snap.report_delivery?.pending;
+  const missing=(snap?.reports||[]).some(row=>(!finalOnly||row.kind==='final')&&row.source_status==='current'&&reportFilesMissing(row).length);
+  const notice=reportDeliveryNotice(snap)+reportRepairButton(snap)+(missing?'<span class="note" role="status">报告 CAS 文件缺失或不可读，需显式修复后重试；读取与下载不会自动修复。</span>':'');
   if(!r){
     const text=reportState(snap,finalOnly);
-    return text.endsWith('未归档')?'<span class="note">'+text+'</span>':'<a href="#history/'+encodeURIComponent(snap.run.id)+'?tab=artifacts">'+text+' · 查看报告与文件</a>';
+    return notice+(text.endsWith('未归档')?'<span class="note">'+text+'</span>':'<a href="#history/'+encodeURIComponent(snap.run.id)+'?tab=artifacts">'+text+' · 查看报告与文件</a>');
   }
   const attrs='data-run="'+esc(snap.run.id)+'" data-report-id="'+esc(r.id)+'"';
-  return '<span class="note">'+reportKinds[r.kind]+' v'+esc(r.version)+(r.translation_status==='translation_missing'?' · 待补译':'')+(r.missing_attachments?.length?' · 截图附件缺失 '+r.missing_attachments.length+' 项':'')+'</span>'+
+  return notice+'<span class="note">'+reportKinds[r.kind]+' v'+esc(r.version)+(r.translation_status==='translation_missing'?(optional?' · 其他语言按需生成':' · 待补译'):'')+(r.missing_attachments?.length?' · 截图附件缺失 '+r.missing_attachments.length+' 项':'')+'</span>'+
     [['zh-CN','中文'],['en','English']].map(([lang,name])=>{
-      if(!hasLanguage(r,lang))return '<span class="note">'+name+' 文件未归档</span>';
+      if(!hasLanguage(r,lang))return '<span class="note">'+name+(reportFilesMissing(r).includes(lang)?' CAS 文件缺失或不可读，需显式修复':optional?' 按需生成':' 文件未归档')+'</span>';
       const binding=attrs+' data-language="'+lang+'"';
       return btn('export',name+' ↓','data-format="report" '+binding)+btn('export',name+' 含附件 ZIP ↓','data-format="report_bundle" '+binding);
     }).join('');
@@ -48,7 +73,7 @@ export function artifactReference(snap,hash){
 }
 export function mediaKind(mime=''){const type=mime.split(';')[0].trim().toLowerCase();return type.startsWith('image/')?'image':type.startsWith('audio/')?'audio':type.startsWith('video/')?'video':type==='application/pdf'?'pdf':''}
 export function mediaMarkup(ref,url){const kind=mediaKind(ref.mime_type),source=esc(url),name=esc(ref.name||ref.filename||'CAS 文件');return kind==='image'?`<img class="artifact-media" src="${source}" alt="${name}">`:kind==='audio'?`<audio class="artifact-media" src="${source}" controls preload="metadata"></audio>`:kind==='video'?`<video class="artifact-media" src="${source}" controls preload="metadata"></video>`:kind==='pdf'?`<iframe class="artifact-pdf" src="${source}" title="${name}" sandbox></iframe>`:''}
-export function createDelivery({state,showDetail,notice,isCurrent,token,captureNotice=()=>notice}){
+export function createDelivery({state,showDetail,notice,isCurrent,token,refreshRun,captureNotice=()=>notice}){
   let url,controller;
   function close(){controller?.abort();controller=null;if(url)URL.revokeObjectURL(url);url=null}
   async function preview(el){
@@ -70,6 +95,21 @@ export function createDelivery({state,showDetail,notice,isCurrent,token,captureN
     }catch(error){if(error.name==='AbortError'||abort.signal.aborted||controller!==abort||!isCurrent(current))return true;showDetail('产物读取失败',historyDetail(snap,`<p class="inline-error">${esc(error.message)}</p><a href="${download}" download>下载原始字节 ↓</a>`),true);return true}
   }
   async function dispatch(action,el){const notice=captureNotice();
+    if(action==='report-repair'){
+      const run=el.dataset.run,nav=token().nav;
+      const matches=()=>!!run&&state.selected===run&&state.snap?.run.id===run&&token().nav===nav;
+      if(!matches()||Number.isSafeInteger(state.snap.history_sequence)){notice('请选择当前运行后显式修复报告 CAS',true);return true}
+      const response=await fetch('/api/runs/'+encodeURIComponent(run)+'/reports/repair',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});
+      if(!response.ok){const body=await response.text();let detail;try{detail=JSON.parse(body).error}catch{}throw new Error(detail||'报告 CAS 修复失败（HTTP '+response.status+'）')}
+      const result=await response.json();
+      if(typeof result.complete!=='boolean'||typeof result.pending!=='boolean')throw new Error('报告 CAS 修复回执不完整，请刷新后核对');
+      if(!matches())return true;
+      const pending=result.pending||!result.complete;
+      const message=pending?'报告 CAS 修复仍待处理；请核对报告与文件及交付错误，必要时使用现有恢复入口继续报告交付。':'报告 CAS 修复完成；已核对当前报告文件。';
+      try{await refreshRun(run)}catch(error){notice(message+'；状态刷新失败：'+error.message,true);return true}
+      if(matches())notice(message,pending);
+      return true;
+    }
     if(action==='copy-code'){await copyText(el.closest('.code-block').querySelector('code').textContent);notice('代码已复制');return true}
     if(action==='copy-message'){let m=(state.snap.messages||[]).find(m=>m.id===el.dataset.message);if(!m)throw new Error('消息已更新，请重新选择');if(m.preview){const response=await fetch(`/api/runs/${encodeURIComponent(state.selected)}/messages/${encodeURIComponent(m.id)}`);if(!response.ok)throw new Error('完整消息读取失败');m=await response.json()}await copyText(m.content||'');notice('消息正文已复制');return true}
     if(action==='copy-link'){await copyText(new URL(el.dataset.href||location.hash,location.href).href);notice('定位链接已复制');return true}
@@ -87,7 +127,7 @@ export function createDelivery({state,showDetail,notice,isCurrent,token,captureN
         params.set('report_id',reportId);params.set('language',language);stillCurrent=matches;
       }
       const response=await fetch('/api/runs/'+encodeURIComponent(run)+'/export?'+params);
-      if(!response.ok){let detail;try{detail=await response.json()}catch{}throw new Error(detail?.error||'导出失败（HTTP '+response.status+'）')}
+      if(!response.ok){let detail;try{detail=await response.json()}catch{}throw new Error((detail?.error||'导出失败（HTTP '+response.status+'）')+(['report','report_bundle'].includes(format)&&response.status===404?'；请核对固定报告版本和 CAS 文件，CAS 丢失时需显式修复后重试。下载不会自动修复。':''))}
       const blob=await response.blob();if(stillCurrent&&!stillCurrent()){notice('运行已切换，已取消下载');return true}
       const href=URL.createObjectURL(blob),link=document.createElement('a');link.href=href;link.download=response.headers.get('Content-Disposition')?.match(/filename="([^"]+)"/)?.[1]||`trace-${run}-${format}.${format==='report_bundle'?language+'.zip':format==='report'?language+'.md':'json'}`;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(href),1000);notice('文件已读取，浏览器已开始下载');return true;
     }

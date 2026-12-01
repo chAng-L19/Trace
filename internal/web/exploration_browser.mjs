@@ -141,6 +141,13 @@ try{
   await search.fill('');
   assert.equal(await sources.count(),0,'clearing search restores the task line');
   assert.equal(await full.locator('.exploration-zoom').textContent(),zoom,'projection switches preserve manual zoom');
+  assert.equal(await full.locator('.exploration-node.child_report,.exploration-node.work,.exploration-node.requirement').count(),0,'receipt and verification details fold by default');
+  await full.locator('.exploration-node.goal').click();
+  await page.locator('#dialog-content [data-command=expand]').click();
+  await page.locator('#close-dialog').click();
+  await full.locator('.exploration-node.intent[data-id="task:task-completed"]').click();
+  await page.locator('#dialog-content [data-command=expand]').click();
+  await page.locator('#close-dialog').click();
   await full.locator('.exploration-node.child_report').first().click();
   await page.locator('#dialog-content [data-command=expand]').click();
   await page.locator('#close-dialog').click();

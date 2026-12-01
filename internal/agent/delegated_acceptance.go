@@ -4,6 +4,7 @@ package agent
 // and contract; ARTEX e6ec5699 traffic/evidence.go reads original bytes under
 // its writer lock. Adapted to Trace's existing recursive single-Store verifier.
 import (
+	"encoding/json"
 	"sort"
 	"strings"
 )
@@ -198,7 +199,7 @@ func collectDelegatedAcceptance(root *Snapshot, sourceFor func(string) *Snapshot
 							Evidence                          Evidence
 							Action                            Action
 						}{task, ids, w, source.Run.ParentRunID, source.Run.ParentTaskID, source.WorkerContext.WorkerID, source.Run.ID, source.WorkerSettlement, e, action})
-						o := delegatedObservation{Reference: EvidenceReference{ID: qualified, Hash: e.ContentHash, SourceHash: binding}, Output: output, ToolID: action.Name, ArgumentsHash: promptHash(action.Arguments), ArtifactOnly: artifactOnly, HasArtifacts: action.Result != nil && len(action.Result.Artifacts) > 0, CleanupRequirements: map[string]bool{}}
+						o := delegatedObservation{Reference: EvidenceReference{ID: qualified, Hash: e.ContentHash, SourceHash: binding}, Output: output, ToolID: action.Name, ArgumentsHash: probeArgumentsHash(action), ArtifactOnly: artifactOnly, HasArtifacts: action.Result != nil && len(action.Result.Artifacts) > 0, CleanupRequirements: map[string]bool{}}
 						if action.Result != nil {
 							o.Artifacts = append([]ArtifactRef(nil), action.Result.Artifacts...)
 						}
@@ -252,7 +253,9 @@ func delegatedCleanupOrdered(root *Snapshot, task PlanTask, w AgentWorker, probe
 	}
 	for _, action := range root.Actions {
 		if observationAction(action) && !(action.Adapter == "builtin" && (action.Name == "read" || action.Name == "artifact_read")) || action.Name == "write" || action.Name == "edit" {
-			return false // New coordinators perform target effects through Workers.
+			if !rootActionEndedBefore(root, action, start) {
+				return false
+			}
 		}
 	}
 	for _, other := range root.Workers {
@@ -281,6 +284,35 @@ func delegatedCleanupOrdered(root *Snapshot, task PlanTask, w AgentWorker, probe
 		}
 	}
 	return true
+}
+
+// A nonzero exit can still end a preflight. Order its executed receipt, not
+// its business verdict or wall clock, against the original root dispatch.
+func rootActionEndedBefore(root *Snapshot, action Action, dispatch int) bool {
+	result := action.Result
+	if action.Status != "completed" || action.RequestID == "" || action.CallID == "" || result == nil || result.EvidenceID == "" ||
+		result.Interrupted || result.OutcomeUncertain || result.WorkerOutcomeUncertain || result.WorkerCleanupError != "" ||
+		action.ResourceCleanupError != "" || action.ExecutorOwnershipError != "" {
+		return false
+	}
+	start := actionStartSequence(root, action)
+	if start <= 0 || start >= dispatch {
+		return false
+	}
+	for _, e := range root.Evidence {
+		if e.ID != result.EvidenceID || e.RequestID != action.RequestID || e.CallID != action.CallID || e.Type != "tool_execution" ||
+			e.SourceEventSequence <= start || e.SourceEventSequence >= dispatch {
+			continue
+		}
+		for _, event := range root.Events {
+			if event.Sequence == e.SourceEventSequence && event.Type == "tool_result" {
+				raw, err := json.Marshal(event.Data)
+				var fields map[string]string
+				return err == nil && json.Unmarshal(raw, &fields) == nil && fields["source"] == "executed" && fields["evidence_id"] == e.ID && fields["call_id"] == action.CallID
+			}
+		}
+	}
+	return false
 }
 
 func delegatedTaskDependsOn(root *Snapshot, task PlanTask, id string, visiting map[string]bool) bool {

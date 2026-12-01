@@ -35,11 +35,14 @@ assert.doesNotMatch(conversation(legacyReply),/class="message assistant live-mes
 const state={page:'history',historyDetail:true,selected:'parent',snap:compact,runs:[compact.run],tools:[],historyFilter:''};
 const html=renderPage(state);
 assert.doesNotMatch(html,/data-action="workspace-tab"|实时轨迹/);
-const withDirections={...state,snap:{...compact,assets:[],plan:{capacity:5,tasks:[{id:'direction-1',goal:'真实方向',status:'failed'}]}}};
+const withDirections={...state,snap:{...compact,assets:[],plan:{capacity:5,tasks:[{id:'direction-1',goal:'真实方向',status:'running'}]}}};
 const directionWorkspace=renderPage(withDirections);
 assert.match(directionWorkspace,/当前快照：1 个方向/,'workspace exposes directions even when no assets are registered');
 assert.match(directionWorkspace,/class="exploration-preview"/);
-assert.match(directionWorkspace,/data-id="task:direction-1"/,'actual direction is visible inline');
+assert.match(directionWorkspace,/data-id="task:direction-1"/,'actual current direction is visible inline');
+const retiredDirection=renderPage({...withDirections,snap:{...withDirections.snap,plan:{tasks:[{...withDirections.snap.plan.tasks[0],status:'failed'}]}}});
+assert.doesNotMatch(retiredDirection,/data-id="task:direction-1"/,'failed direction remains folded in the default view');
+assert.match(retiredDirection,/当前快照：1 个方向/,'folding does not discard the recorded direction');
 assert.match(directionWorkspace,/<div class="workspace-column"><section class="panel workspace-panel">/);
 assert.ok(directionWorkspace.indexOf('class="task-exploration"')<directionWorkspace.indexOf('<aside class="task-inspector"'),'exploration belongs below the dialogue in the left column');
 assert.match(directionWorkspace,/data-exploration-preview="true"/,'workspace mounts the compact interactive graph');

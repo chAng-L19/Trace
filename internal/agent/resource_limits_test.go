@@ -234,3 +234,143 @@ func TestResourceLimitsHigherCeilingKeepsExistingDefault(t *testing.T) {
 		})
 	}
 }
+
+func TestObservedCapacityShrinkDefersWithoutCancellingOwners(t *testing.T) {
+	a, store := newTestAgent(t, MockProvider{})
+	id := createTestRun(t, a)
+	if _, err := a.SetPlan(id, capacityTasks(4)); err != nil {
+		t.Fatal(err)
+	}
+	for _, taskID := range []string{"0", "1"} {
+		if _, err := a.ClaimTask(id, taskID, "manual-"+taskID, 60); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := a.SetPlanCapacity(id, 1); err != nil {
+		t.Fatal(err)
+	}
+	result, err := a.DispatchFrontierResult(context.Background(), id)
+	if err != nil || result.State != "blocked" || len(result.Workers) != 0 || len(result.Blockers) != 2 || result.Blockers[0].Kind != "capacity" || result.Blockers[1].Kind != "deferred_capacity" {
+		t.Fatalf("capacity observation: %+v %v", result, err)
+	}
+	s, err := store.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if occupiedWorkerSlots(&s) != 2 || runningChildCount(s.Workers) != 0 || len(s.Requests) != 0 || len(s.Actions) != 0 {
+		t.Fatalf("shrink changed existing owners: %+v", s.Plan)
+	}
+	for _, task := range s.Plan.Tasks[2:] {
+		if task.Started || task.Status != "pending" || task.WorkerID != "" {
+			t.Fatalf("shrink started pending task: %+v", task)
+		}
+	}
+}
+
+func TestObservedWorkerCeilingPinsReceiptAndNeverRaisesCapacity(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store := treeCapacityAgent(t, backend, MockProvider{})
+			id := createTestRun(t, a)
+			if _, err := store.Update(id, func(s *Snapshot) error {
+				resultValidationSource(t, s, "allocation", "exec", "exec", `{"slots":3,"desired":5}`)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			for _, input := range []struct {
+				n           int
+				id, pointer string
+			}{{3, "missing", "/slots"}, {2, "allocation", "/slots"}, {3, "allocation", "/unknown"}} {
+				if _, err := a.ObserveWorkerCeiling(id, input.n, input.id, input.pointer); err == nil {
+					t.Fatal("accepted unconfirmed ceiling", input)
+				}
+			}
+			s, err := a.ObserveWorkerCeiling(id, 3, "allocation", "/slots")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Plan.Capacity != 0 || s.Run.ResourceLimits.WorkerCeiling.Capacity != 3 || s.Run.ResourceLimits.WorkerCeiling.Source != "evidence:allocation#"+s.Evidence[0].ContentHash {
+				t.Fatalf("wrong ceiling or implicitly initialized plan: %+v %+v", s.Plan, s.Run.ResourceLimits)
+			}
+			if err := modelPlan(a, id, map[string]any{"tasks": capacityTasks(1)}); err == nil {
+				t.Fatal("source observation replaced first-plan capacity")
+			}
+			if err := modelPlan(a, id, map[string]any{"capacity": 2, "tasks": capacityTasks(1)}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.ObserveWorkerCeiling(id, 5, "allocation", "/desired"); err == nil {
+				t.Fatal("looser observation raised a pinned ceiling")
+			}
+			reopened, err := NewStore(store.root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reopened.Close()
+			s, err = reopened.Load(id)
+			if err != nil || s.Plan.Capacity != 2 || s.Run.ResourceLimits.WorkerCeiling.Capacity != 3 {
+				t.Fatalf("restart lost ceiling or lower plan choice: %+v %v", s.Plan, err)
+			}
+		})
+	}
+}
+
+func TestObservedWorkerCeilingClampsActivePlanInSameUpdate(t *testing.T) {
+	a, store := newTestAgent(t, MockProvider{})
+	id := createTestRun(t, a)
+	if _, err := a.SetPlan(id, capacityTasks(3)); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []string{"0", "1"} {
+		if _, err := a.ClaimTask(id, task, "w-"+task, 60); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.Update(id, func(s *Snapshot) error {
+		resultValidationSource(t, s, "receipt", "exec", "exec", `{"slots":1}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := a.ObserveWorkerCeiling(id, 1, "receipt", "/slots")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Plan.Capacity != 1 || s.Run.ResourceLimits.WorkerCeiling.Capacity != 1 || occupiedWorkerSlots(&s) != 2 || s.Plan.Tasks[2].Status != "pending" {
+		t.Fatalf("lowering cancelled owners or failed to clamp admission: %+v", s.Plan)
+	}
+	if _, err := a.ClaimTask(id, "2", "w-2", 60); !errors.Is(err, errWorkerCapacity) {
+		t.Fatalf("new claim escaped observed ceiling: %v", err)
+	}
+}
+
+// Exercise the production plan boundary: an ordinary capacity change and an
+// observed hard ceiling must not silently share the same mutation semantics.
+func TestObservedWorkerCeilingPlanToolEntry(t *testing.T) {
+	a, store := newTestAgent(t, MockProvider{})
+	id := createTestRun(t, a)
+	if _, err := store.Update(id, func(s *Snapshot) error {
+		resultValidationSource(t, s, "queue-allocation", "read", "builtin", `{"slots":2}`)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := modelPlan(a, id, map[string]any{"capacity": 2, "ceiling_evidence_id": "queue-allocation", "ceiling_pointer": "/slots"}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Run.ResourceLimits == nil || s.Run.ResourceLimits.WorkerCeiling == nil || s.Run.ResourceLimits.WorkerCeiling.Capacity != 2 || s.Plan.Capacity != 0 {
+		t.Fatalf("tool did not pin the hard ceiling independently of plan capacity: %+v %+v", s.Run.ResourceLimits, s.Plan)
+	}
+	for _, args := range []map[string]any{{"capacity": 3}, {"capacity": 1, "ceiling_pointer": "/slots"}, {"capacity": 1, "ceiling_evidence_id": "queue-allocation", "ceiling_pointer": "/slots"}, {"capacity": 2, "tasks": capacityTasks(1), "ceiling_evidence_id": "queue-allocation", "ceiling_pointer": "/slots"}} {
+		if err := modelPlan(a, id, args); err == nil {
+			t.Fatalf("ambiguous or conflicting update accepted: %v", args)
+		}
+	}
+	if err := modelPlan(a, id, map[string]any{"tasks": capacityTasks(1), "capacity": 1}); err != nil {
+		t.Fatal(err)
+	}
+}

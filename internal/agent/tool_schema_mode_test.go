@@ -20,7 +20,7 @@ func TestToolSchemaModesPersistAndMeasure(t *testing.T) {
 			a.registry.tools[d.Function.Name] = RegisteredTool{Definition: d, Adapter: "local"}
 			cfg := ToolSchemaConfig{Mode: mode}
 			if mode == "narrow" {
-				cfg.IDs = []string{d.Function.Name}
+				cfg.IDs = []string{d.Function.Name, "assets"}
 			}
 			// Schema delivery is measured for the execution role.
 			s, err := a.CreateConfigured("mode", RunConfiguration{role: "worker", ToolSchema: cfg, Exec: &ExecConfig{TimeoutSeconds: 7}})
@@ -39,6 +39,12 @@ func TestToolSchemaModesPersistAndMeasure(t *testing.T) {
 				t.Fatalf("mode lost %+v", saved.Run)
 			}
 			req := saved.Requests[0]
+			if mode == "narrow" && (saved.Run.ToolSelection == nil || !hasString(saved.Run.ToolSelection.IDs, "assets")) {
+				t.Fatal("explicit builtin missing from saved narrow selection")
+			}
+			if responsibilityHasTool(req, "assets") != (mode == "narrow") || responsibilityHasTool(req, "asset_relate") {
+				t.Fatalf("wrong builtin schemas in %s request", mode)
+			}
 			metrics := req.ToolMetrics
 			if metrics == nil || metrics.Mode != mode || metrics.SchemaBytes <= 0 || metrics.SchemaCount != len(req.Tools) || metrics.EstimatedSchemaTokens != EstimateContextTokens(nil, req.Tools) {
 				t.Fatalf("metrics: %+v", metrics)
@@ -150,7 +156,7 @@ func TestChildInheritsCurrentExecutionConfigNotStartupIDs(t *testing.T) {
 			if err != nil || (branch.Run.Exec == nil) != legacy || branch.Run.ToolSelection == nil || branch.Run.ToolSelection.IDs[0] != "current" {
 				t.Fatalf("branch lost current config: %+v %v", branch.Run, err)
 			}
-			if _, err = a.SetPlan(parent.Run.ID, []PlanTask{{ID: "child", Goal: "inherit current selection"}}); err != nil {
+			if _, err = a.SetPlan(parent.Run.ID, []PlanTask{{ID: "child", Goal: "inherit current selection", RequiredToolIDs: []string{"assets"}}}); err != nil {
 				t.Fatal(err)
 			}
 			ctx, cancel := context.WithCancel(context.Background())
@@ -172,18 +178,15 @@ func TestChildInheritsCurrentExecutionConfigNotStartupIDs(t *testing.T) {
 			if (child.Run.Exec == nil) != legacy || (!legacy && child.Run.Exec.TimeoutSeconds != 7) {
 				t.Fatalf("exec inheritance %+v", child.Run.Exec)
 			}
-			if child.Run.ToolSchema.Mode != "narrow" || child.Run.ToolSelection == nil || len(child.Run.ToolSelection.IDs) != 1 || child.Run.ToolSelection.IDs[0] != "current" {
+			if child.Run.ToolSchema.Mode != "narrow" || child.Run.ToolSelection == nil || len(child.Run.ToolSelection.IDs) != 2 || !hasString(child.Run.ToolSelection.IDs, "current") || !hasString(child.Run.ToolSelection.IDs, "assets") {
 				t.Fatalf("schema inheritance %+v", child.Run)
 			}
 			if len(child.Requests) != 1 {
 				t.Fatalf("child request missing: %d", len(child.Requests))
 			}
-			found := false
-			for _, d := range child.Requests[0].Tools {
-				found = found || d.Function.Name == "current"
-			}
-			if !found {
-				t.Fatal("inherited schema absent from actual child request")
+			req := child.Requests[0]
+			if !responsibilityHasTool(req, "current") || !responsibilityHasTool(req, "assets") || responsibilityHasTool(req, "asset_relate") {
+				t.Fatal("child request did not isolate inherited and required schemas")
 			}
 			cancel()
 		})

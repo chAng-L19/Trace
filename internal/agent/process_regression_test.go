@@ -194,7 +194,7 @@ func TestInvalidLockPathReturnsError(t *testing.T) {
 }
 
 func TestConcurrentToolSideEffectAndSilentSuccess(t *testing.T) {
-	p := manualProvider(ToolCall{ID: "one", Name: "external", Arguments: "{}"})
+	p := manualProvider(ToolCall{ID: "one", Name: "exec", Arguments: `{"command":"exit 73"}`})
 	a, s := newTestAgent(t, p)
 	id := createTestRun(t, a)
 	waitTestRun(t, a, id)
@@ -230,7 +230,7 @@ func TestConcurrentToolSideEffectAndSilentSuccess(t *testing.T) {
 		t.Fatal("action result not durable")
 	}
 	t.Setenv("TRACE_TEST_CHILD", "silent")
-	p = manualProvider(ToolCall{ID: "silent", Name: "external", Arguments: "{}"})
+	p = manualProvider(ToolCall{ID: "silent", Name: "exec", Arguments: `{"command":"exit 73"}`})
 	a, _ = newTestAgent(t, p)
 	id = createTestRun(t, a)
 	waitTestRun(t, a, id)
@@ -247,7 +247,7 @@ func TestConcurrentToolSideEffectAndSilentSuccess(t *testing.T) {
 func TestControlInterruptsRunningToolAndPersistsResult(t *testing.T) {
 	for _, mode := range []string{"pause", "cancel"} {
 		t.Run(mode, func(t *testing.T) {
-			p := manualProvider(ToolCall{ID: "one", Name: "external", Arguments: "{}"})
+			p := manualProvider(ToolCall{ID: "one", Name: "exec", Arguments: `{"command":"exit 73"}`})
 			a, s := newTestAgent(t, p)
 			id := createTestRun(t, a)
 			waitTestRun(t, a, id)

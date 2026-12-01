@@ -12,6 +12,10 @@ import (
 
 func TestWorkerContextActualSemanticSummaryAndResume(t *testing.T) {
 	a, store, id := contextFixture(t, "source-proof")
+	// This resume measures a tool-free context window, not missing registrations.
+	if _, err := a.SelectTools(id, nil, true); err != nil {
+		t.Fatal(err)
+	}
 	child := contextChild(t, a, store, id)
 	a.registry = &ToolRegistry{tools: map[string]RegisteredTool{}}
 	// The fixed planner/verification context must fit before history can be

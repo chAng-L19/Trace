@@ -20,7 +20,7 @@ func TestDelegatedAcceptanceCleanupBindsOriginalProbeVisitJSONSQLite(t *testing.
 					first.a.provider = manualProvider(ToolCall{ID: "followup", Name: "exec", Arguments: `{"command":"printf later-effect"}`})
 					delegatedResume(t, first, func(child *Agent, ctx context.Context, id string) (Snapshot, error) {
 						waitTestRun(t, child, id)
-						s, err := child.executeCommand(ctx, id, "followup", []string{"sh", "-c", "printf later-effect"})
+						s, err := child.executeCommand(ctx, id, "followup", execShellArgv("printf later-effect"))
 						if err != nil {
 							return s, err
 						}
@@ -56,7 +56,7 @@ func TestDelegatedAcceptanceCleanupBindsOriginalProbeVisitJSONSQLite(t *testing.
 				last.a.provider = manualProvider(ToolCall{ID: "fresh-cleanup", Name: "exec", Arguments: `{"command":"printf clean"}`})
 				delegatedResume(t, last, func(child *Agent, ctx context.Context, id string) (Snapshot, error) {
 					waitTestRun(t, child, id)
-					s, err := child.executeCommand(ctx, id, "fresh-cleanup", []string{"sh", "-c", "printf clean"})
+					s, err := child.executeCommand(ctx, id, "fresh-cleanup", execShellArgv("printf clean"))
 					if err != nil {
 						return s, err
 					}

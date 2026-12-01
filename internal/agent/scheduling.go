@@ -29,6 +29,12 @@ func (e *TaskBlockedError) Error() string {
 	return fmt.Sprintf("task %s blocked: required tools %v; required assets %v", e.TaskID, e.MissingToolIDs, e.MissingAssetIDs)
 }
 
+type schedulingCandidateChangedError struct{ TaskID string }
+
+func (e *schedulingCandidateChangedError) Error() string {
+	return "scheduling candidate changed: " + e.TaskID + "; observe the current plan"
+}
+
 type ResourceBusyError struct{ TaskID, OwnerTaskID, Key string }
 
 func (e *ResourceBusyError) Error() string {
@@ -58,15 +64,45 @@ func taskOwnsResources(s *Snapshot, task PlanTask) bool {
 	return false
 }
 
-// Explicit write keys apply throughout the worker tree, including ancestors.
-// A running owner is not implicitly made read-only by delegating another task.
-func (a *Agent) taskResourcesLocked(s *Snapshot, candidate PlanTask) error {
-	if len(candidate.ResourceKeys) == 0 {
-		return nil
+func (r *ToolRegistry) claimControl(name, adapter string) bool {
+	return (name == "task_claim" || name == "task_complete") && r.registeredBuiltin(name, adapter)
+}
+
+func (r *ToolRegistry) unresolvedExecution(action Action) bool {
+	if toolCleanupError(Snapshot{Actions: []Action{action}}) != nil {
+		return true
 	}
+	if !r.requiresExecutionOwnership(action.Name, action.Adapter) || r.claimControl(action.Name, action.Adapter) {
+		return false
+	}
+	return action.Status == "started" || action.Status == "uncertain" || action.Status == "result_ready"
+}
+
+func (a *Agent) taskResourcesLocked(s *Snapshot, candidate PlanTask) error {
+	return a.claimResourcesLocked(s, candidate, false)
+}
+
+// local is set only by localWorkerClaimLocked in this Store transaction. It
+// reuses the current executor, not an ancestor's permission to start a child.
+func (a *Agent) claimResourcesLocked(s *Snapshot, candidate PlanTask, local bool) error {
 	root, _, err := a.resolveTreeRootLocked(s)
 	if err != nil {
 		return err
+	}
+	// A root action can already be in flight when this claim or resume wins
+	// the Store lock. Control-plane reservations are not target effects.
+	for _, action := range s.Actions {
+		if a.registry.unresolvedExecution(action) {
+			return &ExecutionIsolationError{Owner: s.Run.ID}
+		}
+	}
+	for _, action := range root.Actions {
+		if a.registry.unresolvedExecution(action) {
+			return &ExecutionIsolationError{Owner: root.Run.ID}
+		}
+	}
+	if len(candidate.ResourceKeys) == 0 {
+		return nil
 	}
 	nodes, err := a.workerTreeLocked(root, s)
 	if err != nil {
@@ -81,12 +117,18 @@ func (a *Agent) taskResourcesLocked(s *Snapshot, candidate PlanTask) error {
 				if !hasString(owner.ResourceKeys, key) {
 					continue
 				}
+				if local && node.Run.ID == s.Run.ParentRunID && owner.ID == s.Run.ParentTaskID {
+					break
+				}
 				held := taskOwnsResources(node, owner)
 				if !held && owner.ChildRunID == "" {
 					held = localWorkSourceUnresolved(node, owner)
 				}
 				if !held && owner.ChildRunID != "" {
 					source, err := a.store.loadLocked(owner.ChildRunID)
+					if err != nil && !errors.Is(err, os.ErrNotExist) {
+						return fmt.Errorf("read resource owner %s/%s: %w", node.Run.ID, owner.ID, err)
+					}
 					held = err != nil || unresolvedWorkActions(&source)
 				}
 				if held {
@@ -140,4 +182,67 @@ func (a *Agent) taskPrerequisitesLocked(s *Snapshot, task PlanTask) (*TaskBlocke
 		return nil, nil
 	}
 	return gap, nil
+}
+
+// An observation of this pass, not persisted task or retry state.
+type FrontierDispatchResult struct {
+	Workers        []AgentWorker     `json:"workers"`
+	Blockers       []DispatchBlocker `json:"blockers,omitempty"`
+	State          string            `json:"state"`
+	nestedCapacity *WorkerCapacityError
+}
+
+type DispatchBlocker struct {
+	TaskID string `json:"task_id"`
+	Kind   string `json:"kind"`
+	WakeOn string `json:"wake_on"`
+	Detail string `json:"detail"`
+}
+
+func dispatchPrerequisiteWait(err error) bool {
+	return collectDispatchBlockers(err, "", nil)
+}
+
+// Inspect every joined cause. A prerequisite alongside a storage or cleanup
+// failure must surface as a failure, even if one leaf is a capacity error.
+func collectDispatchBlockers(err error, taskID string, out *[]DispatchBlocker) bool {
+	var kind, wake string
+	switch e := err.(type) {
+	case *WorkerCapacityError:
+		if out == nil {
+			return false // handled separately from a skippable single-task prerequisite
+		}
+		*out = append(*out, DispatchBlocker{taskID, "capacity", "tree_capacity_change", fmt.Sprintf("root %s: %d occupied, capacity %d", e.RootRunID, e.Active, e.Capacity)})
+		return true
+	case *TaskBlockedError:
+		kind, wake = "prerequisite", "required_tool_or_asset_change"
+	case *ResourceBusyError, *ExecutionIsolationError:
+		kind, wake = "resource_busy", "owner_or_cleanup_change"
+	case *HandoffNotReadyError:
+		kind, wake = "handoff", "source_checkpoint"
+	case *TaskWindowError, *CheckpointWindowError:
+		kind, wake = "budget_window", "explicit_budget_or_plan_change"
+	case *schedulingCandidateChangedError:
+		kind, wake = "candidate_changed", "plan_or_worker_change"
+	case *TreeBudgetError:
+		kind, wake = "tree_budget", "explicit_budget_or_plan_change"
+	case *WorkAlreadyResolvedError:
+		kind, wake = "already_verified", "none"
+	case interface{ Unwrap() []error }:
+		causes := e.Unwrap()
+		for _, cause := range causes {
+			if !collectDispatchBlockers(cause, taskID, out) {
+				return false
+			}
+		}
+		return len(causes) > 0
+	case interface{ Unwrap() error }:
+		return collectDispatchBlockers(e.Unwrap(), taskID, out)
+	default:
+		return false
+	}
+	if out != nil {
+		*out = append(*out, DispatchBlocker{taskID, kind, wake, err.Error()})
+	}
+	return true
 }

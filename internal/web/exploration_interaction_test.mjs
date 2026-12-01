@@ -201,12 +201,13 @@ delete globalThis.document;
 assert.notEqual(explorationGeometry('active-cache-run',nodes,edges).positions,revisited.positions,'unmounting the last exploration graph clears retained geometry');
 const receipt={source_run_id:'child',task_id:'one',worker_id:'worker',visit:1,source_hash:'ready',current:true,summary:'准备交付'};
 const first={run:{id:'receipt-geometry',status:'running'},plan:{tasks:[{id:'one',goal:'阶段一',status:'running'}]},child_reports:[receipt]};
-const after={...first,run:{...first.run,status:'completed'},plan:{tasks:[{...first.plan.tasks[0],status:'completed'}]},child_reports:[receipt,{...receipt,source_hash:'final',cleanup_status:'completed',summary:'完成回执'}]};
+const after={...first,child_reports:[receipt,{...receipt,source_hash:'final',cleanup_status:'completed',summary:'完成回执'}]};
 const a=explorationProjection(explorationData(first)),b=explorationProjection(explorationData(after));
 const before=explorationGeometry(first.run.id,a.nodes,a.edges),settled=explorationGeometry(first.run.id,b.nodes,b.edges);
 assert.equal(settled.positions,before.positions,'report-ready to cleanup-complete revision preserves topology and layout');
 const previews=[explorationPreview(first),explorationPreview(after)].map(html=>[...html.matchAll(/data-id="([^"]+)"[^]*?<g transform="translate\(([^)]+)\)"/g)].map(m=>[m[1],m[2]]));
-assert.ok(previews[0].length>=3,'compare actual rendered goal, task and receipt positions');
+assert.equal(previews[0].length,2,'compare actual goal and current task positions while receipt details stay folded');
+assert.equal(previews[1].length,2,'a receipt revision does not change current task membership');
 assert.deepEqual(previews[1],previews[0],'preview positions survive the same source revision');
 }
 console.log('Exploration interactions: stable crossing reduction, cycles, branch selection, source links, clear, resize/pan and retained dimensions passed.');

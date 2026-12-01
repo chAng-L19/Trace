@@ -14,6 +14,10 @@ func TestWorkerCheckpointSurvivesReopenAndActualCompaction(t *testing.T) {
 	// production prompt size. Persist the fixed prompt when creating the child.
 	const prompt = "Checkpoint compaction fixture: preserve exact user constraints and source identities."
 	a.workerPrompt = prompt
+	// The reopened fixture has no tools. Do not pin tools from the source-read setup.
+	if _, err := a.SelectTools(parent, nil, true); err != nil {
+		t.Fatal(err)
+	}
 	child := contextChild(t, a, store, parent)
 	if child.Prompt != prompt || child.Run.PromptHash != promptHash(prompt) {
 		t.Fatal("child did not persist the fixture prompt identity")

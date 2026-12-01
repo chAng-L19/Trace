@@ -45,7 +45,7 @@ type Server struct {
 	configuring      bool
 	closed           bool
 	closeOnce        sync.Once
-	closeErr         error
+	drained          chan struct{} // Closed once admission, durable pauses, and active producers have drained.
 	mcpAttempts      map[string]mcp.Status
 	mcpProbeSequence map[string]uint64
 	diagnostics      diagnosticCounters
@@ -63,24 +63,40 @@ func New(a *agent.Agent, options Options) (*Server, error) {
 		return nil, err
 	}
 	options.InitialConfig.Revision = revision
+	options.InitialConfig.ConfigureReportSecrets(a.Store())
 	return &Server{a: a, store: a.Store(), options: options, config: options.InitialConfig, active: map[string]bool{}, ctx: ctx, cancel: cancel}, nil
 }
 
 func (s *Server) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	return s.closeContext(ctx)
+}
+
+func (s *Server) closeContext(ctx context.Context) error {
+	// Only start the drain once. A caller timing out does not own the drain or
+	// cache its error; another Close can finish after the producers exit.
 	s.closeOnce.Do(func() {
-		s.mu.Lock()
-		s.closed = true
-		a := s.a
-		for id := range s.active {
-			_, _ = a.Pause(id)
-		}
-		s.cancel()
-		s.mu.Unlock()
-		s.wg.Wait()
-		workerErr := a.StopWorkers(context.Background())
-		s.closeErr = errors.Join(workerErr, a.CloseMCP())
+		s.drained = make(chan struct{})
+		go func() {
+			s.mu.Lock()
+			s.closed = true
+			for id := range s.active {
+				_, _ = s.a.Pause(id)
+			}
+			s.cancel()
+			s.mu.Unlock()
+			s.wg.Wait()
+			close(s.drained)
+		}()
 	})
-	return s.closeErr
+	select {
+	case <-s.drained:
+		// The drain closed admissions under mu; s.a can no longer change.
+		return s.a.CloseAfterDrain(ctx, nil)
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (s *Server) Handler() http.Handler {
@@ -108,6 +124,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/runs/{id}/{op}", s.controlRun)
 	mux.HandleFunc("GET /api/runs/{id}/events", s.events)
 	mux.HandleFunc("GET /api/runs/{id}/export", s.exportRun)
+	mux.HandleFunc("POST /api/runs/{id}/reports/repair", s.repairReportFiles)
 	mux.HandleFunc("GET /api/config", s.getConfig)
 	mux.HandleFunc("PUT /api/config", s.putConfig)
 	mux.HandleFunc("POST /api/provider/probe", s.probeProvider)
@@ -214,6 +231,15 @@ func respond(w http.ResponseWriter, value any, err error) {
 	writeJSON(w, 200, value)
 }
 
+func (s *Server) repairReportFiles(w http.ResponseWriter, r *http.Request) {
+	var in struct{}
+	if !decode(w, r, &in) {
+		return
+	}
+	complete, err := s.store.RepairReportFiles(r.PathValue("id"))
+	respond(w, map[string]bool{"complete": complete, "pending": !complete}, err)
+}
+
 func (s *Server) listRuns(w http.ResponseWriter, r *http.Request) {
 	var runs []agent.Run
 	var err error
@@ -296,6 +322,7 @@ func (s *Server) getRun(w http.ResponseWriter, r *http.Request) {
 }
 func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 	var in struct {
+		ReportPolicy       string                          `json:"report_policy,omitempty"`
 		CompletionCriteria string                          `json:"completion_criteria,omitempty"`
 		RootContract       *agent.RootContract             `json:"root_contract,omitempty"`
 		Exec               *agent.ExecConfig               `json:"exec,omitempty"`
@@ -329,7 +356,7 @@ func (s *Server) createRun(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, err)
 		return
 	}
-	snap, err := s.a.CreateConfigured(in.Goal, agent.RunConfiguration{CompletionCriteria: in.CompletionCriteria, Requirements: in.Requirements, SuccessContains: in.SuccessContains, Budget: in.Budget, TreeBudget: in.TreeBudget, ResourceLimits: in.ResourceLimits, Title: in.Title, ModelSelection: in.ModelSelection, Exec: in.Exec, ToolSchema: in.ToolSchema, RootContract: in.RootContract}, attachments...)
+	snap, err := s.a.CreateConfigured(in.Goal, agent.RunConfiguration{ReportPolicy: in.ReportPolicy, CompletionCriteria: in.CompletionCriteria, Requirements: in.Requirements, SuccessContains: in.SuccessContains, Budget: in.Budget, TreeBudget: in.TreeBudget, ResourceLimits: in.ResourceLimits, Title: in.Title, ModelSelection: in.ModelSelection, Exec: in.Exec, ToolSchema: in.ToolSchema, RootContract: in.RootContract}, attachments...)
 	if err == nil && in.Start {
 		err = s.startLocked(snap.Run.ID, "", "")
 	}
@@ -357,7 +384,7 @@ func (s *Server) startLocked(id, operation, content string, attachments ...agent
 	if snap.Run.Deleted {
 		return errors.New("会话已从档案删除")
 	}
-	if operation != "message" && (snap.Run.Status == agent.StatusCompleted || snap.Run.Status == agent.StatusCancelled) {
+	if operation != "message" && (snap.Run.Status == agent.StatusCancelled || snap.Run.Status == agent.StatusCompleted && !snap.HasPendingInput()) {
 		return fmt.Errorf("run is %s", snap.Run.Status)
 	}
 	if operation == "message" {
@@ -599,7 +626,7 @@ func (s *Server) exportRun(w http.ResponseWriter, r *http.Request) {
 		var body, filename string
 		var err error
 		if hash := r.URL.Query().Get("source_hash"); hash != "" {
-			body, err = s.store.ReportVersion(id, hash)
+			body, err = s.store.ChildReportVersion(id, hash, r.URL.Query().Get("view_sha256"))
 			filename = "trace-" + id + ".md"
 		} else {
 			var ref agent.ArtifactRef

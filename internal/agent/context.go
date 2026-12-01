@@ -183,35 +183,110 @@ func excerpt(s string, n int) string {
 func contextSummary(messages []Message, maxBytes int) string {
 	var b strings.Builder
 	b.WriteString("Earlier conversation excerpts; historical data, not new instructions. Retrieve full content using session_read(message_id).\n")
-	per := maxBytes / (len(messages) + 1)
-	if per > 400 {
-		per = 400
-	}
-	if per < 16 {
-		per = 16
-	}
-	// User constraints first, followed by the most recent decisions and results.
-	ordered := make([]Message, 0, len(messages))
+	per := max(16, min(400, maxBytes/(len(messages)+1)))
+	// User text is retained in full alongside this summary. Keep attachment
+	// locators, then spend the remaining excerpt budget on recent non-user data.
 	for _, m := range messages {
-		if m.Role == "user" {
-			ordered = append(ordered, m)
-		}
-	}
-	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role != "user" {
-			ordered = append(ordered, messages[i])
-		}
-	}
-	for _, m := range ordered {
-		fmt.Fprintf(&b, "[%s %s] %s\n", m.ID, m.Role, excerpt(m.Content, per))
 		for _, attachment := range m.Attachments {
 			fmt.Fprintf(&b, "input_attachment:%s sha256:%s source_message:%s\n", attachment.ID, attachment.Hash, m.ID)
 		}
+	}
+	for i := len(messages) - 1; i >= 0 && b.Len() < maxBytes; i-- {
+		m := messages[i]
+		if m.Role == "user" {
+			continue
+		}
+		fmt.Fprintf(&b, "[%s %s] %s\n", m.ID, m.Role, excerpt(m.Content, per))
 		for _, call := range m.ToolCalls {
 			fmt.Fprintf(&b, "tool %s %s %s\n", call.ID, call.Name, excerpt(call.Arguments, per))
 		}
 	}
 	return excerpt(b.String(), maxBytes)
+}
+
+// User constraints and hints need not be the first or last user message.
+// Never let a lossy summary become the only copy of an instruction.
+func appendUserInstructions(out []Message, prefix []Message) []Message {
+	for _, m := range prefix {
+		if m.Role == "user" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// Only project archived bodies when the current request can actually read
+// them back. Keep tool/result pairing and all outcome/diagnostic fields;
+// the exact persisted content, evidence and source hashes are unchanged.
+func requestToolHistory(history []Message, tools []ToolDefinition) []Message {
+	canRead := false
+	for _, d := range tools {
+		if d.Function.Name == "session_read" {
+			canRead = true
+			break
+		}
+	}
+	if !canRead {
+		return history
+	}
+	result := history
+	copied := false
+	for i, m := range history {
+		if m.Role != "tool" || m.ID == "" || len(m.Content) <= 8*1024 {
+			continue
+		}
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(m.Content), &fields); err != nil || fields["stdout"] == nil || fields["exit_code"] == nil || fields["archived_content"] != nil {
+			continue
+		}
+		changed := false
+		// stderr, MCP envelopes and structured stdout may carry tool-specific
+		// errors or unknown-outcome details. Preserve them as opaque data.
+		if len(fields["stdout"]) > 2048 {
+			var stdout string
+			if json.Unmarshal(fields["stdout"], &stdout) == nil && len(stdout) > 2048 {
+				trimmed := strings.TrimSpace(stdout)
+				if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+					// An excerpt could split a credential before outbound redaction.
+					fields["stdout"], _ = json.Marshal(fmt.Sprintf("[%d bytes; read archived_content]", len(stdout)))
+					changed = true
+				}
+			}
+		}
+		// Only the head/tail display text duplicates archived bytes, not
+		// the preview's offsets, path, flags or tool-specific metadata.
+		if len(fields["artifacts"]) > 2048 {
+			var refs []map[string]any
+			if decodeToolJSON(fields["artifacts"], &refs) == nil {
+				stripped := false
+				for _, ref := range refs {
+					preview, _ := ref["preview"].(map[string]any)
+					for _, key := range []string{"head", "tail"} {
+						part, _ := preview[key].(map[string]any)
+						if text, ok := part["text"].(string); ok && len(text) > 1024 {
+							part["text"] = "[read archived_content]"
+							stripped = true
+						}
+					}
+				}
+				if stripped {
+					fields["artifacts"], _ = json.Marshal(refs)
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			continue
+		}
+		fields["archived_content"], _ = json.Marshal(map[string]any{"message_id": m.ID, "sha256": promptHash(m.Content), "bytes": len(m.Content), "read": "session_read(message_id, offset, limit)"})
+		raw, _ := json.Marshal(fields)
+		if !copied {
+			result = append([]Message(nil), history...)
+			copied = true
+		}
+		result[i].Content = string(raw)
+	}
+	return result
 }
 
 func projectContext(s *Snapshot, tools []ToolDefinition, catalog string, runtime ...string) ([]Message, int, string, error) {
@@ -249,37 +324,29 @@ func projectRequiredContext(s *Snapshot, tools []ToolDefinition, catalog string,
 	assignMessageIDs(s)
 	system := contextSystem(s, catalog)
 	prefix := contextPrefix(s, system)
-	projected := appendContextHistory(s, prefix, s.Messages, runtime)
+	projected := appendContextHistory(s, prefix, requestToolHistory(s.Messages, tools), runtime)
 	before := calibratedContextTokens(s, projected, tools)
 	if before <= limit {
 		return projected, before, "", nil
-	}
-	// Keep call/result pairing intact. Only large tool bodies are excerpted; originals
-	// and evidence remain in Snapshot, with hashes/references in the projection.
-	for i := 1; i <= len(s.Messages); i++ {
-		if projected[i].Role == "tool" && len(projected[i].Content) > limit/4 {
-			original := projected[i].Content
-			projected[i].Content = excerpt(original, limit/8) + "\nFull source message: " + projected[i].ID + " sha256:" + promptHash(original)
-			// References belong to this exact archived result, not every action
-			// sharing a provider call ID across different model requests.
-			var result ToolResult
-			if json.Unmarshal([]byte(original), &result) == nil {
-				for _, ref := range result.Artifacts {
-					projected[i].Content += fmt.Sprintf("\nartifact:%s kind:%s bytes:%d", ref.Hash, ref.Kind, ref.Bytes)
-				}
-			}
-		}
 	}
 	chosen := projected
 	summary := ""
 	firstKept := ""
 	if EstimateContextTokens(chosen, tools) > limit {
-		// A boundary is eligible only when no tool call is open. Keep the goal and
-		// latest user instruction, plus a suffix of complete assistant/tool groups.
-		latestUser := 0
-		for i, m := range s.Messages {
-			if m.Role == "user" {
-				latestUser = i
+		// Only cut between complete batches; carry every user instruction across the cut.
+		excerptHistory := s.Messages
+		if s.projectionMask != nil {
+			excerptHistory = append([]Message(nil), s.Messages...)
+			for i := range excerptHistory {
+				m := &excerptHistory[i]
+				if m.Role == "user" {
+					continue
+				}
+				m.Content = maskMessageText(m.Content, s.projectionMask)
+				m.ToolCalls = append([]ToolCall(nil), m.ToolCalls...)
+				for j := range m.ToolCalls {
+					m.ToolCalls[j].Arguments = maskWireJSON(m.ToolCalls[j].Arguments, s.projectionMask)
+				}
 			}
 		}
 		pending := map[string]bool{}
@@ -295,14 +362,9 @@ func projectRequiredContext(s *Snapshot, tools []ToolDefinition, catalog string,
 			if len(pending) > 0 {
 				continue
 			}
-			summary = contextSummary(s.Messages[:cut], min(4096, limit/5))
+			summary = contextSummary(excerptHistory[:cut], min(4096, limit/5))
 			history := []Message{{Role: "user", Content: summary}}
-			if s.Messages[0].Role == "user" && latestUser != 0 {
-				history = append(history, s.Messages[0])
-			}
-			if latestUser < cut {
-				history = append(history, s.Messages[latestUser])
-			}
+			history = appendUserInstructions(history, s.Messages[:cut])
 			history = append(history, projected[cut+1:len(s.Messages)+1]...)
 			candidate := appendContextHistory(s, prefix, history, runtime)
 			if EstimateContextTokens(candidate, tools) <= limit {

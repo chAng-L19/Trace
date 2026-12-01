@@ -20,6 +20,7 @@ type PlanTask struct {
 	LocalExecution     bool     `json:"local_execution,omitempty"`
 	LocalWorkerVisit   uint64   `json:"local_worker_visit,omitempty"`
 	ExecutionRole      string   `json:"execution_role,omitempty"`
+	ReportPolicy       string   `json:"report_policy,omitempty"`
 	ContextEvidenceIDs []string `json:"context_evidence_ids,omitempty"`
 	CompletionCriteria string   `json:"completion_criteria,omitempty"`
 	// ModelBinding is the server-owned effective route frozen at first claim.
@@ -187,6 +188,11 @@ func (a *Agent) updatePlan(id string, tasks []PlanTask, mode string, capacity in
 		byID := map[string]PlanTask{}
 		for i := range tasks {
 			t := tasks[i]
+			switch t.ReportPolicy {
+			case "", "all", "final", "on_request":
+			default:
+				return fmt.Errorf("task %s report_policy must be all, final or on_request", t.ID)
+			}
 			if len(t.ContextEvidenceIDs) > 8 {
 				return fmt.Errorf("task context_evidence_ids is limited to eight explicit parent sources")
 			}
@@ -309,8 +315,10 @@ func (a *Agent) updatePlan(id string, tasks []PlanTask, mode string, capacity in
 				for _, oldRef := range previous.Continues {
 					existed = existed || oldRef == ref
 				}
-				if !existed && workProgressResolved(s.Plan, ref, true) {
-					return fmt.Errorf("work %s/%s is already resolved", ref.TaskID, ref.ItemID)
+				if !existed {
+					if err := continuationHold(s.Plan, ref); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -414,16 +422,19 @@ func (a *Agent) ClaimTask(id, taskID, workerID string, leaseSeconds int) (Snapsh
 }
 
 func (a *Agent) claimTask(ctx context.Context, id, taskID, workerID string, leaseSeconds int) (Snapshot, error) {
-	return a.claimTaskWithChild(ctx, id, taskID, workerID, leaseSeconds, "")
+	return a.claimTaskWithChild(ctx, id, taskID, workerID, leaseSeconds, "", a.store.Update)
 }
 
-func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID string, leaseSeconds int, childID string) (Snapshot, error) {
+func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID string, leaseSeconds int, childID string, update func(string, func(*Snapshot) error) (Snapshot, error)) (Snapshot, error) {
 	if workerID == "" || leaseSeconds <= 0 {
 		return Snapshot{}, fmt.Errorf("worker and positive lease required")
 	}
+	if int64(leaseSeconds) > maxBudgetSeconds {
+		return Snapshot{}, fmt.Errorf("lease_seconds exceeds duration range (%d)", maxBudgetSeconds)
+	}
 	var blocked *TaskBlockedError
 	var unchangedBlocked *Snapshot
-	snapshot, err := a.store.Update(id, func(s *Snapshot) error {
+	snapshot, err := update(id, func(s *Snapshot) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -432,7 +443,13 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 		}
 		t, err := planTask(s, taskID)
 		if err != nil {
+			if childID != "" {
+				return &schedulingCandidateChangedError{TaskID: taskID}
+			}
 			return err
+		}
+		if childID != "" && t.Status != "pending" && t.Status != "blocked_capability" {
+			return &schedulingCandidateChangedError{TaskID: taskID}
 		}
 		local, err := a.localWorkerClaimLocked(s, taskID, workerID)
 		if err != nil {
@@ -457,6 +474,9 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 			}
 		}
 		if !firstClaim {
+			if t.ChildRunID != "" {
+				return fmt.Errorf("delegated lease renewal requires the active child visit, not just worker ID %s", workerID)
+			}
 			if t.WorkerID != workerID || !local && !t.LeaseUntil.After(time.Now()) {
 				return fmt.Errorf("task lease unavailable; recover expired worker explicitly")
 			}
@@ -488,6 +508,9 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 			}
 			refreshFrontier(&s.Plan)
 			if !hasString(s.Plan.Frontier, taskID) {
+				if childID != "" {
+					return &schedulingCandidateChangedError{TaskID: taskID}
+				}
 				return fmt.Errorf("task is not on frontier")
 			}
 			if !local {
@@ -498,7 +521,7 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 			if err := a.checkContinuationsLocked(s, *t); err != nil {
 				return err
 			}
-			if err := a.taskResourcesLocked(s, *t); err != nil {
+			if err := a.claimResourcesLocked(s, *t, local && childID == ""); err != nil {
 				return err
 			}
 			if err := a.checkTaskDispatchWindowLocked(s, *t); err != nil {
@@ -557,8 +580,8 @@ func (a *Agent) renewActiveWorkerLease(ctx context.Context, id string, w AgentWo
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
 		}
-		if isStopped(s.Run.Status) {
-			return fmt.Errorf("parent run is stopped")
+		if err := a.checkReportParent(s); err != nil {
+			return err
 		}
 		t, err := planTask(s, w.TaskID)
 		if err != nil {
@@ -603,6 +626,11 @@ func (a *Agent) CompleteTask(id, taskID, workerID, status string, evidenceIDs []
 		}
 		if status != "completed" && status != "verified" && status != "failed" {
 			return fmt.Errorf("invalid completion status")
+		}
+		for _, action := range s.Actions {
+			if action.PlanTaskID == t.ID && a.registry.unresolvedExecution(action) {
+				return &ExecutionIsolationError{Owner: id + "/" + t.ID}
+			}
 		}
 		if status == "verified" {
 			if !taskScopeMatches(s, *t) {
@@ -655,23 +683,48 @@ func setPlanCapacity(s *Snapshot, capacity int) error {
 	return nil
 }
 
+// DispatchFrontier preserves the worker-list API, including the nested capacity
+// error. Consumers that need to distinguish waits from an empty frontier use
+// DispatchFrontierResult; neither entry point repeats a dispatch for diagnosis.
 func (a *Agent) DispatchFrontier(ctx context.Context, id string) ([]AgentWorker, error) {
+	result, err := a.DispatchFrontierResult(ctx, id)
+	if err == nil && result.nestedCapacity != nil {
+		err = result.nestedCapacity
+	}
+	return result.Workers, err
+}
+
+func (a *Agent) DispatchFrontierResult(ctx context.Context, id string) (FrontierDispatchResult, error) {
+	return a.dispatchFrontierResult(ctx, ctx, id)
+}
+
+func (a *Agent) dispatchFrontierResult(ctx, lifetime context.Context, id string) (FrontierDispatchResult, error) {
 	s, err := a.store.Load(id)
 	if err != nil {
-		return nil, err
+		return FrontierDispatchResult{}, err
 	}
-	workers := []AgentWorker{}
+	result := FrontierDispatchResult{Workers: []AgentWorker{}, State: "no_ready_tasks"}
+	if runningChildCount(s.Workers) > 0 {
+		result.State = "waiting_for_worker"
+	}
 	frontier := append([]string(nil), s.Plan.Frontier...)
+	done := make(map[string]bool, len(s.Plan.Tasks))
 	for _, task := range s.Plan.Tasks {
-		if task.Status != "blocked_capability" {
+		done[task.ID] = taskDone(task)
+	}
+	for _, task := range s.Plan.Tasks {
+		if task.Status != "pending" && task.Status != "blocked_capability" {
 			continue
 		}
-		ready := true
+		var missing []string
 		for _, dep := range task.Dependencies {
-			previous, err := planTask(&s, dep)
-			ready = ready && err == nil && taskDone(*previous)
+			if !done[dep] {
+				missing = append(missing, dep)
+			}
 		}
-		if ready {
+		if len(missing) > 0 {
+			result.Blockers = append(result.Blockers, DispatchBlocker{task.ID, "dependency", "dependency_or_plan_change", strings.Join(missing, ", ")})
+		} else if task.Status == "blocked_capability" {
 			frontier = append(frontier, task.ID)
 		}
 	}
@@ -682,46 +735,43 @@ func (a *Agent) DispatchFrontier(ctx context.Context, id string) ([]AgentWorker,
 		priorities[task.ID] = task.Priority
 	}
 	sort.SliceStable(frontier, func(i, j int) bool { return priorities[frontier[i]] > priorities[frontier[j]] })
-	for _, taskID := range frontier {
-		w, err := a.DispatchTask(ctx, id, taskID)
-		if err != nil {
-			if dispatchPrerequisiteWait(err) {
-				continue
+	for i, taskID := range frontier {
+		w, err := a.dispatchTask(ctx, lifetime, id, taskID)
+		if err == nil {
+			result.Workers = append(result.Workers, w)
+			result.State = "dispatched"
+			continue
+		}
+		start := len(result.Blockers)
+		if !collectDispatchBlockers(err, taskID, &result.Blockers) {
+			result.Blockers = result.Blockers[:start]
+			result.State = "error"
+			return result, err
+		}
+		var capacity *WorkerCapacityError
+		if errors.As(err, &capacity) {
+			if len(result.Workers) == 0 && s.Run.ParentTaskID != "" {
+				result.nestedCapacity = capacity
 			}
-			if errors.Is(err, errWorkerCapacity) {
-				if len(workers) == 0 && s.Run.ParentTaskID != "" {
-					return workers, err // Nested callers need the local-progress hint.
+			for _, deferred := range frontier[i+1:] {
+				result.Blockers = append(result.Blockers, DispatchBlocker{deferred, "deferred_capacity", "tree_capacity_change", "not inspected after capacity was reached"})
+			}
+			break
+		}
+	}
+	if result.State == "no_ready_tasks" {
+		if len(result.Blockers) == 0 {
+			// There may be no candidate after its last attempt was retired.
+			// An empty frontier is not a receipt for a remaining obligation.
+			for _, work := range s.Plan.WorkProgress {
+				if work.Status != "verified" {
+					result.Blockers = append(result.Blockers, DispatchBlocker{work.TaskID, "unverified_work", "evidence_or_plan_change", work.ItemID + ": " + work.Status})
 				}
-				break
-			}
-			return workers, err
-		}
-		workers = append(workers, w)
-	}
-	return workers, nil
-}
-
-// A wait joined with a failed cleanup/settlement is a real failure, not a
-// skippable prerequisite. Inspect all leaves rather than matching one cause.
-func dispatchPrerequisiteWait(err error) bool {
-	if joined, ok := err.(interface{ Unwrap() []error }); ok {
-		causes := joined.Unwrap()
-		if len(causes) == 0 {
-			return false
-		}
-		for _, cause := range causes {
-			if !dispatchPrerequisiteWait(cause) {
-				return false
 			}
 		}
-		return true
+		if len(result.Blockers) > 0 {
+			result.State = "blocked"
+		}
 	}
-	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
-		return dispatchPrerequisiteWait(wrapped.Unwrap())
-	}
-	switch err.(type) {
-	case *TaskBlockedError, *ResourceBusyError, *HandoffNotReadyError, *TaskWindowError, *CheckpointWindowError, *WorkAlreadyResolvedError:
-		return true
-	}
-	return false
+	return result, nil
 }

@@ -100,5 +100,6 @@ func (s *Server) applyModelConfiguration(ctx context.Context, next Config) (map[
 		return nil, err
 	}
 	s.a, s.config = candidate, next
+	next.ConfigureReportSecrets(s.store)
 	return map[string]any{"saved": true, "model_only": true, "config": redactConfig(next)}, nil
 }

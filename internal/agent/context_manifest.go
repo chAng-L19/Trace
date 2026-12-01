@@ -248,6 +248,7 @@ func manifestMessageSections(s *Snapshot, message Message, index int) []ContextM
 			{"Planner observations (data):", "planner", true},
 			{"\nRuntime verification contract (data):", "verification_contract", true},
 			{"\nDeterministic context ledger (", "file_artifact_ledger", true},
+			{"\n\nTool schemas are loaded on demand.", "tool_directory_notice", true},
 			{"\n\nExternal tool schemas are loaded on demand.", "tool_directory_notice", true},
 		} {
 			if offset := strings.Index(message.Content[floor:], section.marker); offset >= 0 {

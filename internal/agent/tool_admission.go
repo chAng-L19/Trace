@@ -7,24 +7,36 @@ import (
 	"trace/internal/worker"
 )
 
-// Only reviewed builtins that coordinate work or consume existing ledgers may
-// run in a coordinator. New tools/adapters default to execution-only; names or
-// read-only hints from external registrations cannot grant this capability.
-// task_claim/task_complete are worker execution ownership operations. Evidence
-// checks/reviews inspect saved receipts (reviews have no tools); finding_retest
-// only associates an already completed probe and does not start one.
+// Role describes responsibility, while registration and execution ownership
+// independently govern calls. Selection only controls schema projection.
 func (r *ToolRegistry) permitsRunTool(run Run, name, adapter string) bool {
-	if run.Responsibility == "" || run.Responsibility == ResponsibilityWorker {
-		return true
-	}
-	if run.Responsibility != ResponsibilityCoordinator || adapter != "builtin" {
+	if run.Responsibility != "" && run.Responsibility != ResponsibilityWorker && run.Responsibility != ResponsibilityCoordinator {
 		return false
 	}
 	tool, ok := r.Lookup(name)
-	if !ok || tool.Adapter != "builtin" {
+	return ok && tool.Adapter == adapter
+}
+
+func (r *ToolRegistry) permitsRunCall(run Run, call ToolCall, adapter string) bool {
+	return r.permitsRunTool(run, call.Name, adapter)
+}
+
+// Action ownership depends on the actual registered adapter and operation, not
+// on which run roles may call it. Unknown and external tools require a fence.
+func (r *ToolRegistry) requiresExecutionOwnership(name, adapter string) bool {
+	return !r.registeredCoordinationTool(name, adapter)
+}
+
+func (r *ToolRegistry) registeredCoordinationTool(name, adapter string) bool {
+	return coordinatorBuiltin(name) && r.registeredBuiltin(name, adapter)
+}
+
+func (r *ToolRegistry) registeredBuiltin(name, adapter string) bool {
+	if adapter != "builtin" {
 		return false
 	}
-	return coordinatorBuiltin(name)
+	tool, ok := r.Lookup(name)
+	return ok && tool.Adapter == "builtin"
 }
 
 func coordinatorBuiltin(name string) bool {
@@ -48,6 +60,9 @@ func (a *Agent) runToolDefinitions(run Run, definitions []ToolDefinition) []Tool
 	for _, d := range definitions {
 		tool, _ := a.registry.Lookup(d.Function.Name)
 		if a.registry.permitsRunTool(run, d.Function.Name, tool.Adapter) {
+			if run.Responsibility == ResponsibilityCoordinator && (d.Function.Name == "write" || d.Function.Name == "edit" || d.Function.Name == "read_skill") && (run.ToolSelection == nil || !hasString(run.ToolSelection.IDs, d.Function.Name)) {
+				continue
+			}
 			out = append(out, d)
 		}
 	}
@@ -60,12 +75,12 @@ func (a *Agent) toolAdmissionObservation(s *Snapshot, call ToolCall, adapter str
 	if observed, err := appendHistoricalToolObservation(s, call, ""); observed || err != nil {
 		return observed, err
 	}
-	if a.registry.permitsRunTool(s.Run, call.Name, adapter) {
+	if a.registry.permitsRunCall(s.Run, call, adapter) {
 		return false, nil
 	}
 	result := ToolResult{ExitCode: -1, WorkerStatus: worker.StatusNotStarted,
-		Error:      fmt.Sprintf("Run responsibility %q does not permit %q via %q; this call was not executed. Delegate concrete work with plan and worker_dispatch. If dispatch fails, report its reason; the coordinator must not take over execution.", s.Run.Responsibility, call.Name, adapter),
-		Diagnostic: &ToolDiagnostic{Code: "run_role_restricted", Summary: "The run may coordinate work but may not execute this tool.", NextAction: "Dispatch a Worker for concrete work, or report the dispatch blocker."}}
+		Error:      fmt.Sprintf("Run responsibility %q does not permit this call to %q via %q; it was not executed.", s.Run.Responsibility, call.Name, adapter),
+		Diagnostic: &ToolDiagnostic{Code: "run_role_restricted", Summary: "This operation is outside the run’s admitted capabilities.", NextAction: "Select a currently registered capability and preserve its actual adapter identity; check execution ownership before taking over work."}}
 	raw, err := json.Marshal(result)
 	if err != nil {
 		return false, err
@@ -77,7 +92,7 @@ func (a *Agent) toolAdmissionObservation(s *Snapshot, call ToolCall, adapter str
 // Check before argument validation and adapter setup as well as at the final
 // action boundary. Allowed fresh calls need no extra Store write.
 func (a *Agent) observePendingToolAdmission(snap Snapshot, call ToolCall, adapter string) (Snapshot, bool, error) {
-	needed := !a.registry.permitsRunTool(snap.Run, call.Name, adapter) || hasHistoricalToolIntent(&snap, call)
+	needed := !a.registry.permitsRunCall(snap.Run, call, adapter) || hasHistoricalToolIntent(&snap, call)
 	if !needed {
 		return snap, false, nil
 	}

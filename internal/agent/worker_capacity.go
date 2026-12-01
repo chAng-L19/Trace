@@ -254,7 +254,7 @@ func (a *Agent) checkWorkerCapacityLocked(s *Snapshot, additional int) error {
 }
 
 func localWorkerOwner(parent, child *Snapshot, workerID string, visit uint64) (AgentWorker, bool) {
-	if visit == 0 || parent.Run.ID != child.Run.ParentRunID || child.Run.ParentTaskID == "" || isStopped(parent.Run.Status) {
+	if visit == 0 || parent.Run.ID != child.Run.ParentRunID || child.Run.ParentTaskID == "" || isStopped(parent.Run.Status) && !reportPause(parent.Run) {
 		return AgentWorker{}, false
 	}
 	task, err := planTask(parent, child.Run.ParentTaskID)

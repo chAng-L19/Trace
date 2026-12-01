@@ -30,7 +30,7 @@ func TestResultStatusRejectsInvalidEnumAlongsideReferenceErrors(t *testing.T) {
 				if len(s.Result.Answers) != 1 || !s.Result.Answers[0].Verified || s.Result.Answers[0].Value != "observed-proof" || len(s.Result.EvidenceIDs) != len(claim.EvidenceIDs) {
 					t.Fatalf("status diagnostic discarded existing proof or references: %+v", s.Result)
 				}
-				if resultFormatRepairOnly(&s) || resultReferenceRepairFingerprint(&s) != "" {
+				if resultFormatRepairOnly(&s) {
 					t.Fatal("invalid enum entered the reference-only repair path")
 				}
 				final, _ := finalReportContent(&s)

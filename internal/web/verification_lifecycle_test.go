@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -89,5 +91,26 @@ func TestVerificationReviewBlocksReconfigureAndCloseCancels(t *testing.T) {
 	s.mu.Unlock()
 	if active {
 		t.Fatal("review lifecycle ownership leaked")
+	}
+}
+
+func TestCloseDrainDeadlineThenRetry(t *testing.T) {
+	s, _ := fixture(t, agent.MockProvider{})
+	s.wg.Add(1)
+	release := sync.OnceFunc(s.wg.Done)
+	t.Cleanup(release)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := s.closeContext(ctx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("active producer not accounted for: %v", err)
+	}
+	select {
+	case <-s.drained:
+		t.Fatal("active producer marked drained")
+	default:
+	}
+	release()
+	if err := s.Close(); err != nil {
+		t.Fatalf("close after release: %v", err)
 	}
 }

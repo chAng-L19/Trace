@@ -9,7 +9,18 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"trace/internal/localtool"
+	"trace/internal/mcp"
 )
+
+// Use a discovered MCP registration; executeAction callbacks supply the receipts.
+func ownershipMCPTool(t *testing.T, a *Agent) string {
+	t.Helper()
+	server, _, _ := integrationServer(t, "success")
+	addIntegrationMCP(t, a, mcp.Config{Name: "ownership-fixture", URL: server.URL})
+	return mcp.ToolID("ownership-fixture", "echo")
+}
 
 func executorFixture(t *testing.T, backend string) (*Agent, *Agent, *Store, string, AgentWorker) {
 	t.Helper()
@@ -43,7 +54,7 @@ func TestExecutorOwnershipAdmission(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				call := ToolCall{ID: "old", Name: "exec", Arguments: `{}`}
+				call := ToolCall{ID: "old", Name: ownershipMCPTool(t, local), Arguments: `{}`}
 				responsibilityPending(t, local, w.RunID, call)
 				if change == "manual_child" {
 					local = a
@@ -131,7 +142,7 @@ func TestExecutorOwnershipReceipt(t *testing.T) {
 					} else if _, err := local.ClaimTask(w.RunID, "local", w.ID, 3600); err != nil {
 						t.Fatal(err)
 					}
-					call := ToolCall{ID: "sent", Name: "exec", Arguments: `{}`}
+					call := ToolCall{ID: "sent", Name: ownershipMCPTool(t, local), Arguments: `{}`}
 					responsibilityPending(t, local, w.RunID, call)
 					original := ToolResult{Stdout: "remote accepted", Stderr: "remote warning", ExitCode: 7, Error: "remote observation", MCPResult: json.RawMessage(`{"accepted":true}`)}
 					ctx := context.Background()
@@ -231,7 +242,16 @@ func TestExecutorOwnershipNormalAndCoordination(t *testing.T) {
 					t.Fatalf("coordinator blocked child resource: %v", err)
 				}
 				call := ToolCall{ID: "current", Name: "exec", Arguments: `{}`}
-				if adapter == "builtin" {
+				switch adapter {
+				case "mcp":
+					call.Name = ownershipMCPTool(t, local)
+				case "local":
+					manifest := localManifest(t, "echo")
+					if err := local.AddLocalTools([]localtool.Manifest{manifest}); err != nil {
+						t.Fatal(err)
+					}
+					call.Name = manifest.StableID()
+				case "builtin":
 					call.Name = "worker_status"
 				}
 				responsibilityPending(t, local, w.RunID, call)
@@ -267,7 +287,7 @@ func TestExecutorOwnershipAncestorLeaseRenewal(t *testing.T) {
 		t.Run(backend, func(t *testing.T) {
 			_, local, store, root, w := executorFixture(t, backend)
 			local, w = capacityFixtureChild(t, local, w.RunID, "nested")
-			call := ToolCall{ID: "renewed", Name: "exec", Arguments: `{}`}
+			call := ToolCall{ID: "renewed", Name: ownershipMCPTool(t, local), Arguments: `{}`}
 			responsibilityPending(t, local, w.RunID, call)
 			snap, err := local.executeAction(context.Background(), w.RunID, call.ID, "mcp", nil, func() ToolResult {
 				if _, err := store.Update(root, func(s *Snapshot) error {
@@ -296,7 +316,7 @@ func TestExecutorOwnershipManualRoot(t *testing.T) {
 			if _, err := store.Update(s.Run.ID, func(s *Snapshot) error { s.Run.Responsibility = ""; return nil }); err != nil {
 				t.Fatal(err)
 			}
-			call := ToolCall{ID: "manual", Name: "exec", Arguments: `{}`}
+			call := ToolCall{ID: "manual", Name: ownershipMCPTool(t, a), Arguments: `{}`}
 			responsibilityPending(t, a, s.Run.ID, call)
 			s, err = a.executeAction(context.Background(), s.Run.ID, call.ID, "mcp", nil, func() ToolResult { return ToolResult{Stdout: "manual observation"} })
 			if err != nil || len(s.Actions) != 1 || s.Actions[0].Status != "completed" {
@@ -314,30 +334,94 @@ func TestExecutorOwnershipReportContinuation(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, release, resumed, err := a.prepareWorkerResume(context.Background(), child)
+			ctx, release, resumed, err := a.prepareWorkerResume(context.Background(), child)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer release()
+			if !workerReportOnly(ctx) || resumed.Visit != w.Visit || !workerReportSourceCurrent(ctx, &child) {
+				t.Fatalf("resume did not pin the report to its settled visit: %+v", resumed)
+			}
 			local := *a
 			local.workerRunID, local.workerVisit = resumed.RunID, resumed.Visit
 			if _, err := store.Update(w.RunID, func(s *Snapshot) error {
 				s.Run.Status = StatusRunning
-				if !local.reportWorkerVisit(s) {
-					t.Fatal("fixture lost reportBusinessContinuing")
-				}
-				owners, err := local.executorOwnershipLocked(s)
-				if err != nil || len(owners) != 1 || owners[0].Visit != resumed.Visit {
-					t.Fatalf("completed report task rejected: %+v %v", owners, err)
+				owners, err := local.executorOwnershipLocked(s, false)
+				if err == nil || len(owners) != 0 || local.reportWorkerVisit(s) {
+					t.Fatalf("report-only resume acquired an executor owner: %+v %v", owners, err)
 				}
 				return nil
 			}); err != nil {
 				t.Fatal(err)
 			}
 			p, err := store.Load(parent)
-			if err != nil || !taskDone(p.Plan.Tasks[0]) || occupiedWorkerSlots(&p) != 1 {
-				t.Fatalf("report business completion or occupancy changed: %+v %v", p.Plan, err)
+			if err != nil || !taskDone(p.Plan.Tasks[0]) || !p.Plan.Tasks[0].LeaseUntil.IsZero() || occupiedWorkerSlots(&p) != 0 || valueHash(p.Workers[0]) != valueHash(w) {
+				t.Fatalf("report-only resume changed the business lease, visit or cleanup: %+v %+v %v", p.Plan, p.Workers, err)
 			}
+		})
+	}
+}
+
+// No backend or command is invoked: the callback records whether the Action
+// crossed admission. Exercise both orderings under the actual Store fence.
+func TestExecutorOwnershipRootWorkerExclusion(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			for _, state := range []string{"running", "uncertain", "cleanup"} {
+				t.Run(state, func(t *testing.T) {
+					a, _, store, id, w := executorFixture(t, backend)
+					if _, err := store.Update(id, func(s *Snapshot) error {
+						switch state {
+						case "uncertain":
+							s.Workers[0].Status, s.Workers[0].CleanupStatus = "uncertain", "completed"
+						case "cleanup":
+							s.Workers[0].Status, s.Workers[0].CleanupStatus = "failed", "uncertain"
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					call := ToolCall{ID: "root-effect", Name: ownershipMCPTool(t, a), Arguments: `{}`}
+					responsibilityPending(t, a, id, call)
+					ran := false
+					_, err := a.executeAction(context.Background(), id, call.ID, "mcp", nil, func() ToolResult { ran = true; return ToolResult{} })
+					var busy *ExecutionIsolationError
+					if ran || !errors.As(err, &busy) || busy.Owner != id+"/"+w.TaskID {
+						t.Fatalf("cross-owner admission: ran=%v err=%v", ran, err)
+					}
+					s, err := store.Load(id)
+					if err != nil || len(s.Actions) != 0 {
+						t.Fatalf("denial registered an intent: %+v %v", s.Actions, err)
+					}
+				})
+			}
+			t.Run("effect first", func(t *testing.T) {
+				a, store := treeCapacityAgent(t, backend, MockProvider{})
+				id := createTestRun(t, a)
+				if _, err := a.SetPlan(id, capacityTasks(1)); err != nil {
+					t.Fatal(err)
+				}
+				call := ToolCall{ID: "root-effect", Name: ownershipMCPTool(t, a), Arguments: `{}`}
+				responsibilityPending(t, a, id, call)
+				s, err := a.executeAction(context.Background(), id, call.ID, "mcp", nil, func() ToolResult {
+					_, err := a.ClaimTask(id, "0", "other", 60)
+					var busy *ExecutionIsolationError
+					if !errors.As(err, &busy) {
+						t.Fatalf("claim overlapped pending effect: %v", err)
+					}
+					return ToolResult{Stdout: "receipt"}
+				})
+				if err != nil || len(s.Actions) != 1 || s.Actions[0].Result == nil || s.Actions[0].Result.OutcomeUncertain {
+					t.Fatalf("root receipt lost: %+v %v", s.Actions, err)
+				}
+				s, err = store.Load(id)
+				if err != nil || s.Plan.Tasks[0].Started {
+					t.Fatalf("blocked claim changed task: %+v %v", s.Plan, err)
+				}
+				if _, err := a.ClaimTask(id, "0", "other", 60); err != nil {
+					t.Fatalf("confirmed root receipt held the slot: %v", err)
+				}
+			})
 		})
 	}
 }

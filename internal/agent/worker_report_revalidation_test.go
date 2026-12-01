@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -23,7 +22,6 @@ func TestWorkerReportDeliveryReauditsInvalidatedBusinessSource(t *testing.T) {
 			var a *Agent
 			var parentID, actionsHash, oldDigest string
 			var calls atomic.Int32
-			var audited atomic.Bool
 			provider := settlementProviderFunc(func(_ context.Context, request ModelRequest) (ModelResponse, error) {
 				n := calls.Add(1)
 				if n == 1 {
@@ -55,7 +53,7 @@ func TestWorkerReportDeliveryReauditsInvalidatedBusinessSource(t *testing.T) {
 					if w.Visit != 1 || w.SettledVisit != nil || child.WorkerSettlement != nil || parent.Plan.Tasks[0].Status != "running" || !reportBusinessReady(&child) || len(request.Tools) != 0 {
 						return ModelResponse{}, fmt.Errorf("not the first live report delivery: worker=%+v run=%+v", w, child.Run)
 					}
-					actionsHash, oldDigest = valueHash(child.Actions), child.ReportDelivery.DocumentsDigest
+					actionsHash, oldDigest = valueHash(child.Actions), child.ReportDelivery.FinalSourceDigest
 					if _, err := store.Update(w.RunID, func(s *Snapshot) error {
 						s.Evidence[0].Content += " changed"
 						return nil
@@ -63,21 +61,6 @@ func TestWorkerReportDeliveryReauditsInvalidatedBusinessSource(t *testing.T) {
 						return ModelResponse{}, err
 					}
 					return u7TranslationResponse(request) // The stale digest must be rejected.
-				case 4:
-					if len(request.Tools) != 0 || child.Result.Status != "incomplete" || child.ReportDelivery.DocumentsDigest == oldDigest {
-						return ModelResponse{}, fmt.Errorf("source loss did not refresh report delivery: %+v", child.Result)
-					}
-					return u7TranslationResponse(request) // Bind both languages to the new digest.
-				case 5:
-					feedback := lastConversationMessage(request).Content
-					if len(request.Tools) == 0 || !strings.HasPrefix(feedback, "Runtime completion audit:") || !strings.Contains(feedback, "evidence_source_") || reportDeliveryPending(&child) {
-						return ModelResponse{}, fmt.Errorf("report completion did not return to the existing business audit: %s", feedback)
-					}
-					audited.Store(true)
-					// Stop only the fixture after observing correction; this is an
-					// explicit operator pause, not a production retry/time budget.
-					_, err := a.Pause(w.RunID)
-					return ModelResponse{Content: "Fixture stopped after the completion audit."}, err
 				default:
 					return ModelResponse{}, fmt.Errorf("unexpected fixture model request %d", n)
 				}
@@ -89,7 +72,7 @@ func TestWorkerReportDeliveryReauditsInvalidatedBusinessSource(t *testing.T) {
 			}
 			t.Cleanup(func() { a.StopWorkers(context.Background()); a.CloseMCP() })
 			a.SetRequireVerifiedCompletion(true)
-			parent, err := a.Create("Read the marker and deliver substantive Chinese and English file reports.")
+			parent, err := a.CreateConfigured("Read the marker and deliver substantive Chinese and English file reports.", RunConfiguration{ReportPolicy: "all"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,13 +95,21 @@ func TestWorkerReportDeliveryReauditsInvalidatedBusinessSource(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !audited.Load() || calls.Load() != 5 || child.Run.Status != StatusPaused || child.Run.PauseReason != "operator_pause" || parent.Workers[0].Status != "paused" || parent.Workers[0].CleanupStatus != "completed" || occupiedWorkerSlots(&parent) != 0 {
-				var resumeErr error
-				if child.Run.Status == StatusCompleted {
-					_, resumeErr = a.ResumeWorker(context.Background(), parentID, w.ID)
-				}
-				t.Fatalf("invalid source escaped completion audit: audited=%t calls=%d run=%+v result=%+v worker=%+v occupied=%d resume=%v", audited.Load(), calls.Load(), child.Run, child.Result, parent.Workers[0], occupiedWorkerSlots(&parent), resumeErr)
+			// A revoked source changes the document identity. It is not translation
+			// progress and must not trigger another request on the same visit.
+			if calls.Load() != 3 || child.Run.Status != StatusPaused || child.Run.PauseReason != "report_delivery_no_progress" || !reportDeliveryPending(&child) || parent.Workers[0].Status != "paused" || parent.Workers[0].CleanupStatus != "completed" || occupiedWorkerSlots(&parent) != 0 {
+				t.Fatalf("stale translation escaped the delivery gate: calls=%d run=%+v worker=%+v", calls.Load(), child.Run, parent.Workers[0])
 			}
+			var newDigest string
+			for _, doc := range pendingReportDocuments(&child) {
+				if doc.Kind == "final" {
+					newDigest = doc.SourceDigest
+				}
+			}
+			if oldDigest == "" || newDigest == "" || newDigest == oldDigest || store.ReportFilesComplete(&child) {
+				t.Fatal("old report was accepted for the revoked business source")
+			}
+			resultValidationIssue(t, &child, "evidence_source_invalid", "evidence_ids", child.Evidence[0].ID, -1, true)
 			if valueHash(child.Actions) != actionsHash || len(child.Actions) != 1 || child.Evidence[0].Verification == "verified" || child.Result.Status == "success" || taskDone(parent.Plan.Tasks[0]) || child.Run.Budget != (Budget{}) {
 				t.Fatalf("correction replayed work, accepted revoked proof or changed the budget: run=%+v result=%+v", child.Run, child.Result)
 			}

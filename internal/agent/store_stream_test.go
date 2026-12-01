@@ -4,12 +4,20 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func readActivityFields(source interface {
+	io.Reader
+	io.ReaderAt
+}) (*storedView, *activityRecords, error) {
+	return readActivityFieldsIndexed(source, "activity", nil)
+}
 
 func TestSnapshotStreamMatchesJSON(t *testing.T) {
 	snap := activityRequestHistory(100, 16)

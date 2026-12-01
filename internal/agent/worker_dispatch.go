@@ -13,10 +13,14 @@ var errDispatchInterrupted = errors.New("dispatcher stopped during preparation")
 // DispatchTask reserves one child identity before publishing or executing it.
 // Adapted from Muteki graph_intents.py owner-fenced admission and ARTEX goals.go.
 func (a *Agent) DispatchTask(ctx context.Context, id, taskID string) (AgentWorker, error) {
+	return a.dispatchTask(ctx, ctx, id, taskID)
+}
+
+func (a *Agent) dispatchTask(ctx, lifetime context.Context, id, taskID string) (AgentWorker, error) {
 	if err := ctx.Err(); err != nil {
 		return AgentWorker{}, err
 	}
-	ctx, release, err := a.workers.begin(ctx)
+	workerCtx, release, err := a.workers.begin(lifetime)
 	if err != nil {
 		return AgentWorker{}, err
 	}
@@ -34,7 +38,7 @@ func (a *Agent) DispatchTask(ctx context.Context, id, taskID string) (AgentWorke
 	if err != nil {
 		return AgentWorker{}, err
 	}
-	unlock, err := a.store.AcquireRunLock(childID)
+	snap, unlock, err := a.reserveDispatchTask(ctx, id, taskID, wid, childID)
 	if err != nil {
 		return AgentWorker{}, err
 	}
@@ -43,10 +47,6 @@ func (a *Agent) DispatchTask(ctx context.Context, id, taskID string) (AgentWorke
 			unlock()
 		}
 	}()
-	snap, err := a.claimTaskWithChild(ctx, id, taskID, wid, 30, childID)
-	if err != nil {
-		return AgentWorker{}, err
-	}
 	abort := func(cause error) (AgentWorker, error) {
 		return AgentWorker{}, errors.Join(cause, a.abortDispatchPreparation(id, taskID, wid, childID, cause))
 	}
@@ -80,13 +80,42 @@ func (a *Agent) DispatchTask(ctx context.Context, id, taskID string) (AgentWorke
 		return abort(err)
 	}
 	launched = true
-	go func() { defer release(); defer unlock(); a.runChild(ctx, id, w) }()
+	go func() { defer release(); defer unlock(); a.runChild(workerCtx, id, w) }()
 	return w, nil
+}
+
+// Publish the parent reservation and acquire the child's nonblocking lock under
+// one Store fence. A failed publication creates no lock; recovery cannot see a
+// committed reservation before its dispatcher owns the lock. A crash between
+// the two leaves the ordinary, recoverable preparing reservation.
+func (a *Agent) reserveDispatchTask(ctx context.Context, id, taskID, wid, childID string) (Snapshot, func(), error) {
+	store := a.store
+	started := time.Now()
+	store.mu.Lock()
+	store.diagnostics.record(storeMutexWait, started, 0)
+	defer store.mu.Unlock()
+	release, err := store.acquireStoreLock()
+	if err != nil {
+		return Snapshot{}, nil, err
+	}
+	defer release()
+	snap, err := a.claimTaskWithChild(ctx, id, taskID, wid, 30, childID, store.updateLocked)
+	if err != nil {
+		return Snapshot{}, nil, err
+	}
+	unlock, err := store.AcquireRunLock(childID)
+	if err != nil {
+		return Snapshot{}, nil, fmt.Errorf("lock reserved child %s for %s/%s: %w", childID, id, taskID, err)
+	}
+	return snap, unlock, nil
 }
 
 // Registration rechecks the child under the same Store fence as publication.
 func (a *Agent) registerPreparedWorker(ctx context.Context, id string, w AgentWorker, workerContext *WorkerContext) error {
 	_, err := a.store.Update(id, func(s *Snapshot) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}

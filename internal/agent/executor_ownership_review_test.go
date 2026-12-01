@@ -13,7 +13,7 @@ func TestExecutorOwnershipExplicitReview(t *testing.T) {
 		for _, mode := range []string{"delivered", "pending", "ordinary_manual", "process_error"} {
 			t.Run(backend+"/"+mode, func(t *testing.T) {
 				a, local, store, root, w := executorFixture(t, backend)
-				call := ToolCall{ID: "sent", Name: "exec", Arguments: `{}`}
+				call := ToolCall{ID: "sent", Name: ownershipMCPTool(t, local), Arguments: `{}`}
 				responsibilityPending(t, local, w.RunID, call)
 				ctx := context.Background()
 				if mode == "pending" || mode == "ordinary_manual" {

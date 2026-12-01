@@ -446,3 +446,42 @@ func TestTaskDispositionTerminalSurvivesAddedPendingTask(t *testing.T) {
 		t.Fatalf("provider retry contract changed: %v", err)
 	}
 }
+
+func TestPlanTaskReportPolicyOptionalAndImmutableAfterClaim(t *testing.T) {
+	a, store := newTestAgent(t, MockProvider{})
+	id := createTestRun(t, a)
+	var tasks []PlanTask
+	for i, policy := range []string{"", "all", "final", "on_request"} {
+		tasks = append(tasks, PlanTask{ID: string(rune('a' + i)), Goal: "document review", ReportPolicy: policy})
+	}
+	if _, err := a.SetPlan(id, tasks); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.UpdatePlan(id, []PlanTask{{ID: "extra", Goal: "invalid", ReportPolicy: "sometimes"}}, "append"); err == nil {
+		t.Fatal("unknown report policy accepted")
+	}
+	claimed, err := a.ClaimTask(id, "b", "reviewer", 60)
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := append([]PlanTask(nil), claimed.Plan.Tasks...)
+	updated[1].ReportPolicy = "on_request"
+	if taskContractCovers(updated[1], claimed.Plan.Tasks[1]) {
+		t.Fatal("replacement dropped the explicit report contract")
+	}
+	if _, err := a.SetPlan(id, updated); err == nil {
+		t.Fatal("started bilingual report contract was weakened")
+	}
+	if _, err := a.SetPlan(id, claimed.Plan.Tasks); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, task := range tasks {
+		if s.Plan.Tasks[i].ReportPolicy != task.ReportPolicy {
+			t.Fatalf("changed policy for %s", task.ID)
+		}
+	}
+}

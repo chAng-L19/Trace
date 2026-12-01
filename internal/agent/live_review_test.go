@@ -83,15 +83,9 @@ func TestLiveProviderEvidenceReviewAndRetest(t *testing.T) {
 		t.Helper()
 		// Only intent generation is scripted; the command is executed by the
 		// existing process adapter and the semantic reviewer is the real model.
-		a.provider = manualProvider(ToolCall{ID: callID, Name: "live_fixture_read", Arguments: string(args)})
-		waiting, e := a.Run(ctx, id)
+		a.provider = manualProvider(ToolCall{ID: callID, Name: "exec", Arguments: string(args)})
+		waitTestRun(t, a, id)
 		a.provider = live
-		if e != nil {
-			t.Fatal(e)
-		}
-		if waiting.Run.Status != StatusWaitingTool {
-			t.Fatalf("intent not persisted as pending: %s", waiting.Run.Status)
-		}
 		observed, e := a.executeCommand(ctx, id, callID, command)
 		if e != nil {
 			t.Fatal(e)

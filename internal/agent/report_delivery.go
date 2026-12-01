@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"time"
@@ -18,16 +19,48 @@ type reportSubmission struct {
 }
 
 type ReportDeliveryState struct {
-	Pending         bool   `json:"pending"`
-	DocumentsDigest string `json:"documents_digest,omitempty"`
+	Pending           bool           `json:"pending"`
+	DocumentsDigest   string         `json:"documents_digest,omitempty"`
+	ProgressDigest    string         `json:"progress_digest,omitempty"`
+	Error             string         `json:"error,omitempty"`
+	Remaining         map[string]int `json:"remaining,omitempty"`
+	FinalSourceDigest string         `json:"final_source_digest,omitempty"`
 }
 
 func reportDeliveryPending(s *Snapshot) bool {
-	return s.ReportDelivery != nil && s.ReportDelivery.Pending && s.Run.Status != StatusCancelled && s.Run.Status != StatusFailed
+	return s.ReportDelivery != nil && s.ReportDelivery.Pending && s.Run.Status != StatusCancelled
+}
+
+func reportDeliveryBlocked(s *Snapshot) bool {
+	return reportDeliveryPending(s) && (s.Run.PauseReason == "report_delivery_error" || s.Run.PauseReason == "report_delivery_no_progress")
+}
+
+func pauseReportDelivery(s *Snapshot, reason, message string) {
+	s.Run.Status, s.Run.PauseReason = StatusPaused, reason
+	s.Run.Error = ""
+	if s.ReportDelivery == nil {
+		s.ReportDelivery = &ReportDeliveryState{}
+	}
+	s.ReportDelivery.Pending = true
+	s.ReportDelivery.Error = message
+	addEvent(s, reason, "报告交付待处理；保留业务结果、来源与清理状态", map[string]string{"error": message})
+}
+
+type reportResumeKey struct{}
+
+func reportResumeOnly(ctx context.Context) bool {
+	return ctx.Value(reportResumeKey{}) != nil || workerReportOnly(ctx)
 }
 
 func needsReportDelivery(s *Snapshot) bool {
-	if reportDeliveryPending(s) || s.Result.Report != nil || len(s.Requirements)+len(s.Findings)+len(s.ChildReports) > 0 || s.WorkerCheckpoint != nil || s.Run.SuccessContains != "" {
+	if s.Run.ReportPolicy == "on_request" {
+		return reportDeliveryPending(s) || len(deliveryReportCandidates(s)) > 0
+	}
+	return reportDeliveryPending(s) || reportSourceNeedsDelivery(s)
+}
+
+func reportSourceNeedsDelivery(s *Snapshot) bool {
+	if s.Result.Report != nil || len(s.Requirements)+len(s.Findings)+len(s.ChildReports) > 0 || s.WorkerCheckpoint != nil || s.Run.SuccessContains != "" {
 		return true
 	}
 	for _, action := range s.Actions {
@@ -54,7 +87,10 @@ func finalReportTurn(s *Snapshot) (source, summary string, body *ReportText) {
 		if m.Role != "assistant" || len(m.ToolCalls) > 0 {
 			continue
 		}
-		submission, _ := traceEnvelope[reportSubmission](m.Content, "trace_report")
+		submission := scopedReportReply(s, i)
+		if m.ReportOnly && submission != nil && s.ReportDelivery != nil && s.ReportDelivery.FinalSourceDigest != "" && submission.SourceDigest != s.ReportDelivery.FinalSourceDigest {
+			submission = nil
+		}
 		if body == nil && submission != nil && (!m.ReportOnly || submission.SourceDigest != "") && (submission.ZhCN != "" || submission.En != "") {
 			copy := submission.ReportText
 			body = &copy
@@ -117,6 +153,103 @@ func stripReportEnvelope(text string) string {
 	return strings.TrimSpace(strings.Join(out, "\n"))
 }
 
+// Stored on the accepted provider response, not inferred from receipt timestamps.
+type businessReportPin struct {
+	TextDigest   string `json:"text_digest"`
+	SourceDigest string `json:"source_digest,omitempty"`
+}
+
+func submittedBusinessReport(content string) *businessReportPin {
+	var body *ReportText
+	if sub, _ := traceEnvelope[reportSubmission](content, "trace_report"); sub != nil && (sub.ZhCN != "" || sub.En != "") {
+		body = &sub.ReportText
+	} else if claim, _ := traceResultEnvelope(content); claim != nil {
+		body = claim.Report
+	}
+	if body == nil || body.SourceDigest != "" || body.ZhCN == "" && body.En == "" {
+		return nil
+	}
+	return &businessReportPin{TextDigest: valueHash(*body)}
+}
+
+func finalBusinessReportPin(s *Snapshot, body *ReportText) *businessReportPin {
+	if body == nil || body.SourceDigest != "" {
+		return nil
+	}
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		m := &s.Messages[i]
+		if m.Role != "assistant" || m.ReportOnly || len(m.ToolCalls) != 0 {
+			continue
+		}
+		if m.RequestID == "" {
+			return nil
+		}
+		for j := len(s.Responses) - 1; j >= 0; j-- {
+			r := &s.Responses[j]
+			if r.RequestID != m.RequestID {
+				continue
+			}
+			if r.FinalReport != nil && r.Error == "" && len(r.Response.ToolCalls) == 0 && r.Response.Content == m.Content && r.FinalReport.TextDigest == valueHash(*body) {
+				return r.FinalReport
+			}
+			break
+		}
+		break
+	}
+	return nil
+}
+
+// Freeze the first final projection of this particular response in the write
+// transaction, even if an identical receipt already exists. Reads never rebind.
+func pinFinalBusinessReport(s *Snapshot) {
+	if s.Run.Status != StatusCompleted || reportDeliveryPending(s) {
+		return
+	}
+	for i := len(s.Messages) - 1; i >= 0; i-- {
+		if s.Messages[i].Role != "assistant" {
+			continue
+		}
+		if s.Messages[i].ReportOnly || len(s.Messages[i].ToolCalls) != 0 {
+			return
+		}
+		break
+	}
+	pin := finalBusinessReportPin(s, s.Result.Report)
+	if pin == nil || pin.SourceDigest != "" {
+		return
+	}
+	for _, c := range projectedReportCandidates(s, 1) {
+		if c.source.Kind == "final" {
+			pin.SourceDigest = c.digest()
+			return
+		}
+	}
+}
+
+// A structured business claim may supply the original language without a digest.
+// Only borrow a language that the delivery request already accepted for this source.
+func mergeFinalReport(delivery *ReportDeliveryState, submitted, original *ReportText) *ReportText {
+	if submitted == nil {
+		return original
+	}
+	if original == nil {
+		return submitted
+	}
+	earlier := *original
+	if earlier.SourceDigest == "" && delivery != nil && delivery.Remaining != nil && submitted.SourceDigest == delivery.FinalSourceDigest {
+		earlier.SourceDigest = delivery.FinalSourceDigest
+		key := reportDocumentKey("final", "result", earlier.SourceDigest) + "\x00language:"
+		if delivery.Remaining[key+"zh-CN"] != 0 {
+			earlier.ZhCN = ""
+		}
+		if delivery.Remaining[key+"en"] != 0 {
+			earlier.En = ""
+		}
+	}
+	merged := preserveReportLanguages(*submitted, earlier)
+	return &merged
+}
+
 func preserveReportLanguages(body, earlier ReportText) ReportText {
 	if body.SourceDigest == "" || body.SourceDigest != earlier.SourceDigest {
 		return body
@@ -130,12 +263,89 @@ func preserveReportLanguages(body, earlier ReportText) ReportText {
 	return body
 }
 
+// Use the instruction saved for this response, not today's remaining mask: the
+// result is also reconstructed after later requests or after Pending clears.
+func scopedReportReply(s *Snapshot, index int) *reportSubmission {
+	m := &s.Messages[index]
+	sub, _ := traceEnvelope[reportSubmission](m.Content, "trace_report")
+	if sub == nil || !m.ReportOnly {
+		return sub
+	}
+	for i := index - 1; i >= 0; i-- {
+		prior := &s.Messages[i]
+		if prior.Role == "assistant" && !prior.ReportOnly {
+			break
+		}
+		if prior.Role != "user" {
+			continue
+		}
+		raw, found := strings.CutPrefix(prior.Content, reportDeliveryInstruction)
+		if !found {
+			continue
+		}
+		var requested []reportDeliveryDocument
+		if json.Unmarshal([]byte(raw), &requested) != nil || len(requested) == 0 {
+			return nil
+		}
+		d := requested[0]
+		var body ReportText
+		if d.Kind == "final" {
+			body = sub.ReportText
+		} else {
+			for _, doc := range sub.Documents {
+				if doc.Kind == d.Kind && doc.SubjectID == d.SubjectID && doc.SourceDigest == d.SourceDigest {
+					body = doc.ReportText
+					break
+				}
+			}
+		}
+		if body.SourceDigest == "" || body.SourceDigest != d.SourceDigest {
+			return nil
+		}
+		language := ""
+		if len(d.MissingLanguages) > 0 {
+			language = d.MissingLanguages[0]
+		} else if len(d.MissingAttachments) > 0 {
+			language = "en"
+			if len(reportMissingImages(ReportText{ZhCN: d.Existing.ZhCN}, d.Source.Attachments)) > 0 {
+				language = "zh-CN"
+			}
+		}
+		// A valid response may echo or rewrite another language. Its bytes are
+		// not the submission requested by this turn.
+		fixed := d.Existing
+		fixed.SourceDigest = d.SourceDigest
+		switch language {
+		case "zh-CN":
+			if substantiveReportText(body.ZhCN, language) {
+				fixed.ZhCN = body.ZhCN
+			}
+		case "en":
+			if substantiveReportText(body.En, language) {
+				fixed.En = body.En
+			}
+		default:
+			return nil
+		}
+		if d.Kind == "final" {
+			return &reportSubmission{ReportText: fixed}
+		}
+		return &reportSubmission{Documents: []reportTranslation{{Kind: d.Kind, SubjectID: d.SubjectID, ReportText: fixed}}}
+	}
+	// Old explicit translations without a per-turn instruction still go through
+	// the original source checks. A current delivery without its scope fails closed.
+	if s.ReportDelivery != nil {
+		return nil
+	}
+	return sub
+}
+
 func applyReportTranslations(s *Snapshot) {
 	for i := len(s.Messages) - 1; i >= 0; i-- {
 		if s.Messages[i].Role != "assistant" {
 			continue
 		}
-		submission, _ := traceEnvelope[reportSubmission](s.Messages[i].Content, "trace_report")
+		submission := scopedReportReply(s, i)
 		if submission == nil {
 			return
 		}
@@ -175,6 +385,7 @@ func continueForReport(s *Snapshot, preparing ...bool) bool {
 	// Freeze automatic source references before issuing a translation digest.
 	// The post-callback archive pass must not invalidate the request it just saved.
 	archiveConclusionChains(s)
+	pinFinalBusinessReport(s)
 	applyReportTranslations(s)
 	missing := pendingReportDocuments(s)
 	if len(missing) == 0 {
@@ -183,13 +394,31 @@ func continueForReport(s *Snapshot, preparing ...bool) bool {
 		}
 		if s.ReportDelivery != nil {
 			s.ReportDelivery.Pending = false
+			s.ReportDelivery.Error = ""
+			s.ReportDelivery.ProgressDigest = ""
 		}
 		return false
 	}
-	raw, _ := json.Marshal(missing)
+	progress := reportDeliveryProgressDigest(missing)
+	remaining := reportDeliveryRemaining(missing)
+	finalSource := ""
+	for _, c := range deliveryReportCandidates(s) {
+		if c.source.Kind == "final" {
+			finalSource = c.digest()
+		}
+	}
+	raw, _ := json.Marshal(nextReportDeliveryDocuments(missing))
 	text := reportDeliveryInstruction + string(raw)
 	if reportDeliveryPending(s) {
 		preparation := len(preparing) > 0 && preparing[0]
+		if !preparation && (s.ReportDelivery.Remaining != nil && !reportDeliveryAdvanced(s.ReportDelivery.Remaining, remaining) || s.ReportDelivery.Remaining == nil && s.ReportDelivery.ProgressDigest == progress) {
+			pauseReportDelivery(s, "report_delivery_no_progress", "the report response did not resolve a pending document, language or attachment; explicit report resume is required")
+			return false
+		}
+		s.ReportDelivery.ProgressDigest = progress
+		s.ReportDelivery.Remaining = remaining
+		s.ReportDelivery.FinalSourceDigest = finalSource
+		s.ReportDelivery.Error = ""
 		if !preparation || s.ReportDelivery.DocumentsDigest != valueHash(missing) {
 			s.Messages = append(s.Messages, Message{Role: "user", Content: text, CreatedAt: time.Now().UTC()})
 			s.ReportDelivery.DocumentsDigest = valueHash(missing)
@@ -204,10 +433,75 @@ func continueForReport(s *Snapshot, preparing ...bool) bool {
 		return true
 	}
 	s.Messages = append(s.Messages, Message{Role: "user", Content: text, CreatedAt: time.Now().UTC()})
-	s.ReportDelivery = &ReportDeliveryState{Pending: true, DocumentsDigest: valueHash(missing)}
+	s.ReportDelivery = &ReportDeliveryState{Pending: true, DocumentsDigest: valueHash(missing), ProgressDigest: progress, Remaining: remaining, FinalSourceDigest: finalSource}
 	s.Run.Status = StatusRunning
 	addEvent(s, "report_translation_requested", "沿现有模型回合补齐中英报告正文", map[string]any{"documents": len(missing)})
 	return true
+}
+
+func reportDocumentKey(kind, subjectID, sourceDigest string) string {
+	return kind + "\x00" + subjectID + "\x00" + sourceDigest
+}
+
+func reportDeliveryRemaining(documents []reportDeliveryDocument) map[string]int {
+	remaining := make(map[string]int)
+	for _, d := range documents {
+		key := reportDocumentKey(d.Kind, d.SubjectID, d.SourceDigest)
+		remaining[key+"\x00source"] = 0
+		for _, language := range d.MissingLanguages {
+			remaining[key+"\x00language:"+language] = 1
+		}
+		if len(d.MissingAttachments) > 0 {
+			remaining[key+"\x00attachments"] = len(d.MissingAttachments)
+		}
+	}
+	return remaining
+}
+
+// Missing URLs may change arbitrarily. Only a resolved language or fewer broken
+// attachments for the same source is delivery progress.
+func reportDeliveryAdvanced(before, after map[string]int) bool {
+	languagesRemoved, attachmentsRemoved := false, false
+	for key, count := range after {
+		previous, known := before[key]
+		if strings.HasSuffix(key, "\x00source") && !known {
+			return false
+		}
+		if strings.Contains(key, "\x00language:") && (!known || count > previous) {
+			return false
+		}
+	}
+	for key, count := range before {
+		if strings.Contains(key, "\x00language:") && after[key] < count {
+			languagesRemoved = true
+		}
+	}
+	if languagesRemoved {
+		return true
+	}
+	for key, count := range after {
+		if strings.HasSuffix(key, "\x00attachments") && count > before[key] {
+			return false
+		}
+	}
+	for key, count := range before {
+		if strings.HasSuffix(key, "\x00attachments") && after[key] < count {
+			attachmentsRemoved = true
+		}
+	}
+	return attachmentsRemoved
+}
+
+func reportDeliveryProgressDigest(documents []reportDeliveryDocument) string {
+	type pending struct {
+		Kind, SubjectID, SourceDigest string
+		Languages, Attachments        []string
+	}
+	remaining := make([]pending, 0, len(documents))
+	for _, d := range documents {
+		remaining = append(remaining, pending{d.Kind, d.SubjectID, d.SourceDigest, d.MissingLanguages, d.MissingAttachments})
+	}
+	return valueHash(remaining)
 }
 
 func reportTextSchema() map[string]any {

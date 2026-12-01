@@ -28,6 +28,18 @@ func serviceConfigPath() string {
 // Reference: Muteki 144df766 apps/web/worker_config.py resolve_worker_backend;
 // pi 8a7b0c03 core/settings-manager.ts centralizes loading and precedence.
 func loadServiceConfig(path, dataDir string) (web.ConfigLoadResult, error) {
+	result, err := loadBaseServiceConfig(path, dataDir)
+	if err != nil {
+		return result, err
+	}
+	// Keep explicitly saved entries, including disabled entries and arguments.
+	presets, _ := localtool.Presets(context.Background())
+	mergeWebPresets(&result.Config, presets)
+	return result, nil
+}
+
+// Read accepted settings without registry discovery or a tool connection.
+func loadBaseServiceConfig(path, dataDir string) (web.ConfigLoadResult, error) {
 	result, err := web.LoadConfig(path, web.Config{}, dataDir)
 	if err != nil {
 		return result, err
@@ -38,9 +50,6 @@ func loadServiceConfig(path, dataDir string) (web.ConfigLoadResult, error) {
 			return result, err
 		}
 	}
-	// Keep explicitly saved entries, including disabled entries and arguments.
-	presets, _ := localtool.Presets(context.Background())
-	mergeWebPresets(&result.Config, presets)
 	return result, nil
 }
 

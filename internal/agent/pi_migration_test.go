@@ -152,7 +152,11 @@ func TestPiMigrationToolSelectionRefreshesNextRequest(t *testing.T) {
 	a, _ := newTestAgent(t, p)
 	addIntegrationMCP(t, a, mcp.Config{Name: "fixture", URL: server.URL})
 	addLargeDirectory(a)
-	snap, err := a.Run(piMigrationContext(t), createTestRun(t, a))
+	start, err := a.CreateConfigured("select a tool for the next request", RunConfiguration{role: "worker"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := a.Run(piMigrationContext(t), start.Run.ID)
 	if err != nil || snap.Run.Status != StatusCompleted || len(p.requests) != 4 || calls.Load() != 1 || len(snap.Actions) != 3 {
 		t.Fatalf("dynamic selection failed: status=%s requests=%d remote=%d actions=%d err=%v", snap.Run.Status, len(p.requests), calls.Load(), len(snap.Actions), err)
 	}

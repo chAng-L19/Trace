@@ -112,7 +112,9 @@ func (a *Agent) resolveInputAttachments(inputs []InputAttachment, hydrate bool) 
 		if err != nil {
 			return nil, fmt.Errorf("attachment %s: %w", input.ID, err)
 		}
-		if stored.Hash != input.Hash || stored.Name != input.Name || stored.Bytes != input.Bytes || stored.MIMEType != input.MIMEType || input.Source != stored.Source {
+		// Only the archived model projection may carry a masked display name.
+		nameMatches := stored.Name == input.Name || (hydrate && a.redactConfiguredSecrets(stored.Name) == input.Name)
+		if stored.Hash != input.Hash || !nameMatches || stored.Bytes != input.Bytes || stored.MIMEType != input.MIMEType || input.Source != stored.Source {
 			return nil, fmt.Errorf("attachment %s metadata changed", input.ID)
 		}
 		f, err := a.store.OpenArtifact(stored.Hash)

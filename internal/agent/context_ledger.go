@@ -27,11 +27,9 @@ type ContextLedgerArtifact struct {
 	ArtifactRef
 }
 type ContextLedger struct {
-	Files        []ContextFileOperation  `json:"files,omitempty"`
-	Artifacts    []ContextLedgerArtifact `json:"artifacts,omitempty"`
-	Unmet        []string                `json:"unmet_requirements,omitempty"`
-	PendingTasks []string                `json:"pending_tasks,omitempty"`
-	Issues       []string                `json:"issues,omitempty"`
+	Files     []ContextFileOperation  `json:"files,omitempty"`
+	Artifacts []ContextLedgerArtifact `json:"artifacts,omitempty"`
+	Issues    []string                `json:"issues,omitempty"`
 }
 
 func successfulArchivedAction(action Action) bool {
@@ -165,13 +163,7 @@ func contextLedgerContext(s *Snapshot, inherited ContextLedger) string {
 	inherited.Files = append(inherited.Files, local.Files...)
 	inherited.Artifacts = append(inherited.Artifacts, local.Artifacts...)
 	inherited.Issues = append(inherited.Issues, local.Issues...)
-	inherited.Unmet = unmetRequirements(s)
-	for _, task := range s.Plan.Tasks {
-		if !planTaskSatisfied(&s.Plan, task, map[string]bool{}) {
-			inherited.PendingTasks = append(inherited.PendingTasks, task.ID)
-		}
-	}
-	if len(inherited.Files)+len(inherited.Artifacts)+len(inherited.Unmet)+len(inherited.PendingTasks)+len(inherited.Issues) == 0 {
+	if len(inherited.Files)+len(inherited.Artifacts)+len(inherited.Issues) == 0 {
 		return ""
 	}
 	raw, _ := json.Marshal(inherited)

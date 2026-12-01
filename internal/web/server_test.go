@@ -216,7 +216,8 @@ func TestRunControlsAndSSECursor(t *testing.T) {
 		t.Fatalf("run did not finish: %s", snap.Run.Status)
 	}
 	request(t, h, "POST", "/api/runs/"+id+"/branch", map[string]string{"message_id": snap.Messages[len(snap.Messages)-1].ID}, 200)
-	request(t, h, "GET", "/api/runs/"+id+"/export?format=report", nil, 200)
+	// A pure chat turn with final policy promises no report document.
+	request(t, h, "GET", "/api/runs/"+id+"/export?format=report", nil, 409)
 	request(t, h, "GET", "/api/runs/"+id+"/export?format=evidence", nil, 200)
 	request(t, h, "GET", "/api/runs/"+id+"/coverage", nil, 200)
 }

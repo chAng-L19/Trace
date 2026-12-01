@@ -25,11 +25,6 @@ func run(args []string) (runErr error) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	var registered *agent.Agent
-	defer func() {
-		if registered != nil {
-			runErr = errors.Join(runErr, registered.CloseMCP())
-		}
-	}()
 	if len(args) == 0 {
 		printUsage()
 		return nil
@@ -59,7 +54,14 @@ func run(args []string) (runErr error) {
 	if err != nil {
 		return err
 	}
-	defer store.Close()
+	defer func() { runErr = errors.Join(runErr, closeCLIResources(context.Background(), registered, store)) }()
+	if args[0] != "store-export" {
+		settings, err := loadBaseServiceConfig(serviceConfigPath(), dataDir)
+		if err != nil {
+			return err
+		}
+		settings.Config.ConfigureReportSecrets(store)
+	}
 	switch args[0] {
 	case "store-export":
 		if len(args) != 2 {
@@ -113,6 +115,12 @@ func run(args []string) (runErr error) {
 		}
 		snap, err := store.Load(args[1])
 		return printJSON(snap, err)
+	case "report-repair":
+		if len(args) != 2 {
+			return fmt.Errorf("usage: trace report-repair RUN_ID")
+		}
+		complete, err := store.RepairReportFiles(args[1])
+		return printJSON(map[string]bool{"complete": complete, "pending": !complete}, err)
 	case "events":
 		if len(args) != 2 {
 			return fmt.Errorf("usage: trace events RUN_ID")
@@ -271,7 +279,7 @@ func create(runner *agent.Agent, goal string, attachments ...agent.InputAttachme
 	if goal == "" {
 		return fmt.Errorf("usage: trace create GOAL")
 	}
-	var config agent.RunConfiguration
+	config := agent.RunConfiguration{ReportPolicy: os.Getenv("TRACE_REPORT_POLICY")}
 	if path := os.Getenv("TRACE_REQUIREMENTS_FILE"); path != "" {
 		data, err := os.ReadFile(path)
 		if err != nil {
@@ -333,6 +341,8 @@ func printUsage() {
 	fmt.Println("  trace chain-create RUN_ID JSON_FILE")
 	fmt.Println("  trace chain-reference TARGET_RUN SOURCE_RUN CHAIN_ID CHAIN_HASH")
 	fmt.Println("  trace report RUN_ID [OUTPUT]")
+	fmt.Println("  trace report-repair RUN_ID        restore exact missing report CAS files; no model or target execution")
+	fmt.Println("Report policy env: TRACE_REPORT_POLICY (all, final, on_request; new root default final)")
 	fmt.Println("  trace prompt")
 	fmt.Println("  trace version")
 	fmt.Println("Budget env: TRACE_MAX_ROUNDS, TRACE_MAX_ACTIONS, TRACE_MAX_SECONDS (0=unlimited); TRACE_SUCCESS_CONTAINS applies on create")
@@ -352,4 +362,14 @@ func configuredAgent(store *agent.Store, promptPath string) (*agent.Agent, error
 		result.Config.PromptPath = promptPath
 	}
 	return buildConfiguredAgent(context.Background(), store, result.Config, false, cliContextOverride(result))
+}
+
+// Worker settlement still uses Store after the foreground run returns.
+func closeCLIResources(ctx context.Context, runner *agent.Agent, store *agent.Store) error {
+	if runner != nil {
+		if err := runner.CloseAfterDrain(ctx, nil); err != nil {
+			return err
+		}
+	}
+	return store.Close()
 }

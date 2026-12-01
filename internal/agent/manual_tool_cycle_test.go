@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 
 	"trace/internal/localtool"
@@ -17,8 +19,10 @@ func TestManualToolCyclePublicAdaptersKeepPendingSibling(t *testing.T) {
 		t.Run(adapter, func(t *testing.T) {
 			provider := &scriptedProvider{}
 			a, store := newTestAgent(t, provider)
-			call := ToolCall{ID: "selected", Name: "external", Arguments: `{}`}
+			call := ToolCall{ID: "selected", Arguments: `{}`}
 			switch adapter {
+			case "exec":
+				call.Name, call.Arguments = "exec", `{"command":"manual echo fixture"}`
 			case "builtin":
 				path := filepath.Join(t.TempDir(), "source.txt")
 				if err := os.WriteFile(path, []byte("manual read"), 0o600); err != nil {
@@ -76,6 +80,35 @@ func TestManualToolCyclePublicAdaptersKeepPendingSibling(t *testing.T) {
 				t.Fatal("rejected replay changed the execution ledger", err)
 			}
 		})
+	}
+}
+
+func TestManualExecRejectsUnregisteredOrMismatchedCallWithoutConsuming(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, name := range []string{"unregistered-fixture", "read"} {
+			t.Run(backend+"/"+name, func(t *testing.T) {
+				p := &scriptedProvider{}
+				a, store := responsibilityAgent(t, backend, p)
+				root, err := a.Create("resolve a pending call")
+				if err != nil {
+					t.Fatal(err)
+				}
+				call := ToolCall{ID: "pending", Name: name, Arguments: `{}`}
+				responsibilityPending(t, a, root.Run.ID, call)
+				before, err := store.Load(root.Run.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := a.ExecuteTool(context.Background(), root.Run.ID, call.ID, []string{os.Args[0], "-test.run=^TestAgentLocalFixture$"})
+				if err == nil || !strings.Contains(err.Error(), "--exec") || !strings.Contains(err.Error(), name) || got.Run.Status != StatusWaitingTool || pendingToolCalls(&got)[call.ID] != call {
+					t.Fatalf("manual exec did not reject and retain %q: status=%s err=%v", name, got.Run.Status, err)
+				}
+				after, err := store.Load(root.Run.ID)
+				if err != nil || len(p.requests) != 0 || !reflect.DeepEqual(before, after) {
+					t.Fatalf("rejected manual execution changed the snapshot or resumed the provider: %v", err)
+				}
+			})
+		}
 	}
 }
 

@@ -79,7 +79,8 @@ func TestExecutorOwnershipRechecksLocalSourceCAS(t *testing.T) {
 						Stdout: "remote accepted B", Stderr: "remote warning", ExitCode: 7,
 						Error: "remote observation", MCPResult: json.RawMessage(`{"accepted":true}`),
 					}
-					responsibilityPending(t, local, w.RunID, ToolCall{ID: "intact-cas", Name: "exec", Arguments: `{}`})
+					tool := ownershipMCPTool(t, local)
+					responsibilityPending(t, local, w.RunID, ToolCall{ID: "intact-cas", Name: tool, Arguments: `{}`})
 					sent := 0
 					control, err := local.executeAction(context.Background(), w.RunID, "intact-cas", "mcp", nil, func() ToolResult {
 						sent++
@@ -93,7 +94,7 @@ func TestExecutorOwnershipRechecksLocalSourceCAS(t *testing.T) {
 						t.Fatalf("intact local source rejected: %+v", valid)
 					}
 
-					responsibilityPending(t, local, w.RunID, ToolCall{ID: "missing-cas", Name: "exec", Arguments: `{}`})
+					responsibilityPending(t, local, w.RunID, ToolCall{ID: "missing-cas", Name: tool, Arguments: `{}`})
 					parent, err := store.Load(parentID)
 					if err != nil {
 						t.Fatal(err)

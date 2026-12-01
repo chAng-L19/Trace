@@ -97,11 +97,12 @@ func TestU8PiReportDigestFrozenBeforeTranslation(t *testing.T) {
 				}
 				a.SetSuccessContains("u8-delivery-proof")
 				if change != "unchanged" {
-					three := 3
-					a.ConfigureBudget(BudgetOverride{MaxModelRequests: &three})
+					// Leave room for a fourth request: delivery, not the budget, must stop the turn.
+					four := 4
+					a.ConfigureBudget(BudgetOverride{MaxModelRequests: &four})
 				}
 				// Exercise execution/report delivery explicitly as a Worker.
-				run, err := a.CreateConfigured("Read a local observation and deliver its bilingual report", RunConfiguration{role: "worker"})
+				run, err := a.CreateConfigured("Read a local observation and deliver its bilingual report", RunConfiguration{role: "worker", ReportPolicy: "all"})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -119,7 +120,7 @@ func TestU8PiReportDigestFrozenBeforeTranslation(t *testing.T) {
 						t.Fatalf("stable delivery failed: %+v result=%s", s.Run, s.Result.Status)
 					}
 				} else {
-					if s.Run.Status != StatusPaused || s.Run.PauseReason != "model request budget exhausted" || !reportDeliveryPending(&s) || candidates[0].digest() == frozen {
+					if s.Run.Status != StatusPaused || s.Run.PauseReason != "report_delivery_no_progress" || !reportDeliveryPending(&s) || candidates[0].digest() == frozen {
 						t.Fatalf("changed source accepted stale translation: %+v", s.Run)
 					}
 					if change == "manual_chain" && s.Result.Status != "success" || change == "evidence" && s.Result.Status == "success" {

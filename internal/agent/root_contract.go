@@ -65,8 +65,8 @@ func validateRootContract(s *Snapshot, c RootContract) error {
 	if c.Version == 2 && (strings.TrimSpace(c.Goal) == "" || c.Goal != s.Run.Goal) {
 		return fmt.Errorf("root intent must preserve the original goal")
 	}
-	if s.Run.ParentRunID != "" {
-		return fmt.Errorf("root contract belongs to a root run")
+	if s.Run.ParentTaskID != "" {
+		return fmt.Errorf("root contract belongs to an independent root run")
 	}
 	seen := map[string]bool{}
 	for _, id := range c.RequirementIDs {

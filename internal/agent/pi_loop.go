@@ -54,7 +54,17 @@ func loopTurn(response ModelResponse, definitions []ToolDefinition, parallel fun
 	return turn
 }
 
-func (l *piTurns) Recover(context.Context) (*agentloop.Turn, error) {
+func (l *piTurns) Recover(ctx context.Context) (*agentloop.Turn, error) {
+	if reportResumeOnly(ctx) {
+		s, err := l.a.store.Load(l.id)
+		if err != nil {
+			return nil, err
+		}
+		if len(pendingToolCalls(&s)) > 0 {
+			return nil, fmt.Errorf("report delivery cannot recover an unresolved tool batch")
+		}
+		return nil, nil
+	}
 	recovery, pending, err := l.a.preparePiRecovery(l.id)
 	if err != nil {
 		if !errors.Is(err, errPiRecoveryArchiveMissing) {
@@ -95,6 +105,9 @@ func (l *piTurns) Model(ctx context.Context) (agentloop.Turn, error) {
 		}
 		if snap.Run.Status == StatusFailed {
 			return l.failedModelTurn(ctx, snap.Run.Error, callErr), nil
+		}
+		if reportDeliveryBlocked(&snap) && ctx.Err() == nil {
+			return agentloop.Turn{}, errPiHalt
 		}
 		if isStopped(snap.Run.Status) && decision.budgetPaused {
 			return agentloop.Turn{}, errPiHalt
@@ -341,6 +354,11 @@ func (l *piTurns) Result(_ context.Context, loopCall agentloop.Call, outcome age
 }
 
 func (l *piTurns) Finish(ctx context.Context) (bool, error) {
+	if len(l.lastResponse.ToolCalls) == 0 && !reportResumeOnly(ctx) {
+		if err := l.a.waitPiWorkers(ctx, l.id); err != nil {
+			return false, err
+		}
+	}
 	return l.a.finishPiTurn(ctx, l.id, l.request, l.lastResponse)
 }
 
@@ -406,26 +424,6 @@ func (a *Agent) settlePiLoopError(ctx context.Context, id string, cause error) (
 	return snap, errors.Join(cause, err)
 }
 
-func piCancellationOnly(err error, ctx context.Context) bool {
-	switch wrapped := err.(type) {
-	case interface{ Unwrap() []error }:
-		causes := wrapped.Unwrap()
-		if len(causes) == 0 {
-			return false
-		}
-		for _, cause := range causes {
-			if !piCancellationOnly(cause, ctx) {
-				return false
-			}
-		}
-		return true
-	case interface{ Unwrap() error }:
-		return piCancellationOnly(wrapped.Unwrap(), ctx)
-	default:
-		return err != nil && (errors.Is(err, errPiHalt) || errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx)))
-	}
-}
-
 // Summaries stay internal, including when late input triggers one during retry.
 func (a *Agent) preparePiConversation(ctx context.Context, id string, retries *int) (ModelRequest, error) {
 	for {
@@ -481,24 +479,26 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 		_, err = a.fail(id, context.Cause(ctx))
 		return ModelRequest{}, err
 	}
-	if err := a.reconcileWorkerSettlements(id); err != nil {
-		_, failErr := a.fail(id, err)
-		if failErr == nil || errors.Is(failErr, err) {
-			return ModelRequest{}, err
+	if !reportResumeOnly(ctx) && !reportDeliveryPending(&snap) {
+		if err := a.reconcileWorkerSettlements(id); err != nil {
+			_, failErr := a.fail(id, err)
+			if failErr == nil || errors.Is(failErr, err) {
+				return ModelRequest{}, err
+			}
+			return ModelRequest{}, errors.Join(err, failErr)
 		}
-		return ModelRequest{}, errors.Join(err, failErr)
-	}
-	if err := a.resumePausedWorkers(ctx, id); err != nil {
-		_, failErr := a.fail(id, err)
-		if failErr == nil || errors.Is(failErr, err) {
-			return ModelRequest{}, err
+		if err := a.resumePausedWorkers(ctx, id); err != nil {
+			_, failErr := a.fail(id, err)
+			if failErr == nil || errors.Is(failErr, err) {
+				return ModelRequest{}, err
+			}
+			return ModelRequest{}, errors.Join(err, failErr)
 		}
-		return ModelRequest{}, errors.Join(err, failErr)
 	}
 	if len(pendingToolCalls(&snap)) > 0 {
 		return ModelRequest{}, errors.New("pending batch must pass agentloop recovery before a new model request")
 	}
-	if !reportDeliveryPending(&snap) {
+	if !reportResumeOnly(ctx) && !reportDeliveryPending(&snap) {
 		if err := a.DeliverWorkerMessages(id); err != nil {
 			_, err = a.fail(id, err)
 			return ModelRequest{}, err
@@ -511,6 +511,8 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 	}
 	archiveStarted := time.Now()
 	snap, err = a.store.Update(id, func(s *Snapshot) error {
+		s.projectionMask = contextRedactor(a.contextSecrets())
+		defer func() { s.projectionMask = nil }()
 		s.workerContextMessage = workerContext
 		if isStopped(s.Run.Status) {
 			return nil
@@ -524,19 +526,21 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 		if len(s.Messages) == 0 {
 			s.Messages = append(s.Messages, Message{Role: "user", Content: s.Run.Goal, CreatedAt: now})
 		}
-		idleContinuation := len(s.Requests) == 0 || (len(s.Messages) > 0 && s.Messages[len(s.Messages)-1].Role == "assistant")
+		idleContinuation := idleMailboxTurn(s)
 		// Keep operator input pending while a source-bound report is being
 		// delivered; otherwise a follow-up would be acknowledged and then
 		// silently discarded by the delivery-only turn.
-		if !reportDeliveryPending(s) {
+		if !reportResumeOnly(ctx) && !reportDeliveryPending(s) {
 			consumeMailbox(s, "steer")
 			// On an idle continuation a follow-up is the next turn's input.
 			if idleContinuation {
 				consumeMailbox(s, "follow_up")
 			}
-		}
-		if reportDeliveryPending(s) {
+		} else if reportDeliveryPending(s) {
 			continueForReport(s, true)
+		} else {
+			// A child-only wait has no request of its own. runLocked owns its completion.
+			return errPiHalt
 		}
 		// Build planner observations from this verified request transaction, not
 		// another full history load. The archived cursor covers exactly these facts.
@@ -548,10 +552,12 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 			return err
 		}
 		runtimeObservations := plannerContext + verificationContext(s) + contextLedgerContext(s, inherited) + a.stageModelContext() + a.reconContext(s) + budgetObservation
-		if err := a.prepareInputMessages(s); err != nil {
-			s.Run.Status, s.Run.PauseReason, s.Run.Error = StatusFailed, "", err.Error()
-			addEvent(s, "attachment_delivery_failed", "输入附件校验失败；运行结束并保留原始记录", map[string]string{"error": err.Error()})
-			return nil
+		if !reportResumeOnly(ctx) && !reportDeliveryPending(s) {
+			if err := a.prepareInputMessages(s); err != nil {
+				s.Run.Status, s.Run.PauseReason, s.Run.Error = StatusFailed, "", err.Error()
+				addEvent(s, "attachment_delivery_failed", "输入附件校验失败；运行结束并保留原始记录", map[string]string{"error": err.Error()})
+				return nil
+			}
 		}
 		handoffOnly := outcomeHandoffPending(s)
 		var definitions []ToolDefinition
@@ -576,6 +582,10 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 		}
 		var summary *summaryNeeded
 		if contextErr != nil && !errors.As(contextErr, &summary) {
+			if reportDeliveryPending(s) {
+				pauseReportDelivery(s, "report_delivery_error", "context budget: "+contextErr.Error())
+				return nil
+			}
 			if errors.Is(contextErr, errProviderRecoveryLedger) {
 				s.Run.Status, s.Run.PauseReason, s.Run.Error = StatusFailed, "", contextErr.Error()
 				addEvent(s, "context_recovery_failed", "恢复账本校验失败；保留原始记录", map[string]string{"error": contextErr.Error()})
@@ -604,9 +614,9 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 			request.ContextTokens = EstimateContextTokens(request.Messages, nil)
 			request.CompactionID = summary.record.ID
 		}
-		request.ToolMetrics = measureToolRequest(request.Tools, s)
-		request.ContextManifest = buildContextManifest(s, request, a.registry.Definitions())
-		a.stampRequest(&request)
+		if err := a.projectArchivedRequest(s, &request); err != nil {
+			return err
+		}
 		if err := a.admitTreeRequestLocked(s, request); err != nil {
 			var limit *TreeBudgetError
 			if errors.As(err, &limit) {
@@ -649,6 +659,8 @@ func (a *Agent) settlePiResponse(ctx context.Context, id string, request ModelRe
 	providerErr := callErr
 	decision := piResponseDisposition{}
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
+		s.projectionMask = contextRedactor(a.contextSecrets())
+		defer func() { s.projectionMask = nil }()
 		// Cancellation may arrive while waiting for the Store lock. Settle it
 		// against this transaction's state, before accepting model progress.
 		cancelled := ctx.Err() != nil
@@ -732,12 +744,13 @@ func (a *Agent) settlePiResponse(ctx context.Context, id string, request ModelRe
 				}
 			}
 			if reportDeliveryPending(s) {
-				s.Run.Status, s.Run.PauseReason = StatusFailed, ""
-				addEvent(s, "report_translation_failed", "报告补译请求失败；保留已验证业务结果，等待恢复交付", map[string]string{"request_id": request.ID, "error": callErr.Error()})
+				pauseReportDelivery(s, "report_delivery_error", callErr.Error())
 			} else {
 				s.Run.Status = StatusFailed
 			}
-			s.Run.Error = callErr.Error()
+			if !reportDeliveryPending(s) {
+				s.Run.Error = callErr.Error()
+			}
 			return nil
 		}
 		*requestRetries = 0
@@ -750,10 +763,11 @@ func (a *Agent) settlePiResponse(ctx context.Context, id string, request ModelRe
 		}
 		if reportDeliveryPending(s) && len(response.ToolCalls) > 0 {
 			s.Responses[len(s.Responses)-1].Error = "report delivery does not admit tool execution"
-			s.Run.Status, s.Run.PauseReason = StatusRunning, ""
-			s.Messages = append(s.Messages, Message{Role: "user", Content: "Report delivery accepts source-bound report text only. The attempted tool calls were not executed. Return the requested trace_report with complete zh_cn and en text using the existing observations.", CreatedAt: time.Now().UTC()})
-			addEvent(s, "report_translation_missing", "补译请求包含工具调用；已保留业务结果，未执行工具", map[string]string{"request_id": request.ID})
+			pauseReportDelivery(s, "report_delivery_no_progress", "report delivery requested tools; no target action was executed")
 			return nil
+		}
+		if !reportDeliveryPending(s) && request.Purpose != "report_delivery" && len(response.ToolCalls) == 0 {
+			s.Responses[len(s.Responses)-1].FinalReport = submittedBusinessReport(response.Content)
 		}
 		s.Messages = append(s.Messages, Message{RequestID: request.ID, Role: "assistant", ReportOnly: reportDeliveryPending(s), Content: response.Content, Thinking: response.Thinking, ToolCalls: response.ToolCalls, CreatedAt: time.Now().UTC()})
 		if len(response.ToolCalls) > 0 {

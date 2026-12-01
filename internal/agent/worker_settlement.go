@@ -190,7 +190,7 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 			return saveErr
 		}
 	}
-	if s.Run.Status == StatusPaused && child.Run.Status != StatusPaused && child.Run.Status != StatusCompleted && child.Run.Status != StatusCancelled {
+	if s.Run.Status == StatusPaused && !reportPause(s.Run) && child.Run.Status != StatusPaused && child.Run.Status != StatusCompleted && child.Run.Status != StatusCancelled {
 		child.Run.Status, child.Run.PauseReason = StatusPaused, "parent_pause"
 		addEvent(&child, "run_paused", "父任务暂停，保留原 Worker 运行等待恢复", parentPauseEventData(*s))
 		refreshResult(&child)
@@ -221,44 +221,17 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	// work can satisfy dependencies after this visit's actual cleanup. The
 	// parent's separate delivery gate still requires all bilingual file reports.
 	taskStatus := status
-	if status == "paused" && child.Run.PauseReason == "report_translation_missing" && reportBusinessReady(&child) && cleanupErr == nil && s.Run.Status != StatusPaused && len(a.pendingChildReportDeliveryLocked(&child, map[string]bool{})) == 0 {
+	reportWait := reportPause(child.Run) && (waitingForChildReports(child.Run) || reportDeliveryPending(&child))
+	if reportWait && (!workerParentStopped(s.Run) || waitingForChildReports(s.Run)) && cleanupErr == nil &&
+		!receipt.DescendantCleanupPending && !receipt.DescendantSettlementPending && pinnedReportBusiness(&child) {
 		taskStatus = "completed"
 	}
 	task.Status, task.Error = taskStatus, ""
 	task.LeaseUntil = time.Time{}
 	task.EvidenceRunID = w.RunID
 	task.EvidenceIDs = nil
-	if taskStatus == "completed" && task.SuccessContains != "" {
-		task.Status = "failed"
-		for _, ev := range child.Evidence {
-			output, valid := verifiedOutput(&child, ev.ID)
-			if valid && child.Result.Status == "success" && strings.Contains(output, task.SuccessContains) {
-				task.Status = "verified"
-				task.EvidenceIDs = append(task.EvidenceIDs, ev.ID)
-			}
-		}
-		if task.Status == "failed" {
-			task.Error = "task predicate not satisfied by child execution evidence"
-		}
-	}
-	if taskStatus == "completed" && len(task.Requirements) > 0 {
-		if task.Status != "failed" && child.Result.Status == "success" && sameTaskRequirements(child.Requirements, task.Requirements) && taskRequirementsSatisfied(&child, *task) {
-			task.Status = "verified"
-			for _, requirement := range task.Requirements {
-				for _, evidenceID := range latestCheck(&child, requirement.ID).EvidenceIDs {
-					if !hasString(task.EvidenceIDs, evidenceID) {
-						task.EvidenceIDs = append(task.EvidenceIDs, evidenceID)
-					}
-				}
-			}
-		} else {
-			task.Status = "failed"
-			task.Error = "task structured requirements not satisfied by child execution evidence"
-		}
-	}
-	if taskStatus == "completed" && !taskScopeMatches(&child, *task) {
-		task.Status = "failed"
-		task.Error = "child evidence scope differs from task contract"
+	if taskStatus == "completed" {
+		settleWorkerBusiness(task, &child)
 	}
 	if cleanupErr != nil {
 		task.Status = "uncertain"
@@ -287,7 +260,7 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if alreadySettled {
 		eventType = "worker_cleanup_reconciled"
 	}
-	report := newChildReport(s.Run.ID, w, &child, current.CleanupStatus)
+	report := a.storedChildReport(s.Run.ID, w, &child, current.CleanupStatus, s.ChildReports...)
 	addEvent(s, eventType, fmt.Sprintf("子任务结算：运行 %s，业务 %s，清理 %s", report.RunStatus, report.ResultStatus, report.CleanupStatus), map[string]string{
 		"worker_id": w.ID, "run_id": w.RunID, "status": status,
 		"task_id": w.TaskID, "visit": fmt.Sprint(w.Visit), "source_hash": report.SourceHash,
@@ -296,6 +269,103 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	addEvent(s, "task_completed", "子任务最终状态已保存", *task)
 	appendChildReport(s, report)
 	return appendWorkerMessage(s, w.ID, "parent", childReportMessage(report))
+}
+
+// Compute the task projection from the original child contract, independently
+// of the report bytes and lifecycle receipt. Historical repairs use this same gate.
+func settleWorkerBusiness(task *PlanTask, child *Snapshot) {
+	task.Status, task.Error = "completed", ""
+	task.EvidenceRunID, task.EvidenceIDs = child.Run.ID, nil
+	if task.SuccessContains != "" {
+		task.Status = "failed"
+		for _, ev := range child.Evidence {
+			output, valid := verifiedOutput(child, ev.ID)
+			if valid && child.Result.Status == "success" && strings.Contains(output, task.SuccessContains) {
+				task.Status = "verified"
+				task.EvidenceIDs = append(task.EvidenceIDs, ev.ID)
+			}
+		}
+		if task.Status == "failed" {
+			task.Error = "task predicate not satisfied by child execution evidence"
+		}
+	}
+	if len(task.Requirements) > 0 {
+		if task.Status != "failed" && child.Result.Status == "success" && sameTaskRequirements(child.Requirements, task.Requirements) && taskRequirementsSatisfied(child, *task) {
+			task.Status = "verified"
+			for _, requirement := range task.Requirements {
+				for _, evidenceID := range latestCheck(child, requirement.ID).EvidenceIDs {
+					if !hasString(task.EvidenceIDs, evidenceID) {
+						task.EvidenceIDs = append(task.EvidenceIDs, evidenceID)
+					}
+				}
+			}
+		} else {
+			task.Status = "failed"
+			task.Error = "task structured requirements not satisfied by child execution evidence"
+		}
+	}
+	if !taskScopeMatches(child, *task) {
+		task.Status = "failed"
+		task.Error = "child evidence scope differs from task contract"
+	}
+}
+
+// Delivery can publish new report bytes, never a new business/cleanup receipt.
+func (a *Agent) publishSettledWorkerReport(id string, w AgentWorker) error {
+	_, err := a.store.Update(id, func(parent *Snapshot) error {
+		task, err := planTask(parent, w.TaskID)
+		if err != nil || task.WorkerID != w.ID || task.ChildRunID != w.RunID || taskDisposed(*task) {
+			return fmt.Errorf("report owner changed")
+		}
+		child, err := a.store.loadLocked(w.RunID)
+		if err != nil {
+			return err
+		}
+		if child.Run.Deleted || child.Run.ParentRunID != id || child.Run.ParentTaskID != w.TaskID || child.Run.Status != StatusCompleted || reportDeliveryPending(&child) || !a.store.ReportFilesComplete(&child) || len(a.pendingChildReportDeliveryLocked(&child, map[string]bool{})) != 0 {
+			return fmt.Errorf("completed report files are not available for this worker")
+		}
+		for i := range parent.Workers {
+			current := &parent.Workers[i]
+			if current.ID != w.ID || current.TaskID != w.TaskID || current.RunID != w.RunID || current.Visit != w.Visit {
+				continue
+			}
+			if !workerReportCleanupSettled(id, *current, &child) {
+				return fmt.Errorf("report visit has no matching cleanup receipt")
+			}
+			// Restoring bytes for an already delivered report needs no new receipt.
+			if current.Status == "completed" {
+				return nil
+			}
+			if !reportBusinessSettled(id, *current, &child) {
+				return fmt.Errorf("settled report business source changed")
+			}
+			if !taskDone(*task) {
+				if task.Status != current.Status || current.Status != "failed" && current.Status != "paused" {
+					return fmt.Errorf("report delivery has no settled business task")
+				}
+				for _, dep := range task.Dependencies {
+					source, err := planTask(parent, dep)
+					if err != nil || !taskDone(*source) {
+						return fmt.Errorf("worker dependency %s is not complete", dep)
+					}
+				}
+				settleWorkerBusiness(task, &child)
+				if !taskDone(*task) {
+					return fmt.Errorf("report delivery no longer matches its business task: %s", task.Error)
+				}
+				refreshFrontier(&parent.Plan)
+			}
+			current.Status = "completed"
+			report := a.storedChildReport(id, *current, &child, current.CleanupStatus, parent.ChildReports...)
+			if !appendChildReport(parent, report) {
+				return nil
+			}
+			addEvent(parent, "worker_report_delivered", "原业务访问的报告文件已补交", map[string]string{"worker_id": w.ID, "source_hash": report.SourceHash})
+			return appendWorkerMessage(parent, w.ID, "parent", childReportMessage(report))
+		}
+		return fmt.Errorf("report visit changed")
+	})
+	return err
 }
 
 // Revalidate every descendant against the same Store transaction. A completed

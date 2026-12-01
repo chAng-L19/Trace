@@ -249,7 +249,7 @@ func TestBudgetCheckpointCooperativeWorkerAndSameChildResume(t *testing.T) {
 }
 
 func TestBudgetCheckpointDuringToolKeepsHardDeadline(t *testing.T) {
-	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "one", Name: "external", Arguments: "{}"}))
+	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "one", Name: "exec", Arguments: `{"command":"blocking fixture"}`}))
 	id := createTestRun(t, a)
 	waitTestRun(t, a, id)
 	a.ConfigureBudget(BudgetOverride{MaxSeconds: int64Pointer(1)})

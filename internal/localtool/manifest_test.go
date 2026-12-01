@@ -122,3 +122,33 @@ func TestManifestTimeoutRejectsDurationOverflow(t *testing.T) {
 		t.Fatal("overflowing positive timeout accepted before execution")
 	}
 }
+
+// The child receives actual fixture values through its environment, not an argv
+// substitution or a copied credential in the serialized tool call.
+func TestTaskCredentialEnvChild(t *testing.T) {
+	if os.Getenv("TRACE_FIXTURE_ENV_CHILD") != "1" {
+		return
+	}
+	input, err := io.ReadAll(os.Stdin)
+	if err != nil || os.Getenv("TRACE_FIXTURE_HOST_TOKEN") != "host-value-42" || os.Getenv("TRACE_FIXTURE_TOOL_TOKEN") != "tool-value-37" || strings.Contains(string(input), "value-") || strings.Contains(strings.Join(os.Args, " "), "value-") {
+		os.Exit(1)
+	}
+	_, err = io.WriteString(os.Stdout, "ok")
+	if err != nil {
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func TestTaskCredentialsReachToolOnlyThroughEnv(t *testing.T) {
+	t.Setenv("TRACE_FIXTURE_HOST_TOKEN", "host-value-42")
+	binary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := Manifest{Name: "fixture", Mode: ModeStdio, Command: binary, Args: []string{"-test.run=^TestTaskCredentialEnvChild$"}, Env: map[string]string{"TRACE_FIXTURE_ENV_CHILD": "1", "TRACE_FIXTURE_TOOL_TOKEN": "tool-value-37"}}
+	r, err := m.Execute(context.Background(), "run", "call", json.RawMessage(`{}`))
+	if err != nil || r.Status != worker.StatusCompleted || r.Stdout != "ok" {
+		t.Fatalf("environment-only access failed: status=%s err=%v", r.Status, err)
+	}
+}

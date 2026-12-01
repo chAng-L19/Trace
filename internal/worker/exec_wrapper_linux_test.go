@@ -73,7 +73,7 @@ func TestExecWrapperManagedHTTP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, tail, ok := strings.Cut(string(data), "# Managed HTTP command")
+	_, tail, ok := strings.Cut(string(data), "# Frozen HTTP command")
 	if !ok {
 		t.Fatal("managed HTTP setup absent")
 	}
@@ -82,10 +82,10 @@ func TestExecWrapperManagedHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := filepath.Join(root, "scripts", "wrapper.sh")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\nset -eu\nfail() { echo \"$*\" >&2; exit 2; }\n# Managed HTTP command"+tail), 0755); err != nil {
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nset -eu\nfail() { echo \"$*\" >&2; exit 2; }\n# Frozen HTTP command"+tail), 0755); err != nil {
 		t.Fatal(err)
 	}
-	entry := filepath.Join(root, "runtime", "bin", "curl")
+	entry := filepath.Join(root, "runtime", "bin", "curl-cffi")
 	for _, state := range []string{"missing-directory", "missing-entry", "not-executable", "ready"} {
 		if state == "missing-entry" {
 			if err := os.MkdirAll(filepath.Dir(entry), 0755); err != nil {
@@ -102,9 +102,11 @@ func TestExecWrapperManagedHTTP(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		out, err := exec.Command("/bin/sh", script, "/bin/sh", "-c", "command -v curl").CombinedOutput()
+		cmd := exec.Command("/bin/sh", script, "/bin/sh", "-c", "command -v curl-cffi && command -v curl")
+		cmd.Env = append(os.Environ(), "PATH=/usr/bin:/bin")
+		out, err := cmd.CombinedOutput()
 		if state == "ready" {
-			if err != nil || strings.TrimSpace(string(out)) != entry {
+			if err != nil || strings.TrimSpace(string(out)) != entry+"\n/usr/bin/curl" {
 				t.Fatalf("managed PATH: %q %v", out, err)
 			}
 		} else if err == nil || !strings.Contains(string(out), "managed curl-cffi entry missing") {

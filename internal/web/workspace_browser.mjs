@@ -40,8 +40,9 @@ async function graphs({page,base,id,output,frame,stage,result,change}){
   await page.keyboard.press('Escape');await selected('false');assert.ok(await focused());
   await page.keyboard.press('Space');await selected('true');assert.ok(await focused());
   const report=await fetch(base+'/_p0/report?id='+id,{method:'POST'});assert.equal(report.status,204);
-  const reportNodes=selector+(name==='preview'?' a.child_report':' .exploration-node.child_report');
-  await page.waitForFunction(({reportNodes,count})=>document.querySelectorAll(reportNodes).length===count,{reportNodes,count:name==='preview'?2:3});
+  if(name==='preview')await page.waitForFunction(count=>document.querySelector('.exploration-preview')?.nextElementSibling.textContent.includes('载入回执 '+count+' 条'),2);
+  else await page.waitForFunction(count=>document.querySelector('.exploration-view [data-command=kind][data-kind=child_report]')?.textContent.includes('子报告 · '+count),3);
+  assert.equal(await root.locator('a.child_report,.exploration-node.child_report').count(),0,'live receipt refresh updates the inventory without unfolding details');
   assert.equal(await edge.getAttribute('aria-pressed'),'true','same edge lost selection on refresh');
   const refreshed=(await canvas.boundingBox()).height;
   assert.ok(Math.abs(refreshed-after.height)<=2,'graph lost resized height on refresh');
@@ -53,8 +54,8 @@ async function graphs({page,base,id,output,frame,stage,result,change}){
   await root.locator(edgeSelector).waitFor({state:'detached'});
   if(preview){
    await root.locator('[data-action="exploration-detail"][data-id="task:task-running"]').waitFor();
-   assert.equal(await root.locator('[data-action="exploration-detail"][data-id="task:todo-dependent"]').count(),0,'active directions retain the bounded preview slots');
-   assert.match(await root.evaluate(el=>el.nextElementSibling.textContent),/简图显示 8 个方向.*省略 1 个方向/);
+   assert.equal(await root.locator('[data-action="exploration-detail"][data-id="task:todo-dependent"]').count(),1,'settled history does not displace current directions from preview slots');
+   assert.match(await root.evaluate(el=>el.nextElementSibling.textContent),/简图显示 6 个当前方向.*省略 3 个方向/);
   }else await root.locator('.exploration-edge[data-from="goal"][data-to="task:todo-dependent"]').waitFor();
   assert.equal(await root.locator('.chain-muted').count(),0);
   assert.ok(await root.locator('[data-command=clear]').isDisabled());

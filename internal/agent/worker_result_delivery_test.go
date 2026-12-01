@@ -12,6 +12,20 @@ import (
 	"time"
 )
 
+// Pure snapshot fixtures have no Store or CAS. Production receipts always use
+// the verified file predicate as well as pending state.
+func reportDeliveryIncomplete(s *Snapshot) bool {
+	return reportDeliveryPending(s) || waitingForChildReports(s.Run) || needsReportDelivery(s) && len(pendingReportDocuments(s)) != 0
+}
+
+func newChildReport(parent string, w AgentWorker, child *Snapshot, cleanup string) ChildReport {
+	return makeChildReport(parent, w, child, cleanup, reportDeliveryIncomplete(child))
+}
+
+func (a *Agent) reportFilesComplete(s *Snapshot) bool {
+	return a.store.ReportFilesComplete(s)
+}
+
 func reportWorkerFixture(t *testing.T, backend string, translation func(*Agent, *Store, string, int, ModelRequest) error) (*Agent, *Store, string, AgentWorker, *atomic.Int32) {
 	t.Helper()
 	store, _ := u7Store(t, backend)
@@ -87,7 +101,7 @@ func reportWorkerScenario(t *testing.T, store *Store, translation func(*Agent, *
 	}
 	t.Cleanup(func() { a.StopWorkers(context.Background()); a.CloseMCP() })
 	a.SetRequireVerifiedCompletion(true)
-	parent, err := a.Create("Read the marker and deliver substantive Chinese and English file reports.")
+	parent, err := a.CreateConfigured("Read the marker and deliver substantive Chinese and English file reports.", RunConfiguration{ReportPolicy: "all"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,30 +117,95 @@ func reportWorkerScenario(t *testing.T, store *Store, translation func(*Agent, *
 		t.Fatal(err)
 	}
 	parent, err = waitAllTestWorkers(a, context.Background(), parentID, 10)
-	wantCalls, wantStatus := int32(4), "completed"
+	wantReason := "report_delivery_no_progress"
 	if legacy {
-		wantCalls, wantStatus = 3, "paused"
+		wantReason = "report_translation_missing"
 	}
-	if err != nil || calls.Load() != wantCalls || parent.Plan.Tasks[0].Status != "verified" || parent.Workers[0].Status != wantStatus || parent.Workers[0].CleanupStatus != "completed" || !hasString(parent.Plan.Frontier, "next") {
+	if err != nil || calls.Load() != 3 || parent.Plan.Tasks[0].Status != "verified" || parent.Workers[0].Status != "paused" || parent.Workers[0].CleanupStatus != "completed" || !hasString(parent.Plan.Frontier, "next") {
 		t.Fatalf("report pause blocked business settlement: %+v workers=%+v calls=%d err=%v", parent.Plan, parent.Workers, calls.Load(), err)
 	}
 	child, err := store.Load(w.RunID)
-	if err != nil || child.Result.Status != "success" || legacy && (child.Run.PauseReason != "report_translation_missing" || !reportDeliveryPending(&child) || !reportBusinessSettled(parentID, parent.Workers[0], &child)) || !legacy && (child.Run.Status != StatusCompleted || reportDeliveryPending(&child) || !a.reportFilesComplete(&child)) {
+	if err != nil || child.Result.Status != "success" || child.Run.PauseReason != wantReason || !reportDeliveryPending(&child) || !reportBusinessSettled(parentID, parent.Workers[0], &child) {
 		t.Fatalf("missing durable report/business split: run=%+v result=%+v err=%v", child.Run, child.Result, err)
 	}
 	return a, store, parentID, parent.Workers[0], calls
 }
 
-func TestWorkerReportMissingTranslationContinuesAutomatically(t *testing.T) {
+func TestWorkerReportNoProgressRequiresExplicitResume(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			store, _ := u7Store(t, backend)
-			_, _, _, worker, calls := reportWorkerFixtureInStore(t, store, nil, false)
+			a, _, id, worker, calls := reportWorkerFixtureInStore(t, store, nil, false)
+			for i := 0; i < 2; i++ {
+				if err := a.resumePausedWorkers(context.Background(), id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if a.HasActiveWorkers() || calls.Load() != 3 {
+				t.Fatal("a blocked report resumed without an explicit request")
+			}
+			if _, err := a.ResumeWorker(context.Background(), id, worker.ID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := waitAllTestWorkers(a, context.Background(), id, 10); err != nil {
+				t.Fatal(err)
+			}
 			child, err := store.Load(worker.RunID)
 			if err != nil || calls.Load() != 4 || len(child.Actions) != 1 || child.Actions[0].CallID != "read-proof" || child.Run.PauseReason != "" || child.Run.Budget != (Budget{}) {
-				t.Fatalf("automatic report repair replayed work, paused or added a hidden budget: %+v %v", child.Run, err)
+				t.Fatalf("explicit report repair replayed work, paused or added a hidden budget: %+v %v", child.Run, err)
 			}
 		})
+	}
+}
+
+func TestWorkerReportHistoricalFailedResume(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, change := range []string{"intact", "unknown_cleanup", "source_changed"} {
+			t.Run(backend+"/"+change, func(t *testing.T) {
+				a, store, id, w, calls := reportWorkerFixture(t, backend, nil)
+				before, err := store.Update(w.RunID, func(s *Snapshot) error {
+					s.Run.Status, s.Run.PauseReason, s.Run.Error = StatusFailed, "", "model stopped with reason: length"
+					s.WorkerSettlement.RunError = s.Run.Error
+					s.WorkerSettlement.ReportDeliveryPending = false // Historical projection masked pending on failed runs.
+					if change == "unknown_cleanup" {
+						s.WorkerSettlement.CleanupStatus = "unknown"
+					}
+					if change == "source_changed" {
+						s.Run.Goal += " changed"
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = store.Update(id, func(s *Snapshot) error {
+					s.Plan.Tasks[0].Status, s.Workers[0].Status = "failed", "failed"
+					if change == "unknown_cleanup" {
+						s.Workers[0].CleanupStatus = "unknown"
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = a.ResumeWorker(context.Background(), id, w.ID)
+				if (err == nil) != (change == "intact") {
+					t.Fatalf("explicit report admission: %v", err)
+				}
+				parent, err := waitAllTestWorkers(a, context.Background(), id, 10)
+				after, loadErr := store.Load(w.RunID)
+				if err != nil || loadErr != nil || len(after.Actions) != 1 || valueHash(before.WorkerSettlement) != valueHash(after.WorkerSettlement) || w.Visit != parent.Workers[0].Visit {
+					t.Fatalf("historical repair changed business visit/cleanup/action: %+v %v/%v", after.WorkerSettlement, err, loadErr)
+				}
+				if change == "intact" {
+					if parent.Plan.Tasks[0].Status != "verified" || !hasString(parent.Plan.Frontier, "next") || calls.Load() != 4 || after.Result.Status != "success" || after.Run.Status != StatusCompleted || reportDeliveryPending(&after) || !store.ReportFilesComplete(&after) || workerBusinessSourceHash(&after) != before.WorkerSettlement.BusinessSourceHash {
+						t.Fatal("historical delivery did not complete from its original business source")
+					}
+				} else if calls.Load() != 3 || !reportDeliveryPending(&after) || change == "unknown_cleanup" && parent.Workers[0].CleanupStatus != "unknown" {
+					t.Fatal("unverified repair changed a blocked report or its unknown cleanup")
+				}
+			})
+		}
 	}
 }
 
@@ -181,11 +260,11 @@ func TestWorkerResultDeliveryBeforeTranslationAndResumption(t *testing.T) {
 					}
 					return a.DeliverWorkerMessages(id)
 				}
-				if n != 4 || parent.Plan.Tasks[0].Status != "verified" || parent.Plan.Tasks[1].Status != "running" || parent.Workers[0].Status != "running" || occupiedWorkerSlots(&parent) != 2 {
+				if n != 4 || parent.Plan.Tasks[0].Status != "verified" || parent.Plan.Tasks[1].Status != "running" || parent.Workers[0].Status != "paused" || !parent.Plan.Tasks[0].LeaseUntil.IsZero() || occupiedWorkerSlots(&parent) != 1 {
 					return fmt.Errorf("report resume revoked dependency or released capacity: %+v %+v", parent.Plan, parent.Workers)
 				}
-				if err := a.renewActiveWorkerLease(context.Background(), id, parent.Workers[0]); err != nil {
-					return err
+				if parent.Workers[0].CleanupStatus != "completed" || parent.Workers[0].SettledVisit == nil || *parent.Workers[0].SettledVisit != parent.Workers[0].Visit {
+					return fmt.Errorf("report delivery reacquired business resources: %+v", parent.Workers[0])
 				}
 				_, err = a.QueueMessage(parent.Workers[0].RunID, "follow_up", "Keep this input for a later business visit.")
 				return err
@@ -196,7 +275,7 @@ func TestWorkerResultDeliveryBeforeTranslationAndResumption(t *testing.T) {
 				return err
 			})
 			parent, _ := store.Load(id)
-			if err != nil || parent.Run.Status != StatusRunning || parent.Run.PauseReason != "" {
+			if err != nil || parent.Run.Status != StatusPaused || parent.Run.PauseReason != "child_report_delivery_pending" {
 				t.Fatalf("parent claimed full delivery: %+v %v", parent.Run, err)
 			}
 			if _, err = store.Update(id, func(s *Snapshot) error { s.Run.Status = StatusRunning; s.Run.PauseReason = ""; return nil }); err != nil {
@@ -301,7 +380,7 @@ func TestWorkerReportResumeCrashRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, release, resumed, err := a.prepareWorkerResume(context.Background(), child)
+			ctx, release, resumed, err := a.prepareWorkerResume(context.Background(), child)
 			if err != nil {
 				unlock()
 				t.Fatal(err)
@@ -309,15 +388,13 @@ func TestWorkerReportResumeCrashRecovery(t *testing.T) {
 			release()
 			unlock()
 			parent, _ := store.Load(id)
-			if parent.Plan.Tasks[0].Status != "verified" || occupiedWorkerSlots(&parent) != 1 || resumed.Visit != w.Visit+1 {
-				t.Fatalf("report admission lost completion/current capacity: %+v %+v", parent.Plan, parent.Workers)
-			}
-			if _, err = store.Update(id, func(s *Snapshot) error { s.Plan.Tasks[0].LeaseUntil = time.Now().Add(-time.Minute); return nil }); err != nil {
-				t.Fatal(err)
+			if !workerReportOnly(ctx) || parent.Plan.Tasks[0].Status != "verified" || occupiedWorkerSlots(&parent) != 0 || resumed.Visit != w.Visit || !parent.Plan.Tasks[0].LeaseUntil.IsZero() {
+				t.Fatalf("report admission changed business visit or capacity: %+v %+v", parent.Plan, parent.Workers)
 			}
 			parent, err = a.RecoverWorkers(id)
-			if err != nil || parent.Plan.Tasks[0].Status != "uncertain" || parent.Workers[0].CleanupStatus != "unknown" || occupiedWorkerSlots(&parent) != 1 || calls.Load() != 3 {
-				t.Fatalf("crashed report visit reused old cleanup or replayed: %+v %+v err=%v", parent.Plan, parent.Workers, err)
+			after, loadErr := store.Load(w.RunID)
+			if err != nil || loadErr != nil || parent.Plan.Tasks[0].Status != "verified" || parent.Workers[0].CleanupStatus != "completed" || valueHash(after.WorkerSettlement) != valueHash(child.WorkerSettlement) || occupiedWorkerSlots(&parent) != 0 || calls.Load() != 3 {
+				t.Fatalf("idle report recovery rewrote cleanup or replayed: %+v %+v err=%v/%v", parent.Plan, parent.Workers, err, loadErr)
 			}
 		})
 	}
@@ -326,7 +403,7 @@ func TestWorkerReportResumeCrashRecovery(t *testing.T) {
 func TestWorkerReportFilesRequireCurrentSourceAndCAS(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
-			a, store, id, w, _ := reportWorkerFixture(t, backend, nil)
+			a, store, id, w, calls := reportWorkerFixture(t, backend, nil)
 			if _, err := a.ResumeWorker(context.Background(), id, w.ID); err != nil {
 				t.Fatal(err)
 			}
@@ -341,17 +418,35 @@ func TestWorkerReportFilesRequireCurrentSourceAndCAS(t *testing.T) {
 			if selected == nil || len(selected.Files) != 2 {
 				t.Fatal("missing report files")
 			}
-			if err := os.WriteFile(filepath.Join(store.root, "artifacts", selected.Files[1].Hash), []byte("tampered report"), 0600); err != nil {
+			file := filepath.Join(store.root, "artifacts", selected.Files[1].Hash)
+			if err := os.Remove(file); err != nil {
+				t.Fatal(err)
+			}
+			if !a.storedChildReport(id, w, &child, w.CleanupStatus).DeliveryPending {
+				t.Fatal("settled child receipt ignored missing CAS bytes")
+			}
+			if _, err := a.ResumeWorker(context.Background(), id, w.ID); err != nil {
+				t.Fatal(err)
+			}
+			parent, err := waitAllTestWorkers(a, context.Background(), id, 10)
+			after, loadErr := store.Load(w.RunID)
+			if err != nil || loadErr != nil || !a.reportFilesComplete(&after) || calls.Load() != 4 || parent.Workers[0].Visit != w.Visit || valueHash(after.WorkerSettlement) != valueHash(child.WorkerSettlement) || valueHash(after.Reports) != valueHash(child.Reports) || len(after.Actions) != len(child.Actions) {
+				t.Fatalf("fixed CAS repair rewrote receipts or opened execution: %v/%v", err, loadErr)
+			}
+			if err := os.WriteFile(file, []byte("tampered report"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			if a.reportFilesComplete(&child) {
 				t.Fatal("corrupt English CAS file accepted")
 			}
+			if _, err := a.ResumeWorker(context.Background(), id, w.ID); err == nil || calls.Load() != 4 {
+				t.Fatal("corrupt fixed file entered translation instead of remaining pending")
+			}
 			child.Run.Goal += " changed source version"
 			if a.reportFilesComplete(&child) {
 				t.Fatal("old report accepted for a new source version")
 			}
-			_, err := store.Update(id, func(s *Snapshot) error {
+			_, err = store.Update(id, func(s *Snapshot) error {
 				pending := a.pendingChildReportDeliveryLocked(s, map[string]bool{})
 				if len(pending) == 0 || !strings.Contains(pending[0], w.ID) {
 					return fmt.Errorf("missing CAS delivery gate: %v", pending)
@@ -378,24 +473,26 @@ func TestWorkerReportReceiptCommitGapKeepsDependency(t *testing.T) {
 				// A paused report visit can retain a provider/bridge interruption
 				// while its business proof and actual cleanup are both valid. The
 				// next successful visit must not inherit that visit's RunError.
-				child, err := store.Update(w.RunID, func(s *Snapshot) error {
+				_, err := store.Update(w.RunID, func(s *Snapshot) error {
 					s.WorkerSettlement.RunError = "previous report delivery interrupted"
 					return nil
 				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				unlock, err := store.AcquireRunLock(w.RunID)
+				// Historical snapshots used a fresh execution lease and visit for
+				// translation. New report admission intentionally never writes this.
+				resumed := w
+				resumed.Visit++
+				resumed.Status, resumed.CleanupStatus = "running", "pending"
+				_, err = store.Update(id, func(s *Snapshot) error {
+					s.Workers[0] = resumed
+					s.Plan.Tasks[0].LeaseUntil = time.Now().Add(30 * time.Second)
+					return nil
+				})
 				if err != nil {
 					t.Fatal(err)
 				}
-				_, release, resumed, err := a.prepareWorkerResume(context.Background(), child)
-				if err != nil {
-					unlock()
-					t.Fatal(err)
-				}
-				release()
-				unlock()
 				_, err = store.Update(w.RunID, func(s *Snapshot) error {
 					body := u7Text
 					for _, c := range reportCandidates(s) {
