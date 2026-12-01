@@ -8,7 +8,17 @@ import (
 
 const reportDeliveryInstruction = "Complete report delivery in this same pi conversation. Existing business checks and execution results are retained. Do not repeat tools, probes or finding submissions just to translate. Return one closed json fence containing trace_report with source_digest, zh_cn and en for the final report; include documents:[{kind,subject_id,source_digest,zh_cn,en}] for the listed finding/stage reports. Both languages need substantive factual prose covering summary, root cause/conditions where applicable, reproduction explanation, impact, remediation and unresolved items. Preserve commands, values, hashes, source IDs, business and cleanup states exactly. Preserve supplied complete languages and documents. Do not copy Chinese into en or translate headings only. For missing image references, use only the registered source attachments listed here. If no actual capture exists, replace the broken image with an explicit delivery gap; never fabricate a link or execute target tools during this report-only turn. Translation is not new execution proof. Pending source-bound documents: "
 
+// The protocol marker is stable across historical prompt wording revisions.
+func reportDeliveryPayload(content string) (string, bool) {
+	if !strings.HasPrefix(content, "Complete report delivery in this same pi conversation.") {
+		return "", false
+	}
+	_, payload, found := strings.Cut(content, "Pending source-bound documents: ")
+	return payload, found
+}
+
 type reportDeliveryDocument struct {
+	Scope              string               `json:"scope,omitempty"`
 	Kind               string               `json:"kind"`
 	SubjectID          string               `json:"subject_id"`
 	SourceDigest       string               `json:"source_digest"`
@@ -110,6 +120,7 @@ func nextReportDeliveryDocuments(missing []reportDeliveryDocument) []reportDeliv
 		return nil
 	}
 	doc := missing[0]
+	doc.Scope = "language"
 	if len(doc.MissingLanguages) > 1 {
 		doc.MissingLanguages = doc.MissingLanguages[:1]
 	}

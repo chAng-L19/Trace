@@ -18,7 +18,7 @@ func receiptCandidate(s *Snapshot, current *reportCandidate, r ReportArchive) *r
 	}
 	for i := len(s.Messages) - 1; i >= 0; i-- {
 		m := &s.Messages[i]
-		raw, ok := strings.CutPrefix(m.Content, reportDeliveryInstruction)
+		raw, ok := reportDeliveryPayload(m.Content)
 		if m.Role != "user" || !ok {
 			continue
 		}

@@ -111,7 +111,7 @@ func TestReportAcceptsOnlyRequestedLanguage(t *testing.T) {
 				t.Fatal("expected English delivery request")
 			}
 			d := nextReportDeliveryDocuments(pendingReportDocuments(&s))[0]
-			if d.Kind != kind || len(d.MissingLanguages) != 1 || d.MissingLanguages[0] != "en" || d.Existing.ZhCN != original.ZhCN {
+			if d.Scope != "language" || d.Kind != kind || len(d.MissingLanguages) != 1 || d.MissingLanguages[0] != "en" || d.Existing.ZhCN != original.ZhCN {
 				t.Fatalf("wrong scope: %+v", d)
 			}
 			body := ReportText{SourceDigest: d.SourceDigest, ZhCN: rewritten, En: u7Text.En}

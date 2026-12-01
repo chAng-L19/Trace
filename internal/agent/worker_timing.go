@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/url"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -131,11 +130,12 @@ func decodeTimingEvent(e Event, dst any) bool {
 func workerTimingRequestMatches(q ModelRequest, sourceDigest string) bool {
 	for i := len(q.Messages) - 1; i >= 0; i-- {
 		m := q.Messages[i]
-		if m.Role != "user" || !strings.HasPrefix(m.Content, reportDeliveryInstruction) {
+		raw, found := reportDeliveryPayload(m.Content)
+		if m.Role != "user" || !found {
 			continue
 		}
 		var documents []reportDeliveryDocument
-		if json.Unmarshal([]byte(strings.TrimPrefix(m.Content, reportDeliveryInstruction)), &documents) != nil {
+		if json.Unmarshal([]byte(raw), &documents) != nil {
 			return false
 		}
 		for _, document := range documents {

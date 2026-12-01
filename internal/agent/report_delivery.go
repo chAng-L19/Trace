@@ -279,7 +279,7 @@ func scopedReportReply(s *Snapshot, index int) *reportSubmission {
 		if prior.Role != "user" {
 			continue
 		}
-		raw, found := strings.CutPrefix(prior.Content, reportDeliveryInstruction)
+		raw, found := reportDeliveryPayload(prior.Content)
 		if !found {
 			continue
 		}
@@ -288,6 +288,37 @@ func scopedReportReply(s *Snapshot, index int) *reportSubmission {
 			return nil
 		}
 		d := requested[0]
+		// Historical requests accepted both languages, but only for listed sources.
+		if d.Scope == "" {
+			legacy := &reportSubmission{}
+			matched := false
+			for _, doc := range requested {
+				if doc.Scope != "" {
+					return nil
+				}
+				if doc.SourceDigest == "" {
+					continue
+				}
+				if doc.Kind == "final" && doc.SubjectID == "result" && sub.SourceDigest == doc.SourceDigest {
+					legacy.ReportText = issuedLegacyReport(s, doc, sub.ReportText)
+					matched = true
+				}
+				for _, body := range sub.Documents {
+					if body.Kind == doc.Kind && body.SubjectID == doc.SubjectID && body.SourceDigest == doc.SourceDigest {
+						body.ReportText = issuedLegacyReport(s, doc, body.ReportText)
+						legacy.Documents = append(legacy.Documents, body)
+						matched = true
+					}
+				}
+			}
+			if !matched {
+				return nil
+			}
+			return legacy
+		}
+		if d.Scope != "language" || len(requested) != 1 {
+			return nil
+		}
 		var body ReportText
 		if d.Kind == "final" {
 			body = sub.ReportText
@@ -302,15 +333,7 @@ func scopedReportReply(s *Snapshot, index int) *reportSubmission {
 		if body.SourceDigest == "" || body.SourceDigest != d.SourceDigest {
 			return nil
 		}
-		language := ""
-		if len(d.MissingLanguages) > 0 {
-			language = d.MissingLanguages[0]
-		} else if len(d.MissingAttachments) > 0 {
-			language = "en"
-			if len(reportMissingImages(ReportText{ZhCN: d.Existing.ZhCN}, d.Source.Attachments)) > 0 {
-				language = "zh-CN"
-			}
-		}
+		language := reportDeliveryLanguage(d)
 		// A valid response may echo or rewrite another language. Its bytes are
 		// not the submission requested by this turn.
 		fixed := d.Existing
@@ -419,7 +442,18 @@ func continueForReport(s *Snapshot, preparing ...bool) bool {
 		s.ReportDelivery.Remaining = remaining
 		s.ReportDelivery.FinalSourceDigest = finalSource
 		s.ReportDelivery.Error = ""
-		if !preparation || s.ReportDelivery.DocumentsDigest != valueHash(missing) {
+		instructionChanged := false
+		if preparation {
+			instructionChanged = true
+			for i := len(s.Messages) - 1; i >= 0; i-- {
+				m := &s.Messages[i]
+				if m.Role == "user" && strings.HasPrefix(m.Content, reportDeliveryInstruction) {
+					instructionChanged = m.Content != text
+					break
+				}
+			}
+		}
+		if !preparation || instructionChanged || s.ReportDelivery.DocumentsDigest != valueHash(missing) {
 			s.Messages = append(s.Messages, Message{Role: "user", Content: text, CreatedAt: time.Now().UTC()})
 			s.ReportDelivery.DocumentsDigest = valueHash(missing)
 		}
@@ -506,4 +540,77 @@ func reportDeliveryProgressDigest(documents []reportDeliveryDocument) string {
 
 func reportTextSchema() map[string]any {
 	return map[string]any{"type": "object", "properties": map[string]any{"zh_cn": map[string]string{"type": "string"}, "en": map[string]string{"type": "string"}}, "required": []string{"zh_cn", "en"}, "description": "Substantive Chinese and English Markdown report prose: conclusions, reproduction, impact, remediation and open items. Cite exact commands and evidence without dumping protocol JSON or duplicating source manifests. Include actual registered screenshots with Markdown image links; state missing captures explicitly. Translation is not execution proof."}
+}
+
+// Unmarked single-language turns existed before scope was persisted. A receipt
+// disambiguates their issued text from older bilingual replies without rewriting history.
+func issuedLegacyReport(s *Snapshot, d reportDeliveryDocument, body ReportText) ReportText {
+	if len(d.MissingLanguages) > 1 {
+		return body
+	}
+	fixed := d.Existing
+	fixed.SourceDigest = d.SourceDigest
+	switch language := reportDeliveryLanguage(d); language {
+	case "zh-CN":
+		if substantiveReportText(body.ZhCN, language) {
+			fixed.ZhCN = body.ZhCN
+		}
+	case "en":
+		if substantiveReportText(body.En, language) {
+			fixed.En = body.En
+		}
+	default:
+		return body
+	}
+	raw, scoped := body, fixed
+	raw.SourceDigest, scoped.SourceDigest = "", ""
+	raw, _ = (reportCandidate{text: &raw, original: d.Original}).bodies()
+	scoped, _ = (reportCandidate{text: &scoped, original: d.Original}).bodies()
+	var issued *ReportText
+	switch d.Kind {
+	case "final":
+		issued = s.Result.Report
+	case "finding":
+		if finding := findingByID(s, d.SubjectID); finding != nil {
+			issued = finding.Report
+		}
+	case "stage":
+		if s.WorkerCheckpoint != nil {
+			issued = s.WorkerCheckpoint.Report
+		}
+	}
+	if issued != nil && issued.SourceDigest == d.SourceDigest {
+		for _, r := range s.Reports {
+			if r.Kind == d.Kind && r.SubjectID == d.SubjectID && r.SourceDigest == d.SourceDigest &&
+				(*issued == body && r.DocumentDigest == valueHash(raw) || *issued == fixed && r.DocumentDigest == valueHash(scoped)) {
+				return *issued
+			}
+		}
+	}
+	for i := len(s.Reports) - 1; i >= 0; i-- {
+		r := s.Reports[i]
+		if r.Kind == d.Kind && r.SubjectID == d.SubjectID && r.SourceDigest == d.SourceDigest {
+			if r.DocumentDigest == valueHash(scoped) {
+				if r.DocumentDigest == valueHash(raw) && issued != nil && issued.SourceDigest == d.SourceDigest && (*issued == body || *issued == fixed) {
+					return *issued
+				}
+				return fixed
+			}
+			return body
+		}
+	}
+	return body
+}
+
+func reportDeliveryLanguage(d reportDeliveryDocument) string {
+	if len(d.MissingLanguages) > 0 {
+		return d.MissingLanguages[0]
+	}
+	if len(d.MissingAttachments) > 0 {
+		if len(reportMissingImages(ReportText{ZhCN: d.Existing.ZhCN}, d.Source.Attachments)) > 0 {
+			return "zh-CN"
+		}
+		return "en"
+	}
+	return ""
 }
