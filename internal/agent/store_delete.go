@@ -141,13 +141,20 @@ func (s *Store) checkDescendantCleanupLocked(id string) (func(), error) {
 }
 
 // Deleting a stopped tree does not require successful worker settlement. An
-// interrupted controller may have saved the pauses but no lifecycle receipt.
+// interrupted controller may have saved stopped states but no lifecycle receipt.
 // Callers hold every tree Run lock and the Store lock, and separately check
 // every tool cleanup ledger. Never use this exception to complete/resume work.
-func pausedWorkerForDeletion(parent Snapshot, w AgentWorker, all map[string]Snapshot) bool {
+func stoppedWorkerForDeletion(parent Snapshot, w AgentWorker, all map[string]Snapshot) bool {
 	child, ok := all[w.RunID]
-	if !ok || parent.Run.Status != StatusPaused || child.Run.Status != StatusPaused || w.ID == "" || w.TaskID == "" || child.Run.ID != w.RunID || child.Run.ParentRunID != parent.Run.ID || child.Run.ParentTaskID != w.TaskID {
+	if !ok || w.ID == "" || w.TaskID == "" || child.Run.ID != w.RunID || child.Run.ParentRunID != parent.Run.ID || child.Run.ParentTaskID != w.TaskID {
 		return false
+	}
+	for _, run := range []Run{parent.Run, child.Run} {
+		switch run.Status {
+		case StatusPaused, StatusCancelled, StatusFailed, StatusCompleted:
+		default:
+			return false
+		}
 	}
 	task, err := planTask(&parent, w.TaskID)
 	if err != nil || task.WorkerID != w.ID || task.ChildRunID != w.RunID {
@@ -186,7 +193,7 @@ func deletionWorkerCleanupError(snap Snapshot, all map[string]Snapshot) error {
 		}
 		stopped := false
 		for _, w := range snap.Workers {
-			if w.ID == task.WorkerID && w.TaskID == task.ID && w.RunID == task.ChildRunID && pausedWorkerForDeletion(snap, w, all) {
+			if w.ID == task.WorkerID && w.TaskID == task.ID && w.RunID == task.ChildRunID && stoppedWorkerForDeletion(snap, w, all) {
 				stopped = true
 				break
 			}
@@ -196,7 +203,7 @@ func deletionWorkerCleanupError(snap Snapshot, all map[string]Snapshot) error {
 		}
 	}
 	for _, w := range snap.Workers {
-		if (w.Status == "running" || w.Status == "starting" || w.Status == "cancelling" || w.CleanupStatus != "completed") && !pausedWorkerForDeletion(snap, w, all) {
+		if (w.Status == "running" || w.Status == "starting" || w.Status == "cancelling" || w.CleanupStatus != "completed") && !stoppedWorkerForDeletion(snap, w, all) {
 			return fmt.Errorf("请先结束 Worker %s 并确认清理，再删除会话", w.ID)
 		}
 	}
