@@ -21,18 +21,18 @@ func chainEvidenceDependency(s Snapshot, source string, selected map[string]Evid
 
 func evidenceChainDefinitions() []ToolDefinition {
 	str := map[string]string{"type": "string"}
-	step := map[string]any{"type": "object", "properties": map[string]any{"run_id": str, "evidence_id": str, "content_hash": str, "label": map[string]string{"type": "string", "description": "Role of this actual source operation in the verification sequence; preserve its original inputs, outputs and content_hash."}}, "required": []string{"evidence_id"}}
-	ref := map[string]any{"type": "object", "properties": map[string]any{"source_run_id": str, "chain_id": str, "chain_hash": str, "purpose": str}, "required": []string{"source_run_id", "chain_id", "chain_hash"}}
+	step := map[string]any{"type": "object", "properties": map[string]any{"run_id": str, "evidence_id": str, "label": map[string]string{"type": "string", "description": "Role of this actual source operation in the verification sequence; preserve its original inputs and outputs. The Store records the source content hash."}}, "required": []string{"evidence_id"}}
+	ref := map[string]any{"type": "object", "properties": map[string]any{"source_run_id": str, "chain_id": str, "purpose": str}, "required": []string{"source_run_id", "chain_id"}}
 	var out []ToolDefinition
 	for _, tool := range []struct {
 		name, description string
 		properties        map[string]any
 		required          []string
 	}{
-		{"evidence_chain_create", "Collect ordered actual operations into ONE reusable evidence chain. To absorb new success/failure experience, create a new immutable variant with the existing method_id, derived_from pinned source chains, applicability and lesson. Keep competing methods and old versions; never rewrite historical evidence or claim a composed multi-run path was executed end to end. This does not execute commands or establish semantic success.", map[string]any{"name": str, "summary": str, "method_id": str, "variant": map[string]string{"type": "string", "description": "Name this approach or revision; keep earlier versions and pin source chains in derived_from."}, "applicability": map[string]string{"type": "string", "description": "Observed environment fingerprints and versions, prerequisites, and exclusion conditions; distinguish observed facts from assumptions."}, "lesson": map[string]string{"type": "string", "description": "Evidence-backed effective and ineffective routes, verification steps, success and failure criteria, and unresolved questions; reference source steps and do not invent observations."}, "derived_from": map[string]any{"type": "array", "items": ref}, "steps": map[string]any{"type": "array", "items": step}}, []string{"name", "summary", "steps"}},
-		{"evidence_chain_search", "Search saved chain metadata (limit 1..50). Use scoped=true with before/limit to page this Run's chains and original pins, including stale sources. Open details with evidence_chain_read(run_id,chain_id,chain_hash). References are not new execution.", map[string]any{"query": str, "limit": map[string]string{"type": "integer"}, "scoped": map[string]string{"type": "boolean"}, "before": str}, []string{}},
-		{"evidence_chain_read", "Read a reusable evidence chain and independently expandable original operations/inputs/results. Supply chain_hash from pinned references to reject stale data. Source run_id is required for cross-run chains; omitted means this run. Prior source data is not new execution evidence, never use another run's bare evidence IDs in local checks.", map[string]any{"run_id": str, "chain_id": str, "chain_hash": str}, []string{"chain_id"}},
-		{"evidence_chain_reference", "Reuse an existing chain by pinning its source run, chain ID and hash in this run. Describe the task/conclusion it supports in purpose. Reference only: no command replay and no new execution evidence. Read the chain before using its observations.", map[string]any{"source_run_id": str, "chain_id": str, "chain_hash": str, "purpose": str}, []string{"source_run_id", "chain_id", "chain_hash"}},
+		{"evidence_chain_create", "Collect ordered actual operations into ONE reusable evidence chain. To absorb new success/failure experience, create a new immutable variant with the existing method_id, derived_from source chain IDs, applicability and lesson. Keep competing methods and old versions; never rewrite historical evidence or claim a composed multi-run path was executed end to end. This does not execute commands or establish semantic success.", map[string]any{"name": str, "summary": str, "method_id": str, "variant": map[string]string{"type": "string", "description": "Name this approach or revision; keep earlier versions and identify source chains in derived_from."}, "applicability": map[string]string{"type": "string", "description": "Observed environment fingerprints and versions, prerequisites, and exclusion conditions; distinguish observed facts from assumptions."}, "lesson": map[string]string{"type": "string", "description": "Evidence-backed effective and ineffective routes, verification steps, success and failure criteria, and unresolved questions; reference source steps and do not invent observations."}, "derived_from": map[string]any{"type": "array", "items": ref}, "steps": map[string]any{"type": "array", "items": step}}, []string{"name", "summary", "steps"}},
+		{"evidence_chain_search", "Search saved chain metadata (limit 1..50). Use scoped=true with before/limit to page this Run's chains and original pins, including stale sources. Open current details and source diagnostics with evidence_chain_read(run_id,chain_id). References are not new execution.", map[string]any{"query": str, "limit": map[string]string{"type": "integer"}, "scoped": map[string]string{"type": "boolean"}, "before": str}, []string{}},
+		{"evidence_chain_read", "Read a reusable evidence chain and independently expandable original operations/inputs/results. Return current source content and diagnostics for changed historical hashes. Source run_id is required for cross-run chains; omitted means this run. Prior source data is not new execution evidence, never use another run's bare evidence IDs in local checks.", map[string]any{"run_id": str, "chain_id": str}, []string{"chain_id"}},
+		{"evidence_chain_reference", "Reuse an existing chain by its source run and chain ID. The Store records the current source hash. Describe the task/conclusion it supports in purpose. Reference only: no command replay and no new execution evidence. Read the chain before using its observations.", map[string]any{"source_run_id": str, "chain_id": str, "purpose": str}, []string{"source_run_id", "chain_id"}},
 	} {
 		d := ToolDefinition{Type: "function"}
 		d.Function.Name, d.Function.Description = tool.name, tool.description
@@ -109,8 +109,11 @@ func (a *Agent) evidenceChainBuiltin(id string, call ToolCall) (any, error) {
 			in.RunID = id
 		}
 		entry, err := a.store.GetEvidenceChain(in.RunID, in.ChainID)
-		if err == nil && in.ChainHash != "" && in.ChainHash != entry.Chain.ContentHash {
-			return nil, fmt.Errorf("chain reference is stale; expected hash %s", in.ChainHash)
+		if err == nil && in.ChainHash != "" {
+			entry.ExpectedHash = in.ChainHash
+			if in.ChainHash != entry.Chain.ContentHash && entry.Verification != "invalid" {
+				entry.SourceStatus, entry.SourceReason = "changed", "来源链 hash 与旧引用不同；返回当前内容"
+			}
 		}
 		return entry, err
 	case "evidence_chain_reference":
@@ -118,8 +121,16 @@ func (a *Agent) evidenceChainBuiltin(id string, call ToolCall) (any, error) {
 		if err := decodeBuiltin(call.Arguments, &ref); err != nil {
 			return nil, err
 		}
-		_, err := a.store.ReferenceEvidenceChain(id, ref)
-		return ref, err
+		snap, err := a.store.ReferenceEvidenceChain(id, ref)
+		if err != nil {
+			return nil, err
+		}
+		for _, saved := range snap.EvidenceChainRefs {
+			if saved.SourceRunID == ref.SourceRunID && saved.ChainID == ref.ChainID {
+				return saved, nil
+			}
+		}
+		return nil, fmt.Errorf("evidence chain reference was not saved")
 	}
 	return nil, fmt.Errorf("unknown evidence chain operation")
 }
@@ -148,5 +159,5 @@ func chainContext(s *Snapshot) string {
 		return ""
 	} // Automatic-only history is searchable, never a required prefix.
 	raw, _ := json.Marshal(map[string]any{"local_count": len(s.EvidenceChains), "ref_count": len(s.EvidenceChainRefs), "recent": recent})
-	return "Saved chain index (not new evidence). evidence_chain_search(scoped=true) pages all local chains and original pins. Read with source run, chain ID and pinned hash; stale sources remain unavailable.\n" + string(raw)
+	return "Saved chain index (not new evidence). evidence_chain_search(scoped=true) pages all local chains and original pins. Read current content with source run and chain ID; historical hash changes are diagnostic. References do not establish new execution.\n" + string(raw)
 }

@@ -259,3 +259,64 @@ func TestPiCommittedModelFailureSurvivesLateCancellation(t *testing.T) {
 		})
 	}
 }
+
+func TestPiClaimConflictReturnsObservationAndContinues(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store := responsibilityAgent(t, backend, MockProvider{})
+			marker := filepath.Join(t.TempDir(), "must-not-execute")
+			args, _ := json.Marshal(map[string]string{"command": "echo unexpected > " + marker})
+			calls := []ToolCall{{ID: "conflict", Name: "exec", Arguments: string(args)}, {ID: "continue", Name: "worker_history", Arguments: `{"kind":"tasks"}`}}
+			id := seedPiBatch(t, a, store, calls, a.registry.Definitions())
+			if _, err := store.Update(id, func(s *Snapshot) error {
+				s.Plan.Tasks = []PlanTask{{ID: "one", Goal: "first claim", Status: "running", WorkerID: "one"}, {ID: "two", Goal: "second claim", Status: "running", WorkerID: "two"}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			requests := 0
+			a.provider = settlementProviderFunc(func(_ context.Context, request ModelRequest) (ModelResponse, error) {
+				requests++
+				seen := map[string]int{}
+				for _, message := range request.Messages {
+					if message.Role != "tool" {
+						continue
+					}
+					seen[message.ToolCallID]++
+					if message.ToolCallID == calls[0].ID {
+						var result ToolResult
+						if err := json.Unmarshal([]byte(message.Content), &result); err != nil || result.WorkerStatus != "not_started" || result.OutcomeUncertain || result.Error == "" {
+							t.Fatalf("claim conflict lost its unstarted observation: %+v %v", result, err)
+						}
+					}
+				}
+				if seen[calls[0].ID] != 1 || seen[calls[1].ID] != 1 {
+					t.Fatalf("tool batch did not continue exactly once: %+v", seen)
+				}
+				_, err := store.Update(id, func(s *Snapshot) error {
+					if s.Run.Status == StatusFailed || s.Run.Error != "" {
+						t.Fatal("claim conflict failed the coordinator")
+					}
+					s.Run.Status, s.Run.PauseReason = StatusPaused, "fixture complete"
+					return nil
+				})
+				return ModelResponse{Content: "observed conflict and continued"}, err
+			})
+			snap, err := a.Run(piMigrationContext(t), id)
+			if err != nil || requests != 1 || snap.Run.Status != StatusPaused || len(snap.Actions) != 1 || snap.Actions[0].CallID != calls[1].ID || len(pendingToolCalls(&snap)) != 0 {
+				t.Fatalf("conflict escaped tool scope: requests=%d status=%s actions=%+v err=%v", requests, snap.Run.Status, snap.Actions, err)
+			}
+			if _, err := os.Stat(marker); !os.IsNotExist(err) {
+				t.Fatalf("conflicting execution ran: %v", err)
+			}
+			for _, event := range snap.Events {
+				if event.Type == "run_error" {
+					t.Fatal("unstarted tool conflict produced run_error")
+				}
+			}
+			if snap.Plan.Tasks[0].Status != "running" || snap.Plan.Tasks[1].Status != "running" {
+				t.Fatal("conflict changed existing claims")
+			}
+		})
+	}
+}

@@ -185,32 +185,101 @@ func TestExplicitTaskHandoffCarriesCheckpointButNotEvidence(t *testing.T) {
 	}
 }
 
-func TestExplicitHandoffWaitsUntilSourceCheckpointExists(t *testing.T) {
-	a, _ := newTestAgent(t, successProvider{})
-	id := createTestRun(t, a)
-	if _, err := a.SetPlan(id, []PlanTask{{ID: "a", Goal: "a", HandoffTaskIDs: []string{"b"}}, {ID: "b", Goal: "b", Dependencies: []string{"a"}}}); err == nil || !strings.Contains(err.Error(), "cycle") {
-		t.Fatalf("mixed dependency/handoff cycle accepted: %v", err)
-	}
-	if _, err := a.SetPlan(id, []PlanTask{{ID: "source", Goal: "inspect source"}, {ID: "followup", Goal: "continue source", HandoffTaskIDs: []string{"source"}}}); err != nil {
-		t.Fatal(err)
-	}
-	workers, err := a.DispatchFrontier(context.Background(), id)
-	if err != nil || len(workers) != 1 || workers[0].TaskID != "source" {
-		t.Fatalf("handoff receiver dispatched before source checkpoint: workers=%+v err=%v", workers, err)
-	}
-	if _, err = waitAllTestWorkers(a, context.Background(), id, 5); err != nil {
-		t.Fatal(err)
-	}
-	parent, err := a.store.Load(id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	followup, _ := planTask(&parent, "followup")
-	if _, err = a.ClaimTask(id, followup.ID, "direct-claim", 30); err == nil || !strings.Contains(err.Error(), "handoff checkpoints") {
-		t.Fatalf("direct task_claim bypassed missing handoff: %v", err)
-	}
-	if _, err = a.DispatchTask(context.Background(), id, followup.ID); err == nil || !strings.Contains(err.Error(), "handoff checkpoints") {
-		t.Fatalf("direct dispatch accepted a missing source checkpoint: %v", err)
+func TestExplicitHandoffDoesNotRequireSourceCheckpoint(t *testing.T) {
+	for _, entry := range []string{"claim", "dispatch", "frontier"} {
+		t.Run(entry, func(t *testing.T) {
+			a, store := newTestAgent(t, successProvider{})
+			defer a.StopWorkers(context.Background())
+			id := createTestRun(t, a)
+			if _, err := a.SetPlan(id, []PlanTask{{ID: "a", Goal: "a", HandoffTaskIDs: []string{"b"}}, {ID: "b", Goal: "b", Dependencies: []string{"a"}}}); err == nil || !strings.Contains(err.Error(), "cycle") {
+				t.Fatalf("mixed dependency/handoff cycle accepted: %v", err)
+			}
+			if _, err := a.SetPlan(id, []PlanTask{{ID: "source", Goal: "inspect source"}, {ID: "followup", Goal: "continue source", HandoffTaskIDs: []string{"source"}}}); err != nil {
+				t.Fatal(err)
+			}
+			sourceWorker, err := a.DispatchTask(context.Background(), id, "source")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := waitAllTestWorkers(a, context.Background(), id, 5); err != nil {
+				t.Fatal(err)
+			}
+			source, err := store.Load(sourceWorker.RunID)
+			if err != nil || checkpointData(&source) != nil {
+				t.Fatalf("fixture unexpectedly has a checkpoint: %v", err)
+			}
+			var handoffs []WorkerContextHandoff
+			if entry == "claim" {
+				parent, err := a.ClaimTask(id, "followup", "direct-claim", 30)
+				if err != nil {
+					t.Fatalf("missing checkpoint blocked direct claim: %v", err)
+				}
+				task, err := planTask(&parent, "followup")
+				if err != nil || task.Status != "running" || task.WorkerID != "direct-claim" {
+					t.Fatalf("claim changed its owner: %+v %v", task, err)
+				}
+				c, err := a.newWorkerContext(&parent, *task)
+				if err != nil {
+					t.Fatal(err)
+				}
+				handoffs = c.Handoffs
+			} else {
+				var receiver AgentWorker
+				if entry == "dispatch" {
+					receiver, err = a.DispatchTask(context.Background(), id, "followup")
+				} else {
+					var workers []AgentWorker
+					workers, err = a.DispatchFrontier(context.Background(), id)
+					if err == nil && len(workers) != 1 {
+						t.Fatalf("missing checkpoint withheld frontier task: %+v", workers)
+					}
+					if len(workers) == 1 {
+						receiver = workers[0]
+					}
+				}
+				if err != nil {
+					t.Fatalf("missing checkpoint blocked %s: %v", entry, err)
+				}
+				if receiver.TaskID != "followup" {
+					t.Fatalf("wrong receiver identity: %+v", receiver)
+				}
+				if _, err := waitAllTestWorkers(a, context.Background(), id, 5); err != nil {
+					t.Fatal(err)
+				}
+				child, err := store.Load(receiver.RunID)
+				if err != nil || child.WorkerContext == nil || child.WorkerContext.RunID != receiver.RunID || child.WorkerContext.WorkerID != receiver.ID || child.WorkerContext.ParentRunID != id {
+					t.Fatalf("receiver context identity changed: %+v %v", child.WorkerContext, err)
+				}
+				handoffs = child.WorkerContext.Handoffs
+			}
+			if len(handoffs) != 1 || handoffs[0].SourceTaskID != "source" || handoffs[0].SourceRunID != sourceWorker.RunID || handoffs[0].WorkerID != sourceWorker.ID || handoffs[0].Status != "missing" || handoffs[0].Error == "" || handoffs[0].Checkpoint != nil {
+				t.Fatalf("missing checkpoint diagnostic or source identity lost: %+v", handoffs)
+			}
+			if _, err := store.Update(id, func(parent *Snapshot) error {
+				task, err := planTask(parent, "followup")
+				if err != nil {
+					return err
+				}
+				return a.validateHandoffManifestLocked(parent, *task, handoffs)
+			}); err != nil {
+				t.Fatalf("missing checkpoint became manifest admission: %v", err)
+			}
+			wrong := append([]WorkerContextHandoff(nil), handoffs...)
+			wrong[0].WorkerID = "another-source-owner"
+			if _, err := store.Update(id, func(parent *Snapshot) error {
+				task, err := planTask(parent, "followup")
+				if err != nil {
+					return err
+				}
+				return a.validateHandoffManifestLocked(parent, *task, wrong)
+			}); err == nil {
+				t.Fatal("manifest accepted an unrelated source owner")
+			}
+			after, err := store.Load(sourceWorker.RunID)
+			if err != nil || valueHash(after.WorkerSettlement) != valueHash(source.WorkerSettlement) || valueHash(after.Actions) != valueHash(source.Actions) || len(after.Requests) != len(source.Requests) {
+				t.Fatalf("handoff replayed the source or rewrote cleanup: %v", err)
+			}
+		})
 	}
 }
 
@@ -235,17 +304,22 @@ func TestWorkerYieldRejectsRootAndBlankCheckpoints(t *testing.T) {
 }
 
 func TestWorkerYieldRejectsMalformedStructuredCheckpoint(t *testing.T) {
-	a, _ := newTestAgent(t, successProvider{})
+	a, store := newTestAgent(t, successProvider{})
 	parent := createTestRun(t, a)
 	if _, err := a.SetPlan(parent, []PlanTask{{ID: "visit", Goal: "parser fixture"}}); err != nil {
 		t.Fatal(err)
 	}
 	id := registerBudgetChild(t, a, parent, "visit", "parser-worker")
+	before, err := store.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ raw, want string }{
 		{`{"evidence_ids":["missing"]}`, "structured checkpoint requires next_action"},
 		{`{"next_action":"continue","extra":"ignored"}`, `unknown field "extra"`},
 		{`{"next_action":"continue"} {}`, "checkpoint must contain one JSON object"},
-		{`{"next_action":"continue","evidence_ids":["missing"]}`, "not verified in this worker ledger"},
+		{`{"next_action":"continue","evidence_ids":[""]}`, "checkpoint evidence IDs must be nonempty and unique"},
+		{`{"next_action":"continue","evidence_ids":["missing","missing"]}`, "checkpoint evidence IDs must be nonempty and unique"},
 	} {
 		call, _ := json.Marshal(map[string]string{"reason": "yield", "checkpoint": tc.raw})
 		_, err := a.builtin(context.Background(), id, ToolCall{ID: "yield", Name: "worker_yield", Arguments: string(call)})
@@ -253,8 +327,27 @@ func TestWorkerYieldRejectsMalformedStructuredCheckpoint(t *testing.T) {
 			t.Fatalf("structured checkpoint %s: want %q, got %v", tc.raw, tc.want, err)
 		}
 	}
-	call, _ := json.Marshal(map[string]string{"reason": "yield", "checkpoint": `{"next_action":"continue"}`})
+	blank, _ := json.Marshal(map[string]string{"reason": " ", "checkpoint": `{"next_action":"continue"}`})
+	if _, err := a.builtin(context.Background(), id, ToolCall{ID: "yield-blank", Name: "worker_yield", Arguments: string(blank)}); err == nil {
+		t.Fatal("blank yield reason accepted")
+	}
+	afterInvalid, err := store.Load(id)
+	if err != nil || valueHash(afterInvalid) != valueHash(before) {
+		t.Fatalf("invalid structured yield changed its worker: %v", err)
+	}
+	call, _ := json.Marshal(map[string]string{"reason": "yield", "checkpoint": `{"next_action":"continue","evidence_ids":["missing"]}`})
+	if _, err := a.builtin(context.Background(), parent, ToolCall{ID: "yield-root", Name: "worker_yield", Arguments: string(call)}); err == nil {
+		t.Fatal("root acquired a child yield identity")
+	}
 	if _, err := a.builtin(context.Background(), id, ToolCall{ID: "yield-valid", Name: "worker_yield", Arguments: string(call)}); err != nil {
-		t.Fatalf("valid structured checkpoint rejected: %v", err)
+		t.Fatalf("unverified checkpoint evidence became admission: %v", err)
+	}
+	child, err := store.Load(id)
+	if err != nil || child.Run.Status != StatusPaused || !strings.HasPrefix(child.Run.PauseReason, "worker_yield:") || child.WorkerCheckpoint == nil || child.WorkerCheckpoint.NextAction != "continue" || len(child.WorkerCheckpoint.EvidenceIDs) != 1 || child.WorkerCheckpoint.EvidenceIDs[0] != "missing" || len(child.Actions) != 0 || len(child.Evidence) != 0 || child.Result.Status == "success" {
+		t.Fatalf("yield fabricated execution or discarded the checkpoint: run=%+v checkpoint=%+v err=%v", child.Run, child.WorkerCheckpoint, err)
+	}
+	ref := projectCheckpoint(&child, "visit", "parser-worker", "")
+	if ref.Checkpoint == nil || ref.Status != "missing" || ref.Error == "" || len(ref.Evidence) != 1 || ref.Evidence[0].ID != "missing" || ref.Evidence[0].SourceRunID != id || ref.Evidence[0].Status != "missing" {
+		t.Fatalf("unverified handoff lost body or source diagnostics: %+v", ref)
 	}
 }

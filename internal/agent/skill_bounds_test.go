@@ -34,10 +34,11 @@ func TestSkillBoundedReadAndRevisionIdentity(t *testing.T) {
 	}
 	write([]byte("new revision"))
 	args, _ := json.Marshal(map[string]string{"name": "bounded", "expected_sha256": doc.SHA256})
-	if _, err := a.builtin(context.Background(), "", ToolCall{Name: "read_skill", Arguments: string(args)}); err == nil || !strings.Contains(err.Error(), "revision mismatch") {
-		t.Fatalf("stale pin accepted: %v", err)
+	value, err = a.builtin(context.Background(), "", ToolCall{Name: "read_skill", Arguments: string(args)})
+	if err != nil || value.(SkillRead).Body != "new revision" {
+		t.Fatalf("legacy hash blocked the current skill: %+v %v", value, err)
 	}
-	current, err := a.readModelSkillDocument("bounded", "")
+	current, err := a.readModelSkillDocument("bounded")
 	if err != nil || current.Body != "new revision" || current.SHA256 == doc.SHA256 {
 		t.Fatalf("revision not refreshed: %+v %v", current, err)
 	}
@@ -62,7 +63,7 @@ func TestSkillBoundedReadAndRevisionIdentity(t *testing.T) {
 			if body, err := a.ReadSkill("bounded"); err == nil || body != "" || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("management boundary: %d %v", len(body), err)
 			}
-			if _, err := a.readModelSkillDocument("bounded", ""); err == nil || !strings.Contains(err.Error(), tc.want) {
+			if _, err := a.readModelSkillDocument("bounded"); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("model boundary: %v", err)
 			}
 			after, err := os.ReadDir(filepath.Join(store.root, "artifacts"))
@@ -76,7 +77,7 @@ func TestSkillBoundedReadAndRevisionIdentity(t *testing.T) {
 		t.Fatalf("exact boundary: %d %v", len(body), err)
 	}
 	a.skills[0].Disabled = true
-	if _, err := a.readModelSkillDocument("bounded", ""); err == nil {
+	if _, err := a.readModelSkillDocument("bounded"); err == nil {
 		t.Fatal("disabled model read accepted")
 	}
 	if _, err := a.ReadSkill("bounded"); err != nil {

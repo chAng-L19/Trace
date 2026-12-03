@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -413,6 +414,7 @@ func TestWorkerResumeUncertainReturnsObservationWithoutReplay(t *testing.T) {
 	// This is the same persisted boundary written after a lost MCP reply:
 	// execution intent exists, its pending call has no settled tool result.
 	_, err := store.Update(w.RunID, func(s *Snapshot) error {
+		s.ReportDelivery = &ReportDeliveryState{Pending: true, Error: "historical report diagnostic"}
 		s.Actions = append(s.Actions, Action{RequestID: currentRequestID(s), CallID: "uncertain", Name: "external", Adapter: "mcp", Arguments: `{}`, Status: "uncertain"})
 		s.Run.Status, s.Run.PauseReason = StatusPaused, "parent_pause"
 		return nil
@@ -446,6 +448,9 @@ func TestWorkerResumeUncertainReturnsObservationWithoutReplay(t *testing.T) {
 	}
 	child, _ = store.Load(w.RunID)
 	parent, _ := store.Load(id)
+	if child.ReportDelivery == nil || child.ReportDelivery.Pending || child.ReportDelivery.Error != "historical report diagnostic" {
+		t.Fatal("legacy report wait was not retired independently of uncertain execution")
+	}
 	if len(child.Actions) != 1 || child.Actions[0].Status != "uncertain" || parent.Plan.Tasks[0].Status != "completed" || len(child.Evidence) != 1 || child.Evidence[0].Type != "runtime_observation" {
 		t.Fatalf("runtime observation settlement failed: %+v %+v", child.Actions, parent.Plan)
 	}
@@ -510,5 +515,87 @@ func TestWorkerInputRequestContinuesWithoutOperator(t *testing.T) {
 	}
 	if s.Actions[0].Result == nil || !strings.Contains(s.Actions[0].Result.Stdout, "input_unavailable") {
 		t.Fatal("model did not receive missing-input observation")
+	}
+}
+
+func TestWorkerResumeRetiresLegacyReportWait(t *testing.T) {
+	for _, scenario := range []string{"report_pause", "completed", "parent_pause", "child_input", "worker_input"} {
+		t.Run(scenario, func(t *testing.T) {
+			a, store, id, w := settlementFixture(t)
+			if err := settlementOperation(t, a, store, id, w, func(s *Snapshot) { s.Run.Status = StatusCompleted }); err != nil {
+				t.Fatal(err)
+			}
+			before, err := store.Update(w.RunID, func(s *Snapshot) error {
+				s.WorkerContext = &WorkerContext{WorkerID: w.ID, RunID: w.RunID, ParentRunID: id, TaskID: w.TaskID, Goal: s.Run.Goal}
+				s.ReportDelivery = &ReportDeliveryState{Pending: true, Error: "missing English and saved files", Remaining: map[string]int{"en": 1, "files": 2}}
+				if scenario == "report_pause" {
+					s.Run.Status, s.Run.PauseReason = StatusPaused, "report_translation_missing"
+				} else if scenario == "parent_pause" {
+					s.Run.Status, s.Run.PauseReason = StatusPaused, "parent_pause"
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "child_input" {
+				if _, err := a.QueueMessage(w.RunID, "follow_up", "continue actual work"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "worker_input" {
+				if _, err := a.SendWorkerMessage(id, "parent", w.ID, "continue actual work"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var calls atomic.Int32
+			a.provider = settlementProviderFunc(func(ctx context.Context, request ModelRequest) (ModelResponse, error) {
+				if reportResumeOnly(ctx) || request.Purpose == "report_delivery" || len(request.Tools) == 0 {
+					t.Error("legacy report wait restricted the normal model/tool loop")
+				}
+				if calls.Add(1) == 1 {
+					return ModelResponse{ToolCalls: []ToolCall{{ID: "resume-read", Name: "read", Arguments: `{"path":"missing-retired-report-fixture"}`}}}, nil
+				}
+				return ModelResponse{Content: `{"trace_result":{"status":"incomplete","summary":"fixture file is missing"}}`}, nil
+			})
+			t.Cleanup(func() {
+				if err := a.StopWorkers(context.Background()); err != nil {
+					t.Error(err)
+				}
+				if err := a.CloseMCP(); err != nil {
+					t.Error(err)
+				}
+			})
+			resumed, err := a.ResumeWorker(context.Background(), id, w.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, err := waitAllTestWorkers(a, context.Background(), id, 5)
+			if err != nil {
+				t.Fatal(err)
+			}
+			child, err := store.Load(w.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if child.ReportDelivery == nil || child.ReportDelivery.Pending || child.ReportDelivery.Error != before.ReportDelivery.Error || valueHash(child.ReportDelivery.Remaining) != valueHash(before.ReportDelivery.Remaining) {
+				t.Fatalf("legacy scheduling state or diagnostics changed: %+v", child.ReportDelivery)
+			}
+			if child.Run.Status != StatusCompleted || child.Result.Status != "incomplete" || !taskDone(parent.Plan.Tasks[0]) {
+				t.Fatalf("execution completion was coupled to report/business validation: %+v %+v %+v", child.Run, child.Result, parent.Plan)
+			}
+			wantCalls, wantVisit := int32(0), w.Visit
+			if scenario == "parent_pause" || scenario == "child_input" || scenario == "worker_input" {
+				wantCalls, wantVisit = 2, w.Visit+1
+				if len(child.Actions) != 1 || child.Actions[0].CallID != "resume-read" {
+					t.Fatalf("normal tool execution was skipped or replayed: %+v", child.Actions)
+				}
+			} else if len(child.Requests) != len(before.Requests) || len(child.Reports) != len(before.Reports) {
+				t.Fatal("completed worker restarted a model/report turn")
+			}
+			if calls.Load() != wantCalls || resumed.Visit != wantVisit || len(parent.Workers) != 1 || parent.Workers[0].RunID != w.RunID {
+				t.Fatalf("resume changed execution identity or visit: calls=%d worker=%+v", calls.Load(), resumed)
+			}
+		})
 	}
 }

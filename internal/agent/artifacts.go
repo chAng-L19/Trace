@@ -150,16 +150,6 @@ func (s *Store) PutArtifactReader(kind string, reader io.Reader) (ArtifactRef, e
 		return ref, err
 	}
 	ref = ArtifactRef{Hash: hex.EncodeToString(digest.Sum(nil)), Kind: kind, Bytes: n}
-	if kind == "search_response" {
-		// Publish the durable access marker before the raw bytes. Upstream
-		// receipts may contain account data even without a known secret echo.
-		if err = os.WriteFile(filepath.Join(dir, ref.Hash+".audit-only"), nil, 0600); err != nil {
-			return ref, err
-		}
-		if err = syncStoreDirectory(dir); err != nil {
-			return ref, err
-		}
-	}
 	path := filepath.Join(dir, ref.Hash)
 	if err = os.Rename(f.Name(), path); err != nil {
 		existing, e := s.OpenArtifact(ref.Hash)
@@ -169,23 +159,6 @@ func (s *Store) PutArtifactReader(kind string, reader io.Reader) (ArtifactRef, e
 		existing.Close()
 	}
 	return ref, nil
-}
-
-// The marker is monotonic across configuration changes, copies and restarts.
-// It is CAS access metadata, not evidence; audit downloads keep using raw CAS.
-func (s *Store) checkModelArtifactRead(hash string) error {
-	decoded, err := hex.DecodeString(hash)
-	if err != nil || len(decoded) != 32 {
-		return fmt.Errorf("invalid artifact hash")
-	}
-	_, err = os.Stat(filepath.Join(s.root, "artifacts", hash+".audit-only"))
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return fmt.Errorf("raw search receipt is audit-only; use the normalized source_search items and status")
 }
 
 type artifactStamp struct {

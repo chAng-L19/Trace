@@ -36,7 +36,7 @@ func checkpointSourceFixture(t *testing.T) (*Agent, *Store, string, string, *dis
 	return a, store, parent, source, p
 }
 
-func TestWorkerCheckpointLegacyEvidencePinRejectsVerifiedReplacement(t *testing.T) {
+func TestWorkerCheckpointLegacyEvidencePinPreservesChangedBody(t *testing.T) {
 	_, store, id := contextFixture(t, "original-checkpoint-output")
 	source, err := store.Load(id)
 	if err != nil {
@@ -83,8 +83,8 @@ func TestWorkerCheckpointLegacyEvidencePinRejectsVerifiedReplacement(t *testing.
 		t.Fatalf("fresh legacy projection positive control failed: %+v", fresh)
 	}
 	checked := reprojectCheckpoint(&source, pinned)
-	if checked.Status != "changed" || checked.Checkpoint != nil || len(checked.Evidence) != 0 || workerContextHash(pinned) != pinnedHash {
-		t.Fatalf("legacy dispatch pin drifted or leaked replacement: %+v", checked)
+	if checked.Status != "changed" || checked.Checkpoint == nil || len(checked.Evidence) != 1 || checked.Evidence[0].Output != "replacement-checkpoint-output" || workerContextHash(pinned) != pinnedHash {
+		t.Fatalf("changed handoff body or original dispatch pin lost: %+v", checked)
 	}
 }
 
@@ -116,10 +116,27 @@ func TestWorkerCheckpointRegistrationRechecksFixedManifest(t *testing.T) {
 				}
 			}
 			store.mu.Unlock()
-			_, err := a.DispatchTask(context.Background(), parent, "receiver")
+			w, err := a.DispatchTask(context.Background(), parent, "receiver")
 			store.mu.Lock()
 			store.beforePersist = nil
 			store.mu.Unlock()
+			if mutation == "checkpoint" {
+				if err != nil || w.RunID != childID {
+					t.Fatalf("checkpoint change blocked registration: %+v %v", w, err)
+				}
+				if _, err := waitAllTestWorkers(a, context.Background(), parent, 5); err != nil {
+					t.Fatal(err)
+				}
+				child, err := store.Load(childID)
+				if err != nil || len(child.Requests) != 1 {
+					t.Fatalf("receiver did not execute once: %+v %v", child.Run, err)
+				}
+				c := contextFromRequest(t, child.Requests[0])
+				if len(c.Handoffs) != 1 || c.Handoffs[0].Status != "changed" || c.Handoffs[0].Checkpoint == nil || c.Handoffs[0].Checkpoint.NextAction != "new source checkpoint after manifest" {
+					t.Fatalf("changed checkpoint was hidden: %+v", c.Handoffs)
+				}
+				return
+			}
 			var notReady *HandoffNotReadyError
 			rejected := errors.As(err, &notReady)
 			if mutation == "ancestry" {
@@ -134,12 +151,8 @@ func TestWorkerCheckpointRegistrationRechecksFixedManifest(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			wantStatus := "failed"
-			if mutation == "checkpoint" {
-				wantStatus = "pending"
-			}
 			task, err := planTask(&snap, "receiver")
-			if err != nil || task.Status != wantStatus || task.WorkerID != "" || task.ChildRunID != "" || !task.LeaseUntil.IsZero() || len(snap.Workers) != 1 || occupiedWorkerSlots(&snap) != 0 {
+			if err != nil || task.Status != "failed" || task.WorkerID != "" || task.ChildRunID != "" || !task.LeaseUntil.IsZero() || len(snap.Workers) != 1 || occupiedWorkerSlots(&snap) != 0 {
 				t.Fatalf("rejected dispatch remained registered or claimed: %+v %v", task, err)
 			}
 			inFrontier := false
@@ -148,8 +161,8 @@ func TestWorkerCheckpointRegistrationRechecksFixedManifest(t *testing.T) {
 					inFrontier = true
 				}
 			}
-			if inFrontier != (mutation == "checkpoint") {
-				t.Fatal("temporary handoff wait and invalid ancestry were not distinguished")
+			if inFrontier {
+				t.Fatal("invalid ancestry returned to the frontier")
 			}
 			for _, event := range snap.Events {
 				if event.Type == "worker_started" {
@@ -164,7 +177,7 @@ func TestWorkerCheckpointRegistrationRechecksFixedManifest(t *testing.T) {
 	}
 }
 
-func TestWorkerCheckpointRetryRechecksHandoffDespiteStartedContract(t *testing.T) {
+func TestWorkerCheckpointRetryDoesNotRequireCheckpoint(t *testing.T) {
 	a, store, parent, source, p := checkpointSourceFixture(t)
 	if _, err := a.ClaimTask(parent, "receiver", "failed-claim", 30); err != nil {
 		t.Fatal(err)
@@ -180,7 +193,6 @@ func TestWorkerCheckpointRetryRechecksHandoffDespiteStartedContract(t *testing.T
 	if err != nil || !task.Started || task.Status != "pending" || !taskStarted(&retried, *task) {
 		t.Fatalf("retry fixture lost the started immutable contract: %+v %v", task, err)
 	}
-	before := workerContextHash(task)
 	if _, err := store.Update(source, func(s *Snapshot) error {
 		s.WorkerCheckpoint = nil
 		events := s.Events[:0]
@@ -194,18 +206,20 @@ func TestWorkerCheckpointRetryRechecksHandoffDespiteStartedContract(t *testing.T
 	}); err != nil {
 		t.Fatal(err)
 	}
-	_, err = a.ClaimTask(parent, "receiver", "retry-claim", 30)
-	var notReady *HandoffNotReadyError
-	if !errors.As(err, &notReady) {
-		t.Fatalf("retried direct claim bypassed handoff prerequisite: %v", err)
-	}
-	after, err := store.Load(parent)
+	claimed, err := a.ClaimTask(parent, "receiver", "retry-claim", 30)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("missing checkpoint blocked retry: %v", err)
 	}
-	task, err = planTask(&after, "receiver")
-	if err != nil || workerContextHash(task) != before || p.calls.Load() != 0 {
-		t.Fatalf("rejected retry changed task or invoked model: %+v %v", task, err)
+	task, err = planTask(&claimed, "receiver")
+	if err != nil || task.Status != "running" || task.WorkerID != "retry-claim" || p.calls.Load() != 0 {
+		t.Fatalf("claim changed identity or invoked model: %+v %v", task, err)
+	}
+	c, err := a.newWorkerContext(&claimed, *task)
+	if err != nil || len(c.Handoffs) != 1 || c.Handoffs[0].Status != "missing" {
+		t.Fatalf("missing checkpoint diagnostic lost: %+v %v", c, err)
+	}
+	if err := a.validateHandoffManifestLocked(&claimed, *task, c.Handoffs); err != nil {
+		t.Fatalf("missing checkpoint blocked manifest: %v", err)
 	}
 }
 
@@ -282,5 +296,52 @@ func TestWorkerCheckpointCorruptSourceIsNotNotReady(t *testing.T) {
 				t.Fatalf("corrupt source swallowed as ordinary handoff wait: %v", err)
 			}
 		})
+	}
+}
+
+func TestWorkerCheckpointSavesUnverifiedAndMissingSourceDiagnostics(t *testing.T) {
+	for _, status := range []string{"uncertain", "missing"} {
+		t.Run(status, func(t *testing.T) {
+			source := Snapshot{Run: Run{ID: "source"}}
+			if status == "uncertain" {
+				source.Evidence = []Evidence{{ID: "source-evidence", Content: `{"stdout":"usable source observation"}`, ContentHash: "diagnostic-hash"}}
+			}
+			checkpoint := &WorkerCheckpoint{WorkerHandoff: WorkerHandoff{NextAction: "continue with saved context", Progress: "partial observation", EvidenceIDs: []string{"source-evidence"}}, Reason: "yield", Summary: "retain observations"}
+			if err := validateCheckpoint(&source, checkpoint); err != nil {
+				t.Fatalf("source verification blocked checkpoint storage: %v", err)
+			}
+			source.WorkerCheckpoint = checkpoint
+			projected := projectCheckpoint(&source, "source-task", "source-worker", "")
+			if projected.Checkpoint == nil || projected.Checkpoint.Progress != checkpoint.Progress || len(projected.Evidence) != 1 || projected.Error == "" || projected.Evidence[0].Status == "source_verified" {
+				t.Fatalf("checkpoint body or honest source diagnostic missing: %+v", projected)
+			}
+			if status == "uncertain" && projected.Evidence[0].Output != "usable source observation" {
+				t.Fatalf("usable unverified body discarded: %+v", projected.Evidence)
+			}
+		})
+	}
+}
+
+func TestWorkerCheckpointUndispatchedSourceDoesNotBlockAdmission(t *testing.T) {
+	a, _ := newTestAgent(t, successProvider{})
+	id := createTestRun(t, a)
+	parent, err := a.SetPlan(id, []PlanTask{{ID: "source", Goal: "future source"}, {ID: "receiver", Goal: "proceed with available context", HandoffTaskIDs: []string{"source"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := planTask(&parent, "receiver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing, err := a.taskHandoffPrerequisitesLocked(&parent, *task)
+	if err != nil || len(missing) != 0 {
+		t.Fatalf("undispatched source became a prerequisite: %v %v", missing, err)
+	}
+	manifest, err := a.newWorkerContext(&parent, *task)
+	if err != nil || len(manifest.Handoffs) != 1 || manifest.Handoffs[0].SourceRunID != "" {
+		t.Fatalf("missing source identity diagnostic lost: %+v %v", manifest, err)
+	}
+	if err := a.validateHandoffManifestLocked(&parent, *task, manifest.Handoffs); err != nil {
+		t.Fatalf("undispatched source blocked registration: %v", err)
 	}
 }

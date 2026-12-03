@@ -13,19 +13,18 @@ type FileEdit struct {
 }
 
 type FileRequest struct {
-	StartLine    int        `json:"start_line,omitempty"`
-	LineCount    int        `json:"line_count,omitempty"`
-	Edits        []FileEdit `json:"edits,omitempty"`
-	Path         string     `json:"path"`
-	Content      string     `json:"content"`
-	OldText      string     `json:"old_text"`
-	NewText      string     `json:"new_text"`
-	ExpectedHash string     `json:"expected_hash,omitempty"`
-	Offset       int        `json:"offset,omitempty"`
-	Limit        int        `json:"limit,omitempty"`
+	StartLine int        `json:"start_line,omitempty"`
+	LineCount int        `json:"line_count,omitempty"`
+	Edits     []FileEdit `json:"edits,omitempty"`
+	Path      string     `json:"path"`
+	Content   string     `json:"content"`
+	OldText   string     `json:"old_text"`
+	NewText   string     `json:"new_text"`
+	Offset    int        `json:"offset,omitempty"`
+	Limit     int        `json:"limit,omitempty"`
 }
 
-func fileOperation(name string, r FileRequest, checkRead ...func(string) error) (any, error) {
+func fileOperation(name string, r FileRequest) (any, error) {
 	if r.Path == "" {
 		return nil, fmt.Errorf("path is required")
 	}
@@ -34,7 +33,7 @@ func fileOperation(name string, r FileRequest, checkRead ...func(string) error) 
 		return nil, err
 	}
 	if name == "read" {
-		return readFilePage(path, r, checkRead)
+		return readFilePage(path, r)
 	}
 	path, unlock, err := lockFileMutation(path)
 	if err != nil {
@@ -45,23 +44,10 @@ func fileOperation(name string, r FileRequest, checkRead ...func(string) error) 
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return nil, readErr
 	}
-	if r.ExpectedHash != "" && (readErr != nil || promptHash(string(data)) != r.ExpectedHash) {
-		return nil, fmt.Errorf("file changed: expected hash mismatch")
-	}
 	content := r.Content
 	if name == "edit" {
 		if readErr != nil {
 			return nil, readErr
-		}
-		// Edits return a diff containing old bytes. Apply the same audit-only
-		// gate as read before constructing that diff.
-		if len(checkRead) > 0 {
-			hash := promptHash(string(data))
-			for _, check := range checkRead {
-				if err := check(hash); err != nil {
-					return nil, err
-				}
-			}
 		}
 		edits := r.Edits
 		if len(edits) == 0 {

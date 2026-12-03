@@ -60,9 +60,6 @@ func (a *Agent) runToolDefinitions(run Run, definitions []ToolDefinition) []Tool
 	for _, d := range definitions {
 		tool, _ := a.registry.Lookup(d.Function.Name)
 		if a.registry.permitsRunTool(run, d.Function.Name, tool.Adapter) {
-			if run.Responsibility == ResponsibilityCoordinator && (d.Function.Name == "write" || d.Function.Name == "edit" || d.Function.Name == "read_skill") && (run.ToolSelection == nil || !hasString(run.ToolSelection.IDs, d.Function.Name)) {
-				continue
-			}
 			out = append(out, d)
 		}
 	}

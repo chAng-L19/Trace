@@ -199,51 +199,103 @@ func TestTreeWorkerCapacityDispositionReleasesOnlySettledIdentity(t *testing.T) 
 
 func TestTreeWorkerCapacitySourceRevocationRetainsCompletedWorkerSlot(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
-		t.Run(backend, func(t *testing.T) {
-			a, store := treeCapacityAgent(t, backend, taskContractProvider{})
-			defer a.CloseMCP()
-			root := createTestRun(t, a)
-			if _, err := a.SetPlan(root, []PlanTask{{ID: "first", Goal: "source proof", Requirements: []VerificationRequirement{taskRequirement("first-proof")}}, {ID: "next", Goal: "independent next work"}}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := a.SetPlanCapacity(root, 1); err != nil {
-				t.Fatal(err)
-			}
-			w, err := a.DispatchTask(context.Background(), root, "first")
-			if err != nil {
-				t.Fatal(err)
-			}
-			parent, err := waitAllTestWorkers(a, context.Background(), root, 10)
-			if err != nil || parent.Plan.Tasks[0].Status != "verified" || parent.Workers[0].Status != "completed" {
-				t.Fatalf("source fixture: %+v %v", parent.Plan, err)
-			}
-			state, err := a.WorkerCapacity(root)
-			if err != nil || state.Active != 0 {
-				t.Fatalf("valid source held slot: %+v %v", state, err)
-			}
-			if _, err := store.Update(w.RunID, func(s *Snapshot) error { s.Evidence[0].Content += "changed-source"; return nil }); err != nil {
-				t.Fatal(err)
-			}
-			a, store = reopenCapacityAgent(t, store)
-			parent, err = store.Load(root)
-			if err != nil || parent.Plan.Tasks[0].Status != "uncertain" || parent.Workers[0].Status != "completed" {
-				t.Fatalf("source not revoked: %+v %v", parent.Plan, err)
-			}
-			state, err = a.WorkerCapacity(root)
-			if err != nil || state.Active != 1 {
-				t.Fatalf("revoked source lost reservation: %+v %v", state, err)
-			}
-			if _, err := a.ClaimTask(root, "next", "overflow", 30); !errors.Is(err, errWorkerCapacity) {
-				t.Fatalf("revoked source lent slot: %v", err)
-			}
-			if _, err := a.DisposeTask(root, "first", "abandoned", "source proof revoked; original effects inspected", ""); err != nil {
-				t.Fatal(err)
-			}
-			state, err = a.WorkerCapacity(root)
-			if err != nil || state.Active != 0 {
-				t.Fatalf("inspected revoked source leaked slot: %+v %v", state, err)
-			}
-		})
+		for _, mutation := range []string{"business_source_changed", "source_deleted", "cleanup_unknown"} {
+			t.Run(backend+"/"+mutation, func(t *testing.T) {
+				a, store := treeCapacityAgent(t, backend, taskContractProvider{})
+				defer a.CloseMCP()
+				root := createTestRun(t, a)
+				if _, err := a.SetPlan(root, []PlanTask{{ID: "first", Goal: "source proof", Requirements: []VerificationRequirement{taskRequirement("first-proof")}}, {ID: "next", Goal: "independent next work"}}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.SetPlanCapacity(root, 1); err != nil {
+					t.Fatal(err)
+				}
+				w, err := a.DispatchTask(context.Background(), root, "first")
+				if err != nil {
+					t.Fatal(err)
+				}
+				parent, err := waitAllTestWorkers(a, context.Background(), root, 10)
+				if err != nil || parent.Plan.Tasks[0].Status != "verified" || parent.Workers[0].Status != "completed" {
+					t.Fatalf("source fixture: %+v %v", parent.Plan, err)
+				}
+				state, err := a.WorkerCapacity(root)
+				if err != nil || state.Active != 0 {
+					t.Fatalf("valid source held slot: %+v %v", state, err)
+				}
+				before, err := store.Load(w.RunID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if mutation == "cleanup_unknown" {
+					_, err = store.Update(root, func(s *Snapshot) error {
+						s.Workers[0].CleanupStatus = "unknown"
+						return nil
+					})
+				} else {
+					_, err = store.Update(w.RunID, func(s *Snapshot) error {
+						if mutation == "source_deleted" {
+							s.Run.Deleted = true
+						} else {
+							s.Evidence[0].Content += "changed-source"
+						}
+						return nil
+					})
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				a, store = reopenCapacityAgent(t, store)
+				parent, err = store.Load(root)
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, active := "uncertain", 1
+				if mutation == "business_source_changed" {
+					want, active = "completed", 0
+				}
+				if parent.Plan.Tasks[0].Status != want || parent.Workers[0].Status != "completed" || taskSatisfiedForRoot(&parent, parent.Plan.Tasks[0]) || parent.Result.Status == "success" {
+					t.Fatalf("source diagnostic changed settlement or retained business success: plan=%+v worker=%+v result=%+v", parent.Plan, parent.Workers[0], parent.Result)
+				}
+				state, err = a.WorkerCapacity(root)
+				if err != nil || state.Active != active {
+					t.Fatalf("source/cleanup reservation: %+v want active=%d error=%v", state, active, err)
+				}
+				child, err := store.Load(w.RunID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(child.Requests) != len(before.Requests) || len(child.Actions) != len(before.Actions) {
+					t.Fatal("source revalidation replayed child execution")
+				}
+				if mutation == "business_source_changed" {
+					if child.Run.Status != StatusCompleted || child.Result.Status != "incomplete" || workerUnsettled(&parent, parent.Workers[0]) {
+						t.Fatalf("proof invalidation reopened settled execution: run=%s result=%+v", child.Run.Status, child.Result)
+					}
+					if _, valid := verifiedOutput(&child, child.Evidence[0].ID); valid {
+						t.Fatal("changed source remained valid proof")
+					}
+					if _, err := a.ClaimTask(root, "next", "next-worker", 30); err != nil {
+						t.Fatalf("business diagnostic held a settled worker slot: %v", err)
+					}
+					return
+				}
+				if _, err := a.ClaimTask(root, "next", "overflow", 30); !errors.Is(err, errWorkerCapacity) {
+					t.Fatalf("unresolved source or cleanup lent its slot: %v", err)
+				}
+				if mutation == "cleanup_unknown" {
+					if !workerUnsettled(&parent, parent.Workers[0]) {
+						t.Fatal("unknown cleanup became settled")
+					}
+					if _, err := a.DisposeTask(root, "first", "abandoned", "cleanup is still unknown", ""); err == nil {
+						t.Fatal("disposition bypassed unknown cleanup")
+					}
+				}
+				state, err = a.WorkerCapacity(root)
+				if err != nil || state.Active != 1 {
+					t.Fatalf("rejected admission released unresolved reservation: %+v %v", state, err)
+				}
+			})
+		}
 	}
 }
 

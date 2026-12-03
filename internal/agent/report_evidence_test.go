@@ -179,7 +179,7 @@ func TestReportEvidenceAnswerMetadataPreservesOldContract(t *testing.T) {
 	if err != nil || legacy.Title != "" || legacy.Summary != "" || strings.Contains(string(encoded), `"title"`) || strings.Contains(string(encoded), `"summary"`) {
 		t.Fatalf("legacy answer shape changed: %s %v", encoded, err)
 	}
-	_, store, snap, _ := catalogFixture(t)
+	_, store, snap, ref := catalogFixture(t)
 	original := snap.Evidence[0]
 	setAnswer := func(value string) Snapshot {
 		t.Helper()
@@ -214,8 +214,15 @@ func TestReportEvidenceAnswerMetadataPreservesOldContract(t *testing.T) {
 		t.Fatalf("report dropped raw answer or title: %s %v", report, err)
 	}
 	updated = setAnswer("not-in-execution-output")
-	if updated.Result.Status == "success" || updated.Result.Answers[0].Verified || updated.Evidence[0] != original {
-		t.Fatal("Chinese presentation metadata substituted for the actual answer predicate")
+	if updated.Run.Status != StatusCompleted || updated.Result.Status != "success" || updated.Result.Answers[0].Verified || updated.Result.Answers[0].Value != "not-in-execution-output" || updated.Evidence[0] != original {
+		t.Fatalf("presentation metadata changed the retained claim or verified an unobserved answer: %+v", updated.Result)
+	}
+	if err := os.WriteFile(filepath.Join(store.root, "artifacts", ref.Hash), []byte("tampered source bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	updated, err = store.Load(snap.Run.ID)
+	if err != nil || updated.Run.Status != StatusCompleted || updated.Run.PauseReason != "" || updated.Result.Status != "incomplete" || updated.Result.Answers[0].Verified || updated.Evidence[0].Verification != "invalid" || updated.Evidence[0].Content != original.Content || reportDeliveryPending(&updated) {
+		t.Fatalf("presentation metadata hid a revoked CAS source or paused execution: run=%+v result=%+v err=%v", updated.Run, updated.Result, err)
 	}
 }
 

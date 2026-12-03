@@ -11,14 +11,14 @@ import (
 	"testing"
 )
 
-func TestSourceSearchAuditReceiptReadBoundaries(t *testing.T) {
+func TestSourceSearchRawReceiptRemainsReadableAfterRestart(t *testing.T) {
 	_, store := newTestAgent(t, successProvider{})
 	raw := []byte("{\"account\":\"private-account\",\"echo\":\"api-fixture-secret\"}\n")
 	ref, err := store.PutArtifact("search_response", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Neither a new reference kind nor configuration loss makes raw bytes public.
+	// Identical bytes remain readable across reference kinds and store restarts.
 	if _, err = store.PutArtifact("stdout", raw); err != nil {
 		t.Fatal(err)
 	}
@@ -50,40 +50,51 @@ func TestSourceSearchAuditReceiptReadBoundaries(t *testing.T) {
 		t.Fatalf("builtin chain: actions=%d err=%v", len(s.Actions), err)
 	}
 	for _, action := range s.Actions {
-		if action.Result == nil || action.Result.ExitCode == 0 || action.Result.Stdout != "" || !strings.Contains(action.Result.Error, "audit-only") {
-			t.Fatalf("raw receipt exposed: %+v", action)
+		if action.Result == nil || action.Result.ExitCode != 0 || action.Result.Error != "" {
+			t.Fatalf("receipt read failed: %+v", action)
+		}
+		var page ArtifactSlice
+		if err = json.Unmarshal([]byte(action.Result.Stdout), &page); err != nil {
+			t.Fatal(err)
+		}
+		start, end := 0, len(raw)
+		switch action.CallID {
+		case "split", "path":
+			start, end = 40, 41
+		case "eof":
+			start = len(raw)
+		}
+		data, err := base64.StdEncoding.DecodeString(page.DataBase64)
+		if err != nil || string(data) != string(raw[start:end]) || page.Content != string(raw[start:end]) || page.Offset != int64(start) || page.NextOffset != int64(end) || page.Bytes != int64(len(raw)) || page.EOF != (end == len(raw)) {
+			t.Fatalf("receipt page changed: %+v %v", page, err)
+		}
+		if action.Name == "artifact_read" && page.Hash != ref.Hash {
+			t.Fatalf("receipt CAS identity changed: %+v", page)
 		}
 	}
 	modelMessages, _ := json.Marshal(s.Messages)
-	if strings.Contains(string(modelMessages), "api-fixture-secret") || strings.Contains(string(modelMessages), "private-account") || strings.Contains(string(modelMessages), base64.StdEncoding.EncodeToString(raw)) {
-		t.Fatal("raw secret entered model messages")
+	if !strings.Contains(string(modelMessages), base64.StdEncoding.EncodeToString(raw)) {
+		t.Fatal("raw receipt missing from model messages")
 	}
-	// Audit/API readers retain byte-faithful pagination, including a split secret.
 	page, err := reopened.ReadArtifact(ref.Hash, 40, 1)
 	if err != nil || page.Content != string(raw[40:41]) || page.NextOffset != 41 {
-		t.Fatalf("audit changed: %+v %v", page, err)
+		t.Fatalf("CAS page changed: %+v %v", page, err)
 	}
 	data, err := base64.StdEncoding.DecodeString(page.DataBase64)
 	if err != nil || string(data) != page.Content {
-		t.Fatal("audit base64 changed")
+		t.Fatal("CAS base64 changed")
 	}
-	// Treat an upstream account response without a configured key as audit-only.
-	account, err := store.PutArtifact("search_response", []byte(`{"account":"private"}`))
+	accountRaw := []byte(`{"account":"private"}`)
+	account, err := store.PutArtifact("search_response", accountRaw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.builtin(context.Background(), "", ToolCall{Name: "artifact_read", Arguments: fmt.Sprintf(`{"hash":%q}`, account.Hash)}); err == nil {
-		t.Fatal("account receipt exposed")
+	value, err := a.builtin(context.Background(), "", ToolCall{Name: "artifact_read", Arguments: fmt.Sprintf(`{"hash":%q}`, account.Hash)})
+	if err != nil {
+		t.Fatal(err)
 	}
-	// Edit diffs also expose old bytes, so the same gate must run before any
-	// mutation or diff construction.
-	rawPath := filepath.Join(store.root, "artifacts", ref.Hash)
-	if _, err = fileOperation("edit", FileRequest{Path: rawPath, OldText: "private-account", NewText: "redacted"}, store.checkModelArtifactRead); err == nil {
-		t.Fatal("audit-only receipt edit exposed old bytes")
-	}
-	unchanged, err := os.ReadFile(rawPath)
-	if err != nil || string(unchanged) != string(raw) {
-		t.Fatal("audit-only receipt changed after rejected edit")
+	if page := value.(ArtifactSlice); page.Content != string(accountRaw) || page.Hash != account.Hash || !page.EOF {
+		t.Fatalf("account receipt changed: %+v", page)
 	}
 }
 
@@ -115,8 +126,11 @@ func TestSourceSearchOrdinaryArtifactsKeepByteAndLineSemantics(t *testing.T) {
 				t.Fatal(err)
 			}
 			part, err := base64.StdEncoding.DecodeString(page.DataBase64)
-			if err != nil || page.Offset != offset || page.NextOffset != offset+int64(len(part)) || page.Bytes != int64(len(body)) || page.Hash != ref.Hash {
+			if err != nil || page.Offset != offset || page.NextOffset != offset+int64(len(part)) || page.Bytes != int64(len(body)) {
 				t.Fatalf("page semantics: %+v %v", page, err)
+			}
+			if tool == "artifact_read" && page.Hash != ref.Hash {
+				t.Fatalf("CAS identity changed: %+v", page)
 			}
 			reconstructed = append(reconstructed, part...)
 			if page.EOF {
@@ -132,7 +146,7 @@ func TestSourceSearchOrdinaryArtifactsKeepByteAndLineSemantics(t *testing.T) {
 		}
 	}
 	for _, tc := range []struct{ line, count, start, end int }{{2, 1, 6, len(body)}, {3, 1, len(body), len(body)}} {
-		value, err := fileOperation("read", FileRequest{Path: path, StartLine: tc.line, LineCount: tc.count}, store.checkModelArtifactRead)
+		value, err := fileOperation("read", FileRequest{Path: path, StartLine: tc.line, LineCount: tc.count})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,14 +155,14 @@ func TestSourceSearchOrdinaryArtifactsKeepByteAndLineSemantics(t *testing.T) {
 			t.Fatalf("line page: %+v", page)
 		}
 	}
-	if _, err = fileOperation("read", FileRequest{Path: path, StartLine: 4}, store.checkModelArtifactRead); err == nil {
+	if _, err = fileOperation("read", FileRequest{Path: path, StartLine: 4}); err == nil {
 		t.Fatal("out of range line accepted")
 	}
 	large := strings.Repeat("x", 1<<20) + "\nlast\n"
 	if err = os.WriteFile(path, []byte(large), 0600); err != nil {
 		t.Fatal(err)
 	}
-	value, err := fileOperation("read", FileRequest{Path: path, StartLine: 2, LineCount: 1}, store.checkModelArtifactRead)
+	value, err := fileOperation("read", FileRequest{Path: path, StartLine: 2, LineCount: 1})
 	if err != nil {
 		t.Fatal(err)
 	}

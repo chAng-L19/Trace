@@ -54,13 +54,14 @@ func TestReportWithFencedResultRetainsSourceAndAnswerValidation(t *testing.T) {
 	original := snap.Evidence[0]
 	base := snap.Result
 	for _, tt := range []struct {
-		name string
-		edit func(*Result)
-		want string
+		name    string
+		edit    func(*Result)
+		want    string
+		matched bool
 	}{
-		{"referenced_observation", func(*Result) {}, "success"},
-		{"unknown_evidence", func(r *Result) { r.EvidenceIDs = []string{"ev-missing"} }, "incomplete"},
-		{"unsupported_answer", func(r *Result) { r.Answers[0].Value = "not-observed" }, "incomplete"},
+		{"referenced_observation", func(*Result) {}, "success", true},
+		{"unknown_evidence", func(r *Result) { r.EvidenceIDs = []string{"ev-missing"} }, "incomplete", true},
+		{"derived_answer", func(r *Result) { r.Answers[0].Value = "the command produced the expected flag" }, "success", false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			claim := base
@@ -85,12 +86,16 @@ func TestReportWithFencedResultRetainsSourceAndAnswerValidation(t *testing.T) {
 			if err != nil || len(entry.ReportLinks) == 0 {
 				t.Fatalf("explicit report citation missing: %+v %v", entry, err)
 			}
-			if tt.name == "unsupported_answer" && loaded.Result.Answers[0].Verified {
-				t.Fatal("fenced answer bypassed output matching")
+			if len(loaded.Result.Answers) != 1 || loaded.Result.Answers[0].Value != claim.Answers[0].Value || loaded.Result.Answers[0].Verified != tt.matched || !reflect.DeepEqual(loaded.Result.Answers[0].EvidenceIDs, claim.Answers[0].EvidenceIDs) {
+				t.Fatalf("fenced answer annotation or original reference changed: %+v", loaded.Result)
 			}
 			if tt.want == "success" {
+				matched := "未通过"
+				if tt.matched {
+					matched = "通过"
+				}
 				report, err := store.Report(snap.Run.ID)
-				if err != nil || !strings.Contains(report, "### 证据 "+original.ID) || !strings.Contains(report, "输出匹配：通过") {
+				if err != nil || !strings.Contains(report, "### 证据 "+original.ID) || !strings.Contains(report, "输出匹配："+matched) || !strings.Contains(report, claim.Answers[0].Value) {
 					t.Fatalf("report omitted parsed proof: %s %v", report, err)
 				}
 			}

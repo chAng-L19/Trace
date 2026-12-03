@@ -148,54 +148,21 @@ func TestP2LedgerIgnoresSummaryAndFailedEdits(t *testing.T) {
 	}
 }
 
-func TestP2CompletionStallDeduplicatesOutputAndAudit(t *testing.T) {
+func TestP2CompletionDiagnosticsDoNotReopenTurn(t *testing.T) {
 	s := Snapshot{Run: Run{Status: StatusCompleted, RequireVerifiedCompletion: true}}
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning {
-		t.Fatal("missing first corrective pass")
-	}
-	count := len(s.Messages)
-	s.Messages = append(s.Messages, Message{Role: "assistant", Content: "same narrative, still finished"})
-	addEvent(&s, "model_stream", "heartbeat", nil)
-	s.Run.Status = StatusCompleted
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || len(s.Messages) != count+1 || s.Result.Status == "success" {
-		t.Fatalf("repeated audit, implicit stop or false success: %+v", s.Run)
-	}
-	events, stalledFingerprint := len(s.Events), completionProgressFingerprint(&s)
 	for i := 0; i < 25; i++ {
-		s.Run.Status = StatusCompleted
-		if !continueForEvidence(&s) || s.Run.Status != StatusRunning || len(s.Messages) != count+1 || len(s.Events) != events || completionProgressFingerprint(&s) != stalledFingerprint {
-			t.Fatal("unchanged correction added noise, counted its event as progress or implicitly stopped")
+		if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || len(s.Messages) != 0 || len(s.Events) != 0 {
+			t.Fatalf("missing proof reopened completion: run=%+v result=%+v", s.Run, s.Result)
 		}
 	}
+	s.Messages = append(s.Messages, Message{Role: "assistant", Content: "same narrative, still finished"})
+	addEvent(&s, "model_stream", "heartbeat", nil)
 	s.Actions = append(s.Actions, Action{Name: "exec", Adapter: "exec", Status: "completed", Arguments: `{"command":"probe"}`, Result: &ToolResult{Stdout: "new observation", EvidenceID: "ev-one"}})
-	s.Run.Status = StatusCompleted
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || len(s.Messages) != count+2 {
-		t.Fatal("new actual observation did not renew specific correction")
-	}
-	fingerprint := completionProgressFingerprint(&s)
-	repeat := s.Actions[0]
-	repeat.CallID = "new-call"
-	result := *repeat.Result
-	result.EvidenceID = "ev-two"
-	repeat.Result = &result
-	s.Actions = append(s.Actions, repeat)
-	if completionProgressFingerprint(&s) != fingerprint {
-		t.Fatal("repeated output counted as new progress")
-	}
-	s.Run.Status = StatusCompleted
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || len(s.Messages) != count+2 {
-		t.Fatal("identical output restarted correction or implicitly stopped")
-	}
 	s.Plan.Tasks = []PlanTask{{ID: "replanned", Goal: "different concrete probe", Status: "pending"}}
-	s.Run.Status = StatusCompleted
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || len(s.Messages) != count+3 {
-		t.Fatal("changed plan did not renew specific correction")
-	}
 	s.Run.Budget.MaxModelRequests = 1
 	s.Requests = []ModelRequest{{ID: "explicit-budget"}}
-	s.Run.Status = StatusCompleted
-	if !continueForEvidence(&s) || s.Run.Status != StatusPaused || s.Run.PauseReason != "model request budget exhausted" {
-		t.Fatal("explicit model budget lost precedence")
+	if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || len(s.Messages) != 1 || len(s.Events) != 1 || len(s.Actions) != 1 || len(s.Requests) != 1 {
+		t.Fatalf("changed plan, output or budget reintroduced a completion audit: %+v", s.Run)
 	}
 }
 

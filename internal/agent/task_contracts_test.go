@@ -130,6 +130,10 @@ func TestTaskContractsReachIsolatedChildrenAndRevalidate(t *testing.T) {
 			}
 		}
 	}
+	before, err := store.Load(workers[0].RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, err := store.Update(workers[0].RunID, func(child *Snapshot) error { child.Evidence[0].Content += "tampered"; return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -138,8 +142,22 @@ func TestTaskContractsReachIsolatedChildrenAndRevalidate(t *testing.T) {
 		t.Fatal(err)
 	}
 	task, _ := planTask(&s, workers[0].TaskID)
-	if task.Status != "uncertain" || taskDone(*task) {
-		t.Fatal("task survived invalid child proof")
+	if task.Status != "completed" || !taskDone(*task) || taskSatisfiedForRoot(&s, *task) {
+		t.Fatalf("invalid proof changed execution completion or survived as business success: %+v", task)
+	}
+	child, err := store.Load(workers[0].RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, valid := verifiedOutput(&child, child.Evidence[0].ID); valid {
+		t.Fatal("tampered child evidence remained proof")
+	}
+	if child.Run.Status != StatusCompleted || child.Result.Status != "incomplete" || len(child.Requests) != len(before.Requests) || len(child.Actions) != len(before.Actions) {
+		t.Fatalf("invalid proof replayed execution or retained business success: run=%s result=%+v", child.Run.Status, child.Result)
+	}
+	other, err := planTask(&s, workers[1].TaskID)
+	if err != nil || other.Status != "verified" {
+		t.Fatalf("sibling source was affected: task=%+v error=%v", other, err)
 	}
 }
 

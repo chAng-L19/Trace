@@ -110,7 +110,7 @@ func makeChildReport(parent string, w AgentWorker, child *Snapshot, cleanup stri
 		r.Unresolved = append(r.Unresolved, "worker cleanup is "+cleanup)
 	}
 	if r.DeliveryPending {
-		r.Unresolved = append(r.Unresolved, "bilingual file report delivery is pending; resume the existing worker to finish delivery without repeating target execution")
+		r.Unresolved = append(r.Unresolved, "report files are incomplete; this diagnostic does not schedule another worker visit")
 	}
 	if child.Run.PauseReason != "" {
 		r.Unresolved = append(r.Unresolved, excerpt(child.Run.PauseReason, 400))

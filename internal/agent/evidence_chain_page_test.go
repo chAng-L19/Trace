@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func TestU8ChainPagePinsReferencesAndKeepsScopedReads(t *testing.T) {
+func TestU8ChainPageDiagnosesOldPinsAndKeepsScopedReads(t *testing.T) {
 	a, store, source, _ := catalogFixture(t)
 	base, err := store.CreateEvidenceChain(source.Run.ID, EvidenceChain{Name: "fixed invoice version", Summary: "comparison", Steps: []EvidenceChainStep{{EvidenceID: source.Evidence[0].ID}}})
 	if err != nil {
@@ -17,7 +17,7 @@ func TestU8ChainPagePinsReferencesAndKeepsScopedReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = store.Update(target.Run.ID, func(s *Snapshot) error {
-		s.EvidenceChainRefs = []EvidenceChainReference{{SourceRunID: source.Run.ID, ChainID: base.Chain.ID, ChainHash: base.Chain.ContentHash, Purpose: "invoice comparison"}, {SourceRunID: "missing", ChainID: "absent", ChainHash: "pinned-old", Purpose: "historical context"}}
+		s.EvidenceChainRefs = []EvidenceChainReference{{SourceRunID: source.Run.ID, ChainID: base.Chain.ID, ChainHash: "old-source-hash", Purpose: "invoice comparison"}, {SourceRunID: "missing", ChainID: "absent", ChainHash: "pinned-old", Purpose: "historical context"}}
 		return nil
 	})
 	if err != nil {
@@ -27,7 +27,7 @@ func TestU8ChainPagePinsReferencesAndKeepsScopedReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err := store.EvidenceChainPage(target.Run.ID, true, "", "", 1)
-	if err != nil || page.Total != 2 || len(page.Items) != 1 || page.Items[0].Verification != "verified" || page.Items[0].ExpectedHash != base.Chain.ContentHash || page.Items[0].Purpose != "invoice comparison" || len(page.Items[0].Operations) > 0 || len(page.Items[0].ReferencedBy) > 0 {
+	if err != nil || page.Total != 2 || len(page.Items) != 1 || page.Items[0].Verification != "verified" || page.Items[0].ExpectedHash != "old-source-hash" || page.Items[0].Chain.ContentHash != base.Chain.ContentHash || page.Items[0].SourceStatus != "changed" || page.Items[0].SourceReason == "" || !page.Items[0].HistoryReadable || page.Items[0].Purpose != "invoice comparison" || len(page.Items[0].Operations) > 0 || len(page.Items[0].ReferencedBy) > 0 {
 		t.Fatalf("scoped authority: %+v %v", page, err)
 	}
 	missing, err := store.EvidenceChainPage(target.Run.ID, true, "", page.NextBefore, 1)
@@ -39,8 +39,8 @@ func TestU8ChainPagePinsReferencesAndKeepsScopedReads(t *testing.T) {
 		t.Fatal(err)
 	}
 	page, err = store.EvidenceChainPage(target.Run.ID, true, "invoice", "", 2)
-	if err != nil || len(page.Items) != 1 || page.Items[0].Verification != "invalid" {
-		t.Fatal("metadata hint became authority", err)
+	if err != nil || len(page.Items) != 1 || page.Items[0].Verification != "verified" || page.Items[0].SourceStatus != "changed" || page.Items[0].SourceReason == "" || !page.Items[0].HistoryReadable || page.Items[0].Chain.Summary != "comparisonedited" || page.Items[0].Chain.ContentHash == base.Chain.ContentHash || page.Items[0].ExpectedHash != "old-source-hash" {
+		t.Fatalf("old reference blocked current source content: %+v %v", page, err)
 	}
 	if _, err := store.EvidenceChainPage("", false, "", "", 1); err == nil {
 		t.Fatal("global read silently ignored unreadable snapshot")

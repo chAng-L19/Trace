@@ -329,47 +329,42 @@ func TestExecutorOwnershipManualRoot(t *testing.T) {
 func TestExecutorOwnershipReportContinuation(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
-			a, store, parent, w, _ := reportWorkerFixture(t, backend, nil)
-			child, err := store.Load(w.RunID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			a, store, parent, w, calls := reportWorkerFixture(t, backend, nil)
+			child := savedWorkerReportFixture(t, store, w.RunID, false)
+			beforeCalls := calls.Load()
 			ctx, release, resumed, err := a.prepareWorkerResume(context.Background(), child)
-			if err != nil {
-				t.Fatal(err)
+			if release != nil {
+				release()
 			}
-			defer release()
-			if !workerReportOnly(ctx) || resumed.Visit != w.Visit || !workerReportSourceCurrent(ctx, &child) {
-				t.Fatalf("resume did not pin the report to its settled visit: %+v", resumed)
+			if err != nil || ctx == nil || release != nil || workerReportOnly(ctx) || resumed.Visit != w.Visit || resumed.ID != w.ID || resumed.RunID != w.RunID || resumed.TaskID != w.TaskID || resumed.CleanupStatus != w.CleanupStatus {
+				t.Fatalf("historical report state opened another worker lifecycle: %+v %v", resumed, err)
 			}
 			local := *a
 			local.workerRunID, local.workerVisit = resumed.RunID, resumed.Visit
-			if _, err := store.Update(w.RunID, func(s *Snapshot) error {
-				s.Run.Status = StatusRunning
+			settled, err := store.Update(w.RunID, func(s *Snapshot) error {
 				owners, err := local.executorOwnershipLocked(s, false)
 				if err == nil || len(owners) != 0 || local.reportWorkerVisit(s) {
-					t.Fatalf("report-only resume acquired an executor owner: %+v %v", owners, err)
+					t.Fatalf("settled report visit acquired an executor owner: %+v %v", owners, err)
 				}
 				return nil
-			}); err != nil {
-				t.Fatal(err)
+			})
+			if err != nil || settled.Run.Status != StatusCompleted || reportDeliveryPending(&settled) || valueHash(settled.Actions) != valueHash(child.Actions) || valueHash(settled.WorkerSettlement) != valueHash(child.WorkerSettlement) || calls.Load() != beforeCalls || a.HasActiveWorkers() {
+				t.Fatalf("retiring report scheduling changed execution or cleanup: %+v %v", settled.Run, err)
 			}
 			p, err := store.Load(parent)
-			if err != nil || !taskDone(p.Plan.Tasks[0]) || !p.Plan.Tasks[0].LeaseUntil.IsZero() || occupiedWorkerSlots(&p) != 0 || valueHash(p.Workers[0]) != valueHash(w) {
-				t.Fatalf("report-only resume changed the business lease, visit or cleanup: %+v %+v %v", p.Plan, p.Workers, err)
+			if err != nil || !taskDone(p.Plan.Tasks[0]) || !p.Plan.Tasks[0].LeaseUntil.IsZero() || occupiedWorkerSlots(&p) != 0 || len(p.Workers) != 1 || valueHash(p.Workers[0]) != valueHash(resumed) {
+				t.Fatalf("retiring report scheduling changed the business lease, visit or cleanup: %+v %+v %v", p.Plan, p.Workers, err)
 			}
 		})
 	}
 }
 
-// No backend or command is invoked: the callback records whether the Action
-// crossed admission. Exercise both orderings under the actual Store fence.
-func TestExecutorOwnershipRootWorkerExclusion(t *testing.T) {
+func TestExecutorOwnershipIndependentCoordinatorAction(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			for _, state := range []string{"running", "uncertain", "cleanup"} {
 				t.Run(state, func(t *testing.T) {
-					a, _, store, id, w := executorFixture(t, backend)
+					a, _, store, id, _ := executorFixture(t, backend)
 					if _, err := store.Update(id, func(s *Snapshot) error {
 						switch state {
 						case "uncertain":
@@ -381,17 +376,19 @@ func TestExecutorOwnershipRootWorkerExclusion(t *testing.T) {
 					}); err != nil {
 						t.Fatal(err)
 					}
+					before, err := store.Load(id)
+					if err != nil {
+						t.Fatal(err)
+					}
 					call := ToolCall{ID: "root-effect", Name: ownershipMCPTool(t, a), Arguments: `{}`}
 					responsibilityPending(t, a, id, call)
 					ran := false
-					_, err := a.executeAction(context.Background(), id, call.ID, "mcp", nil, func() ToolResult { ran = true; return ToolResult{} })
-					var busy *ExecutionIsolationError
-					if ran || !errors.As(err, &busy) || busy.Owner != id+"/"+w.TaskID {
-						t.Fatalf("cross-owner admission: ran=%v err=%v", ran, err)
+					s, err := a.executeAction(context.Background(), id, call.ID, "mcp", nil, func() ToolResult { ran = true; return ToolResult{Stdout: "independent observation"} })
+					if err != nil || !ran || len(s.Actions) != 1 || s.Actions[0].Result == nil || s.Actions[0].Result.OutcomeUncertain {
+						t.Fatalf("independent root action blocked: ran=%v actions=%+v err=%v", ran, s.Actions, err)
 					}
-					s, err := store.Load(id)
-					if err != nil || len(s.Actions) != 0 {
-						t.Fatalf("denial registered an intent: %+v %v", s.Actions, err)
+					if valueHash(before.Workers) != valueHash(s.Workers) || valueHash(before.Plan) != valueHash(s.Plan) {
+						t.Fatal("root action changed another executor owner or released its cleanup hold")
 					}
 				})
 			}

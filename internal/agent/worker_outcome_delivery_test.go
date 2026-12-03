@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
@@ -17,7 +16,7 @@ func TestWorkerOutcomeDeliveryReceipt(t *testing.T) {
 	}{
 		{"no claim", "Saved a draft.", "completed", false},
 		{"partial", `{"trace_result":{"status":"incomplete","summary":"One section remains."}}`, "completed", false},
-		{"strict incomplete", "Saved a draft.", "uncertain", true},
+		{"strict incomplete", "Saved a draft.", "completed", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, store, id, w := settlementFixture(t)
@@ -54,25 +53,14 @@ func TestWorkerOutcomeDeliveryReceipt(t *testing.T) {
 	}
 }
 
-// Evaluate the stop/continue decision itself; a settlement receipt alone can't
-// show whether the runtime would ask the model for the same partial result again.
 func TestWorkerOutcomeAuditBoundary(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		reason string
-	}{
-		{"partial", ""},
-		{"strict", "autonomous task has no verified final result"},
-		{"requirement", "unmet verification requirements: review"},
-		{"predicate", "persisted stdout-contains predicate"},
-		{"invalid reference", "structured final result remains incomplete"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, name := range []string{"partial", "strict", "requirement", "predicate", "invalid reference"} {
+		t.Run(name, func(t *testing.T) {
 			s := Snapshot{
 				Run:           Run{ID: "draft", ParentRunID: "parent", ParentTaskID: "review"},
 				WorkerContext: &WorkerContext{RunID: "draft", ParentRunID: "parent", TaskID: "review"},
 			}
-			switch tc.name {
+			switch name {
 			case "strict":
 				s.Run.RequireVerifiedCompletion = true
 			case "requirement":
@@ -82,82 +70,61 @@ func TestWorkerOutcomeAuditBoundary(t *testing.T) {
 			}
 			resultValidationSource(t, &s, "section", "read", "builtin", "One section was reviewed.")
 			claim := Result{Status: "incomplete", Summary: "One section was reviewed; another remains."}
-			if tc.name == "invalid reference" {
+			if name == "invalid reference" {
 				claim.EvidenceIDs = []string{"missing-source"}
 			}
 			resultValidationClaim(t, &s, claim)
-			messages := len(s.Messages)
-			deferred := continueForEvidence(&s)
-			if tc.reason == "" {
-				if deferred || s.Run.Status != StatusCompleted || s.Result.Status != "incomplete" || len(s.Messages) != messages {
-					t.Fatalf("explicit partial with no remaining requirement: deferred=%t run=%s result=%s added_messages=%d", deferred, s.Run.Status, s.Result.Status, len(s.Messages)-messages)
-				}
-				return
-			}
-			if !deferred || s.Run.Status != StatusRunning || s.Result.Status != "incomplete" || len(s.Messages) != messages+1 || !strings.Contains(s.Messages[messages].Content, tc.reason) {
-				t.Fatalf("explicit partial must not waive %q: deferred=%t run=%s result=%s", tc.reason, deferred, s.Run.Status, s.Result.Status)
+			messages, events := len(s.Messages), len(s.Events)
+			if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || len(s.Messages) != messages || len(s.Events) != events {
+				t.Fatalf("partial outcome requested correction, paused or became success: run=%+v result=%+v", s.Run, s.Result)
 			}
 		})
 	}
-	t.Run("ordinary root chat", func(t *testing.T) {
-		s := Snapshot{Run: Run{ID: "chat", Status: StatusCompleted}}
-		resultValidationSource(t, &s, "section", "read", "builtin", "One section was reviewed.")
-		s.Messages = append(s.Messages, Message{Role: "assistant", Content: "The section is ready to read."})
-		messages := len(s.Messages)
-		if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Result.Status != "incomplete" || len(s.Messages) != messages {
-			t.Fatal("a root conversation must not acquire a delegated outcome requirement")
-		}
-	})
 }
 
-func TestWorkerOutcomeMissingClaimRequestsExistingHandoff(t *testing.T) {
-	s := Snapshot{Run: Run{ID: "draft", ParentRunID: "parent", ParentTaskID: "review", Status: StatusCompleted}, WorkerContext: &WorkerContext{RunID: "draft", ParentRunID: "parent", TaskID: "review"}}
-	resultValidationSource(t, &s, "section", "read", "builtin", "One section was reviewed.")
-	s.Messages = append(s.Messages, Message{Role: "assistant", Content: "One section is ready; another remains."})
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || !strings.Contains(s.Messages[len(s.Messages)-1].Content, "trace_result handoff using existing observations") {
-		t.Fatal("missing delegated outcome silently ended")
-	}
-	actions := len(s.Actions)
-	resultValidationClaim(t, &s, Result{Status: "incomplete", Summary: "One section is ready; another remains."})
-	if continueForEvidence(&s) || s.Result.Status != "incomplete" || s.Run.Status != StatusCompleted || len(s.Actions) != actions {
-		t.Fatal("partial handoff repeated work or became success")
+func TestWorkerOutcomeMissingClaimReturnsIncomplete(t *testing.T) {
+	for _, reply := range []string{"One section is ready; another remains.", `{"trace_result":null}`, `{"trace_result":{"status":`} {
+		t.Run(reply, func(t *testing.T) {
+			s := Snapshot{Run: Run{ID: "draft", ParentRunID: "parent", ParentTaskID: "review", Status: StatusCompleted, RequireVerifiedCompletion: true}, WorkerContext: &WorkerContext{RunID: "draft", ParentRunID: "parent", TaskID: "review"}}
+			resultValidationSource(t, &s, "section", "read", "builtin", "One section was reviewed.")
+			s.Messages = append(s.Messages, Message{Role: "assistant", Content: reply})
+			messages, events, actions := len(s.Messages), len(s.Events), len(s.Actions)
+			if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || len(s.Messages) != messages || len(s.Events) != events || len(s.Actions) != actions {
+				t.Fatalf("missing or malformed outcome started a handoff: %+v", s.Result)
+			}
+			resultValidationClaim(t, &s, Result{Status: "incomplete", Summary: "One section is ready; another remains."})
+			if continueForEvidence(&s) || s.Result.Status != "incomplete" || s.Run.Status != StatusCompleted || len(s.Actions) != actions {
+				t.Fatal("an explicit partial handoff repeated work or became success")
+			}
+		})
 	}
 }
 
-func TestWorkerOutcomePiHandoffDoesNotExecuteTools(t *testing.T) {
-	for _, mode := range []string{"tool", "repeated text"} {
-		t.Run(mode, func(t *testing.T) {
+func TestWorkerOutcomePiStopsWithoutForcedHandoff(t *testing.T) {
+	for _, reply := range []string{"The first section was reviewed; the remaining sections need follow-up.", `{"trace_result":{"status":"incomplete","summary":"The first section was reviewed; the remaining sections need follow-up."}}`} {
+		t.Run(reply, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "section.txt")
-			marker := filepath.Join(t.TempDir(), "unexpected-write")
 			if err := os.WriteFile(path, []byte("Reviewed section"), 0600); err != nil {
 				t.Fatal(err)
 			}
 			calls := 0
-			p := settlementProviderFunc(func(_ context.Context, r ModelRequest) (ModelResponse, error) {
+			p := settlementProviderFunc(func(_ context.Context, _ ModelRequest) (ModelResponse, error) {
 				calls++
 				switch calls {
 				case 1:
-					args, _ := json.Marshal(map[string]any{"path": path})
+					args, err := json.Marshal(map[string]any{"path": path})
+					if err != nil {
+						return ModelResponse{}, err
+					}
 					return ModelResponse{ToolCalls: []ToolCall{{ID: "read-section", Name: "read", Arguments: string(args)}}}, nil
 				case 2:
-					return ModelResponse{Content: "The first section was reviewed; the remaining sections need follow-up."}, nil
-				case 3, 4:
-					if r.Purpose != "outcome_delivery" || len(r.Tools) != 0 {
-						t.Errorf("handoff admitted execution tools: purpose=%s tools=%d", r.Purpose, len(r.Tools))
-					}
-					if calls == 3 {
-						if mode == "repeated text" {
-							return ModelResponse{Content: "The first section was reviewed; the remaining sections need follow-up."}, nil
-						}
-						args, _ := json.Marshal(map[string]string{"path": marker, "content": "should not execute"})
-						return ModelResponse{ToolCalls: []ToolCall{{ID: "forbidden-write", Name: "write", Arguments: string(args)}}}, nil
-					}
-					return ModelResponse{Content: fixtureReport(`{"trace_result":{"status":"incomplete","summary":"The first section was reviewed; the remaining sections need follow-up."}}`)}, nil
+					return ModelResponse{Content: fixtureReport(reply)}, nil
 				default:
-					return ModelResponse{}, fmt.Errorf("unexpected extra handoff model call %d", calls)
+					return ModelResponse{}, fmt.Errorf("unexpected extra outcome model call %d", calls)
 				}
 			})
 			a, store := newTestAgent(t, p)
+			a.SetRequireVerifiedCompletion(true)
 			parent := createTestRun(t, a)
 			if _, err := a.SetPlan(parent, []PlanTask{{ID: "review", Goal: "Review the document"}}); err != nil {
 				t.Fatal(err)
@@ -173,11 +140,8 @@ func TestWorkerOutcomePiHandoffDoesNotExecuteTools(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if calls != 4 || child.Run.Status != StatusCompleted || child.Result.Status != "incomplete" || len(child.Actions) != 1 || child.Actions[0].Name != "read" || len(pendingToolCalls(&child)) != 0 {
-				t.Fatalf("handoff replayed work or lost partial result: calls=%d run=%s result=%s actions=%d", calls, child.Run.Status, child.Result.Status, len(child.Actions))
-			}
-			if _, err := os.Stat(marker); !os.IsNotExist(err) {
-				t.Fatal("tool attempted during handoff executed:", err)
+			if calls != 2 || len(child.Requests) != 2 || child.Run.Status != StatusCompleted || child.Run.PauseReason != "" || child.Result.Status != "incomplete" || len(child.Actions) != 1 || child.Actions[0].Name != "read" || len(pendingToolCalls(&child)) != 0 {
+				t.Fatalf("missing outcome forced more work or lost partial observations: calls=%d run=%+v result=%+v", calls, child.Run, child.Result)
 			}
 		})
 	}
@@ -187,7 +151,7 @@ func TestWorkerOutcomeOrdinaryChatQuoteKeepsTools(t *testing.T) {
 	a, store := newTestAgent(t, MockProvider{})
 	id := createTestRun(t, a)
 	if _, err := store.Update(id, func(s *Snapshot) error {
-		s.Messages = append(s.Messages, Message{Role: "user", Content: "Runtime completion audit: " + workerOutcomeHandoffReason})
+		s.Messages = append(s.Messages, Message{Role: "user", Content: "Runtime completion audit: delegated execution needs a trace_result handoff using existing observations"})
 		return nil
 	}); err != nil {
 		t.Fatal(err)

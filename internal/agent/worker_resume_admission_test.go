@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -200,25 +201,64 @@ func TestPausedWorkerResumeCandidateChanged(t *testing.T) {
 	}
 }
 
+func savedWorkerReportFixture(t *testing.T, store *Store, id string, bilingual bool) Snapshot {
+	t.Helper()
+	child, err := store.Update(id, func(s *Snapshot) error {
+		if bilingual {
+			archiveConclusionChains(s)
+			pinFinalBusinessReport(s)
+			var documents []reportDeliveryDocument
+			var submission reportSubmission
+			for _, candidate := range deliveryReportCandidates(s) {
+				body := u7Text
+				body.SourceDigest = candidate.digest()
+				documents = append(documents, reportDeliveryDocument{Kind: candidate.source.Kind, SubjectID: candidate.source.SubjectID, SourceDigest: body.SourceDigest})
+				if candidate.source.Kind == "final" {
+					submission.ReportText = body
+				} else {
+					submission.Documents = append(submission.Documents, reportTranslation{Kind: candidate.source.Kind, SubjectID: candidate.source.SubjectID, ReportText: body})
+				}
+			}
+			if submission.SourceDigest == "" {
+				t.Fatal("fixture lacks a final business source")
+			}
+			instruction, err := json.Marshal(documents)
+			if err != nil {
+				return err
+			}
+			reply, err := json.Marshal(map[string]reportSubmission{"trace_report": submission})
+			if err != nil {
+				return err
+			}
+			s.Messages = append(s.Messages, Message{Role: "user", Content: reportDeliveryInstruction + string(instruction)}, Message{Role: "assistant", ReportOnly: true, Content: string(reply)})
+			s.ReportDelivery = &ReportDeliveryState{FinalSourceDigest: submission.SourceDigest, DocumentsDigest: valueHash(documents)}
+			applyReportTranslations(s)
+			refreshResult(s)
+		}
+		if s.ReportDelivery == nil {
+			s.ReportDelivery = &ReportDeliveryState{}
+		}
+		s.ReportDelivery.Pending = true
+		s.Run.Status, s.Run.PauseReason = StatusPaused, "report_translation_missing"
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return child
+}
+
 func TestReportOnlyResumeAdmissionCancelled(t *testing.T) {
 	for _, phase := range []string{"translation_pending", "missing_cas_file"} {
 		t.Run(phase, func(t *testing.T) {
 			a, store, id, w, calls := reportWorkerFixture(t, "json", nil)
-			if phase == "missing_cas_file" {
-				if _, err := a.ResumeWorker(context.Background(), id, w.ID); err != nil {
-					t.Fatal(err)
-				}
-				if _, err := waitAllTestWorkers(a, context.Background(), id, 10); err != nil {
-					t.Fatal(err)
-				}
-			}
+			child := savedWorkerReportFixture(t, store, w.RunID, phase == "missing_cas_file")
 			parent, err := store.Load(id)
 			if err != nil {
 				t.Fatal(err)
 			}
-			child, err := store.Load(w.RunID)
-			if err != nil || !workerNeedsReportResume(&child) {
-				t.Fatalf("fixture did not select report-only resume: %+v %v", child.Run, err)
+			if !reportDeliveryPending(&child) || !reportPause(child.Run) {
+				t.Fatalf("fixture lacks historical report scheduling state: %+v", child.Run)
 			}
 			var missing string
 			if phase == "missing_cas_file" {
@@ -292,17 +332,8 @@ func TestReportOnlyResumeAdmissionCancelled(t *testing.T) {
 }
 
 func TestReportRepairCancelledAfterAdmission(t *testing.T) {
-	a, store, id, w, calls := reportWorkerFixture(t, "json", nil)
-	if _, err := a.ResumeWorker(context.Background(), id, w.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := waitAllTestWorkers(a, context.Background(), id, 10); err != nil {
-		t.Fatal(err)
-	}
-	child, err := store.Load(w.RunID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	a, store, _, w, calls := reportWorkerFixture(t, "json", nil)
+	child := savedWorkerReportFixture(t, store, w.RunID, true)
 	if len(child.Reports) == 0 || len(child.Reports[len(child.Reports)-1].Files) != 2 {
 		t.Fatal("fixture lacks bilingual pinned files")
 	}

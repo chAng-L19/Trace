@@ -203,3 +203,86 @@ func TestPausedDeleteRetainsActiveOwnersAndCleanupFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestPausedDeleteOwnershipUncertainty(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, operation := range []string{"hide", "purge"} {
+			for _, scenario := range []string{"ownership_only", "resource_cleanup", "missing_result", "process_cleanup", "legacy_receipt", "previous_visit", "receipt_mismatch", "lifecycle_cleanup", "descendant_cleanup"} {
+				t.Run(backend+"/"+operation+"/"+scenario, func(t *testing.T) {
+					_, store, id, w := pausedDeletionFixture(t, backend)
+					if _, err := store.Update(id, func(s *Snapshot) error {
+						s.Workers[0].Status, s.Workers[0].CleanupStatus = "paused", "uncertain"
+						s.Workers[0].Error = "context canceled"
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					childBefore, err := store.Update(w.RunID, func(s *Snapshot) error {
+						s.Actions[0].ResourceCleanupStatus = ""
+						s.Actions[0].ExecutorOwnershipError = "executor ownership changed; ancestor stopped"
+						s.Actions[0].Result = &ToolResult{OutcomeUncertain: true, ExitCode: -1, Error: "context canceled"}
+						hold := toolCleanupError(*s).Error()
+						s.WorkerSettlement = &WorkerSettlement{ParentRunID: id, TaskID: w.TaskID, WorkerID: w.ID, RunID: w.RunID, Visit: w.Visit, CleanupStatus: "uncertain", CleanupError: hold, ToolCleanupError: hold, CleanupVersion: 1, ObservedAt: time.Now().UTC()}
+						switch scenario {
+						case "resource_cleanup":
+							s.Actions[0].ResourceCleanupError = "owned process still populated"
+						case "missing_result":
+							s.Actions[0].Result = nil
+						case "process_cleanup":
+							s.Actions[0].Result.WorkerCleanupError = "kill failed"
+						case "legacy_receipt":
+							s.WorkerSettlement.CleanupVersion = 0
+						case "previous_visit":
+							s.WorkerSettlement.Visit--
+						case "receipt_mismatch":
+							s.WorkerSettlement.CleanupError = "unclassified transport failure"
+						case "lifecycle_cleanup":
+							s.WorkerSettlement.LifecycleCleanupError = "transport close failed"
+						case "descendant_cleanup":
+							s.WorkerSettlement.DescendantCleanupPending = true
+						}
+						return nil
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					before, err := store.Load(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					result, err := deletePausedFixture(store, id, operation)
+					if scenario != "ownership_only" {
+						if err == nil || result.Deleted {
+							t.Fatalf("unresolved cleanup deleted: %+v %v", result, err)
+						}
+						after, loadErr := store.Load(id)
+						childAfter, childErr := store.Load(w.RunID)
+						if loadErr != nil || childErr != nil || !reflect.DeepEqual(before, after) || !reflect.DeepEqual(childBefore, childAfter) {
+							t.Fatalf("rejected deletion changed records: %v %v", loadErr, childErr)
+						}
+						return
+					}
+					if err != nil || !result.Deleted {
+						t.Fatalf("business uncertainty blocked deletion: %+v %v", result, err)
+					}
+					if operation == "purge" {
+						if len(result.RunIDs) != 2 {
+							t.Fatalf("incomplete deletion: %+v", result)
+						}
+						for _, rid := range result.RunIDs {
+							if _, err := store.Load(rid); !errors.Is(err, os.ErrNotExist) {
+								t.Fatalf("run remains: %s %v", rid, err)
+							}
+						}
+						return
+					}
+					after, loadErr := store.Load(id)
+					childAfter, childErr := store.Load(w.RunID)
+					if loadErr != nil || childErr != nil || !after.Run.Deleted || !reflect.DeepEqual(before.Workers, after.Workers) || !reflect.DeepEqual(before.Plan, after.Plan) || !reflect.DeepEqual(childBefore, childAfter) || toolCleanupError(childAfter) == nil || occupiedWorkerSlots(&after) != occupiedWorkerSlots(&before) {
+						t.Fatalf("hide changed execution uncertainty: %v %v", loadErr, childErr)
+					}
+				})
+			}
+		}
+	}
+}

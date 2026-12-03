@@ -63,7 +63,7 @@ func TestArtifactRegistrationDoesNotCompletePartialWork(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if s.Run.Status != StatusPaused || s.Result.Status != "incomplete" || calls != limit || len(s.Actions) != 1 {
+			if s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || calls != 2 || len(s.Actions) != 1 {
 				t.Fatalf("partial artifact completed or replayed: run=%+v result=%+v calls=%d actions=%d", s.Run, s.Result, calls, len(s.Actions))
 			}
 			if len(s.Evidence) != 1 || s.Evidence[0].Verification != "verified" || s.Actions[0].Result == nil {
@@ -76,10 +76,14 @@ func TestArtifactRegistrationDoesNotCompletePartialWork(t *testing.T) {
 			if _, eligible := verifiedOutput(&s, s.Evidence[0].ID); eligible || s.Result.CleanupStatus != "unknown" {
 				t.Fatal("registration metadata became goal or cleanup proof")
 			}
+			completed := 0
 			for _, event := range s.Events {
 				if event.Type == "run_completed" {
-					t.Fatal("partial artifact emitted run completion")
+					completed++
 				}
+			}
+			if completed != 1 {
+				t.Fatalf("execution completion did not remain separate from business result: %d", completed)
 			}
 			saved, err := store.Load(id)
 			if err != nil || saved.Result.Status != "incomplete" || len(saved.Actions) != 1 || len(saved.Evidence) != 1 || saved.Evidence[0].ContentHash != s.Evidence[0].ContentHash {

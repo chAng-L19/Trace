@@ -188,10 +188,10 @@ func TestRunResponsibilityPauseReopenResumePreservesRoleAndPrompt(t *testing.T) 
 			if err := os.WriteFile(path, []byte(initial), 0600); err != nil {
 				t.Fatal(err)
 			}
-			args := string(mustResponsibilityJSON(t, FileRequest{Path: path, Content: "stale write", ExpectedHash: promptHash(initial)}))
+			args := string(mustResponsibilityJSON(t, map[string]string{"path": path, "content": "explicit replacement", "expected_hash": promptHash(initial)}))
 			call := ToolCall{ID: "resume-write", Name: "write", Arguments: args}
 			a, store := responsibilityAgent(t, backend, &scriptedProvider{responses: []ModelResponse{{ToolCalls: []ToolCall{call}}}})
-			root, err := a.Create("apply a conditional edit to the local note")
+			root, err := a.Create("apply an explicit replacement to the local note")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -201,7 +201,7 @@ func TestRunResponsibilityPauseReopenResumePreservesRoleAndPrompt(t *testing.T) 
 			}
 			ctx := piMigrationContext(t)
 			// Archive a real provider response at the pre-dispatch boundary;
-			// running again must not authorize a stale write after a file change.
+			// recovery must preserve its identity while using the current file.
 			retries := 0
 			request, err := a.preparePiConversation(ctx, root.Run.ID, &retries)
 			if err != nil {
@@ -252,11 +252,11 @@ func TestRunResponsibilityPauseReopenResumePreservesRoleAndPrompt(t *testing.T) 
 				t.Fatal("resolution lost the archived call or created a duplicate action")
 			}
 			result := s.Actions[0].Result
-			if result == nil || result.ExitCode == 0 || !strings.Contains(result.Error, "expected hash mismatch") {
-				t.Fatalf("expected the file precondition to reject the edit: %+v", result)
+			if result == nil || result.ExitCode != 0 {
+				t.Fatalf("legacy file hash blocked the resumed write: %+v", result)
 			}
-			if data, err := os.ReadFile(path); err != nil || string(data) != updated {
-				t.Fatalf("resolution changed the newer file: %q %v", data, err)
+			if data, err := os.ReadFile(path); err != nil || string(data) != "explicit replacement" {
+				t.Fatalf("resolution did not apply the explicit replacement: %q %v", data, err)
 			}
 			for _, req := range s.Requests {
 				if !responsibilityHasTool(req, call.Name) || req.PromptHash != root.Run.PromptHash || len(req.Messages) == 0 || !strings.HasPrefix(req.Messages[0].Content, root.Prompt) {
@@ -342,8 +342,8 @@ func TestRunResponsibilityBranchesKeepCoordinatorAdmission(t *testing.T) {
 				}
 				if want == ResponsibilityCoordinator {
 					for _, id := range []string{"write", "edit", "read_skill"} {
-						if responsibilityHasTool(req, id) {
-							t.Fatalf("coordinator branch exposed unselected %s", id)
+						if !responsibilityHasTool(req, id) {
+							t.Fatalf("coordinator branch lost core %s", id)
 						}
 					}
 				}

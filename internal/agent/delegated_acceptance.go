@@ -154,8 +154,6 @@ func collectDelegatedAcceptance(root *Snapshot, sourceFor func(string) *Snapshot
 				continue
 			}
 			visits, visitsOK := delegatedVisitBoundaries(root, w)
-			floorView := Snapshot{Run: source.Run, Actions: source.Actions, Events: source.Events, Evidence: source.Evidence, Requirements: root.Requirements}
-			floor := cleanupFreshnessFloor(&floorView)
 			cleanupOrdered := map[uint64]bool{}
 			ids := task.EvidenceIDs
 			// Ordinary settled tasks have no machine predicate and therefore
@@ -217,10 +215,9 @@ func collectDelegatedAcceptance(root *Snapshot, sourceFor func(string) *Snapshot
 									if requirement.Category != "cleanup" {
 										continue
 									}
-									// Apply the frozen root probes as the exclusions in the
-									// child's own sequence domain. This also works when an
-									// ordinary task had no child-level requirements.
-									status, _ := checkPredicate(source, requirement.Predicate, []string{id}, requirement.ToolID, requirement.ArgumentsHash, floor)
+									// Bind the exclusion to this original child receipt, even
+									// when the child had no local cleanup requirement.
+									status, _ := checkPredicate(source, requirement.Predicate, []string{id}, requirement.ToolID, requirement.ArgumentsHash, cleanupFreshnessFloor(source, id))
 									o.CleanupRequirements[valueHash(requirement)] = status != "unknown"
 								}
 							}
@@ -341,7 +338,7 @@ func checkRequirement(s *Snapshot, r VerificationRequirement, ids []string) (str
 				if !o.CleanupRequirements[valueHash(r)] {
 					return "unknown", "delegated cleanup needs the original fresh leaf probe after all other Workers settled and before its own settlement"
 				}
-			} else if status, reason := checkPredicate(s, r.Predicate, []string{id}, r.ToolID, r.ArgumentsHash, cleanupFreshnessFloor(s)); status == "unknown" {
+			} else if status, reason := checkPredicate(s, r.Predicate, []string{id}, r.ToolID, r.ArgumentsHash, cleanupFreshnessFloor(s, id)); status == "unknown" {
 				return status, reason
 			}
 		}

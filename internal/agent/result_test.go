@@ -92,22 +92,46 @@ func TestResultEvidenceJudgeAndReport(t *testing.T) {
 	}
 }
 
-func TestMissingEvidenceAndFabricatedAnswerStayIncomplete(t *testing.T) {
-	for name, p := range map[string]resultProvider{"missing": {badID: true}, "fabricated": {answer: "flag{invented}"}, "ordinary": {plain: true}} {
-		t.Run(name, func(t *testing.T) {
-			a, _ := newTestAgent(t, p)
+func TestResultAnswerAnnotationPreservesEvidenceAndOutcome(t *testing.T) {
+	for _, test := range []struct {
+		name         string
+		provider     resultProvider
+		predicate    string
+		resultStatus string
+	}{
+		{"missing", resultProvider{badID: true}, "", "incomplete"},
+		{"derived", resultProvider{answer: "the command produced the expected flag"}, "", "success"},
+		{"derived_predicate", resultProvider{answer: "the command produced the expected flag"}, "flag{verified}", "success"},
+		{"ordinary", resultProvider{plain: true}, "", "incomplete"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			a, store := newTestAgent(t, test.provider)
+			a.SetSuccessContains(test.predicate)
 			limit := 3
 			a.ConfigureBudget(BudgetOverride{MaxModelRequests: &limit})
 			snap, err := a.Run(context.Background(), createTestRun(t, a))
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := StatusPaused
-			if p.plain {
-				want = StatusCompleted
-			} // Plain conversational turns remain supported.
-			if snap.Run.Status != want || snap.Result.Status != "incomplete" {
-				t.Fatalf("ordinary completion became target success: %+v", snap.Result)
+			if snap.Run.Status != StatusCompleted || snap.Run.PauseReason != "" || snap.Result.Status != test.resultStatus {
+				t.Fatalf("answer annotation changed outcome: %+v", snap.Result)
+			}
+			if test.resultStatus != "success" {
+				return
+			}
+			if len(snap.Evidence) != 1 || snap.Evidence[0].Verification != "verified" || len(snap.Result.Answers) == 0 || len(snap.Result.ValidationIssues) != 0 {
+				t.Fatalf("derived answer lost execution proof: %+v", snap.Result)
+			}
+			answer := snap.Result.Answers[0]
+			if answer.Value != test.provider.answer || answer.Verified || len(answer.EvidenceIDs) != 1 || answer.EvidenceIDs[0] != snap.Evidence[0].ID {
+				t.Fatalf("derived answer annotation or reference changed: %+v", answer)
+			}
+			if output, ok := verifiedOutput(&snap, answer.EvidenceIDs[0]); !ok || !strings.Contains(output, "flag{verified}") || strings.Contains(output, answer.Value) {
+				t.Fatalf("original execution output changed: %q, verified=%t", output, ok)
+			}
+			loaded, err := store.Load(snap.Run.ID)
+			if err != nil || loaded.Result.Status != "success" || len(loaded.Result.Answers) == 0 || loaded.Result.Answers[0].Verified || loaded.Result.Answers[0].Value != answer.Value || len(loaded.Result.Answers[0].EvidenceIDs) != 1 || loaded.Result.Answers[0].EvidenceIDs[0] != snap.Evidence[0].ID {
+				t.Fatalf("reload changed derived answer or original reference: %+v %v", loaded.Result, err)
 			}
 		})
 	}
@@ -119,7 +143,7 @@ func TestSuccessPredicateRequiresExecutedEvidence(t *testing.T) {
 	limit := 3
 	conflict.ConfigureBudget(BudgetOverride{MaxModelRequests: &limit})
 	conflictSnap, conflictErr := conflict.Run(context.Background(), createTestRun(t, conflict))
-	if conflictErr != nil || conflictSnap.Result.Status == "success" || conflictSnap.Run.Status != StatusPaused || len(conflictSnap.Requests) != limit {
+	if conflictErr != nil || conflictSnap.Result.Status != "incomplete" || conflictSnap.Run.Status != StatusCompleted || conflictSnap.Run.PauseReason != "" || len(conflictSnap.Requests) != 2 {
 		t.Fatal("predicate bypassed invalid cited evidence")
 	}
 	a, _ := newTestAgent(t, resultProvider{plain: true})

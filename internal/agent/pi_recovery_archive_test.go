@@ -29,7 +29,7 @@ func TestPiRecoveryMissingArchiveDoesNotUseCurrentCatalog(t *testing.T) {
 					t.Fatal(err)
 				}
 				recovery, pending, err := a.preparePiRecovery(id)
-				if !errors.Is(err, errPiRecoveryArchiveMissing) || pending || len(recovery.Tools) != 0 {
+				if !errors.Is(err, errPiRecoveryArchiveMissing) || pending || len(recovery.Request.Tools) != 0 {
 					t.Fatalf("current catalog substituted for missing archive: %+v %v %v", recovery, pending, err)
 				}
 				after, loadErr := store.Load(id)

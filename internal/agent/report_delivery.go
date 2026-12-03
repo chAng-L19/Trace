@@ -31,6 +31,26 @@ func reportDeliveryPending(s *Snapshot) bool {
 	return s.ReportDelivery != nil && s.ReportDelivery.Pending && s.Run.Status != StatusCancelled
 }
 
+// Retire report-only scheduling state while retaining missing-document diagnostics.
+func retireAutomaticReportWait(s *Snapshot) bool {
+	if !reportDeliveryPending(s) && !reportPause(s.Run) {
+		return false
+	}
+	pending := reportDeliveryPending(s)
+	if s.ReportDelivery != nil {
+		s.ReportDelivery.Pending = false
+	}
+	if reportPause(s.Run) || s.Run.Status == StatusRunning && pending {
+		s.Run.Status, s.Run.PauseReason = StatusCompleted, ""
+		if len(pendingToolCalls(s)) > 0 {
+			s.Run.Status = StatusPaused
+		} else if runningChildCount(s.Workers) > 0 {
+			s.Run.Status = StatusRunning
+		}
+	}
+	return true
+}
+
 func reportDeliveryBlocked(s *Snapshot) bool {
 	return reportDeliveryPending(s) && (s.Run.PauseReason == "report_delivery_error" || s.Run.PauseReason == "report_delivery_no_progress")
 }

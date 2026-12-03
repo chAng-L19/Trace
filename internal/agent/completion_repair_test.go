@@ -3,13 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"reflect"
 	"testing"
 )
 
-func TestCompletionReferenceRepairPiUsesExistingOutput(t *testing.T) {
+func TestCompletionReferenceRepairPiStopsWithIncompleteResult(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "report.md")
@@ -23,8 +24,14 @@ func TestCompletionReferenceRepairPiUsesExistingOutput(t *testing.T) {
 					return ModelResponse{ToolCalls: []ToolCall{{ID: "proof", Name: "exec", Arguments: `{"command":"printf already-observed-proof"}`}}}, nil
 				}
 				if calls == 2 {
-					args, _ := json.Marshal(ArtifactRegistration{Path: path, Purpose: "saved report"})
+					args, err := json.Marshal(ArtifactRegistration{Path: path, Purpose: "saved report"})
+					if err != nil {
+						return ModelResponse{}, err
+					}
 					return ModelResponse{ToolCalls: []ToolCall{{ID: "registration", Name: "artifact_register", Arguments: string(args)}}}, nil
+				}
+				if calls > 3 {
+					return ModelResponse{}, fmt.Errorf("invalid references requested an extra model turn")
 				}
 				ids := map[string]string{}
 				for _, message := range request.Messages {
@@ -36,16 +43,11 @@ func TestCompletionReferenceRepairPiUsesExistingOutput(t *testing.T) {
 						ids[message.ToolCallID] = result.EvidenceID
 					}
 				}
-				claim := Result{Status: "success", EvidenceIDs: []string{ids["proof"]}, Answers: []Answer{{Value: "already-observed-proof", EvidenceIDs: []string{ids["proof"]}}}}
-				if calls == 3 || calls == 4 {
-					claim.EvidenceIDs = append(claim.EvidenceIDs, ids["registration"])
-				} else {
-					if calls != 5 || !strings.Contains(lastConversationMessage(request).Content, "evidence_not_observation") {
-						t.Error("missing precise correction")
-					}
-					claim.ArtifactEvidenceIDs = []string{ids["registration"]}
+				claim := Result{Status: "success", EvidenceIDs: []string{ids["proof"], ids["registration"]}, Answers: []Answer{{Value: "already-observed-proof", EvidenceIDs: []string{ids["proof"]}}}}
+				body, err := json.Marshal(map[string]Result{"trace_result": claim})
+				if err != nil {
+					return ModelResponse{}, err
 				}
-				body, _ := json.Marshal(map[string]Result{"trace_result": claim})
 				return ModelResponse{Content: fixtureReport(string(body))}, nil
 			})
 			a, store := newTestAgent(t, provider)
@@ -66,12 +68,13 @@ func TestCompletionReferenceRepairPiUsesExistingOutput(t *testing.T) {
 			}
 			a.SetRequireVerifiedCompletion(true)
 			s, err := a.Run(context.Background(), createTestRun(t, a))
-			if err != nil || s.Run.Status != StatusCompleted || s.Result.Status != "success" || calls != 5 || len(s.Actions) != 2 {
-				t.Fatalf("correction replayed target or dropped delivery: calls=%d run=%+v result=%+v err=%v", calls, s.Run, s.Result, err)
+			if err != nil || s.Run.Status != StatusCompleted || s.Result.Status != "incomplete" || calls != 3 || len(s.Actions) != 2 {
+				t.Fatalf("invalid references retried execution or became success: calls=%d run=%+v result=%+v err=%v", calls, s.Run, s.Result, err)
 			}
-			if s.Actions[0].Name != "exec" || s.Actions[1].Name != "artifact_register" || !a.reportFilesComplete(&s) {
-				t.Fatal("missing original evidence or complete bilingual reports")
+			if s.Actions[0].Name != "exec" || s.Actions[1].Name != "artifact_register" || len(s.Result.Answers) != 1 || !s.Result.Answers[0].Verified {
+				t.Fatal("completion discarded the supported answer or original observations")
 			}
+			resultValidationIssue(t, &s, "evidence_not_observation", "evidence_ids", s.Actions[1].Result.EvidenceID, -1, true)
 		})
 	}
 }
@@ -86,69 +89,57 @@ func referenceRepairFixture(t *testing.T) (Snapshot, Result) {
 	return s, claim
 }
 
-func TestCompletionReferenceRepairConvergesWithoutReplay(t *testing.T) {
+func TestCompletionReferenceRepairDoesNotReplayOrRequestCorrection(t *testing.T) {
 	s, claim := referenceRepairFixture(t)
-	before := valueHash([]any{s.Actions, s.Evidence, s.Requests, s.Responses})
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || s.Events[len(s.Events)-1].Type != "completion_reference_repair" {
-		t.Fatalf("missing correction-only turn: %+v", s.Run)
+	before := s
+	if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || !s.Result.Answers[0].Verified {
+		t.Fatalf("bad reference did not retain the honest partial result: %+v", s.Result)
 	}
-	if !strings.Contains(s.Messages[len(s.Messages)-1].Content, "registration") || !strings.Contains(s.Messages[len(s.Messages)-1].Content, "Do not repeat target requests") || before != valueHash([]any{s.Actions, s.Evidence, s.Requests, s.Responses}) {
-		t.Fatal("audit did not identify the existing bad reference without execution")
+	if !reflect.DeepEqual(s.Messages, before.Messages) || !reflect.DeepEqual(s.Events, before.Events) || !reflect.DeepEqual(s.Actions, before.Actions) || !reflect.DeepEqual(s.Requests, before.Requests) || !reflect.DeepEqual(s.Responses, before.Responses) {
+		t.Fatal("reference diagnostics triggered an automatic correction")
 	}
-	// Fresh target output and heartbeat timestamps do not repair the same bad ref.
-	resultValidationSource(t, &s, "unnecessary-replay", "exec", "exec", "flag{already-verified}; fresh date")
-	addEvent(&s, "model_stream", "heartbeat", nil)
-	resultValidationClaim(t, &s, claim)
-	if !continueForEvidence(&s) || s.Run.Status != StatusRunning || s.Run.PauseReason != "" {
-		t.Fatalf("unchanged bookkeeping fault stopped automatic repair: %+v", s.Run)
-	}
-	if len(s.Result.Answers) != 1 || !s.Result.Answers[0].Verified || s.Result.Status == "success" || s.Run.Budget != (Budget{}) {
-		t.Fatal("blocked correction discarded partial proof, accepted bad result or installed a budget")
-	}
-	before = valueHash([]any{s.Actions, s.Evidence, s.Requests, s.Responses})
 	claim.EvidenceIDs = []string{"proof"}
 	resultValidationClaim(t, &s, claim)
-	if continueForEvidence(&s) || s.Result.Status != "success" || before != valueHash([]any{s.Actions, s.Evidence, s.Requests, s.Responses}) {
-		t.Fatalf("existing evidence could not complete: %+v", s.Result)
+	if continueForEvidence(&s) || s.Result.Status != "success" || !reflect.DeepEqual(s.Actions, before.Actions) || !reflect.DeepEqual(s.Requests, before.Requests) {
+		t.Fatalf("an explicit correction could not reuse existing observations: %+v", s.Result)
 	}
 }
 
-func TestCompletionReferenceRepairRespectsSolvingAndExplicitBudget(t *testing.T) {
+func TestCompletionAcceptanceGapsDoNotRequestCorrection(t *testing.T) {
 	for _, test := range []struct {
 		name string
 		edit func(*Snapshot, *Result)
 	}{
-		{"active-worker", func(s *Snapshot, _ *Result) { s.Workers = []AgentWorker{{ID: "active", Status: "running"}} }},
-		{"pending-task", func(s *Snapshot, _ *Result) { s.Plan.Tasks = []PlanTask{{ID: "todo", Status: "pending"}} }},
 		{"required-check", func(s *Snapshot, _ *Result) {
-			s.Requirements = []VerificationRequirement{{ID: "required", Description: "another required observation"}}
+			s.Requirements = []VerificationRequirement{{ID: "required", Description: "another required observation", Category: "goal", Predicate: EvidencePredicate{Kind: "equals", Value: "required-output"}}}
 		}},
-		{"fabricated-answer", func(_ *Snapshot, r *Result) { r.Answers[0].Value = "invented" }},
+		{"missing-answer-source", func(_ *Snapshot, r *Result) { r.Answers[0].EvidenceIDs = []string{"missing-source"} }},
 		{"uncertain-source", func(s *Snapshot, _ *Result) { s.Actions[0].Status = "uncertain" }},
 		{"missing-predicate", func(s *Snapshot, _ *Result) { s.Run.SuccessContains = "not-observed" }},
+		{"root-contract", func(s *Snapshot, _ *Result) {
+			s.RootContract = &RootContract{Version: 1, RequirementIDs: []string{"missing"}}
+		}},
+		{"work-progress", func(s *Snapshot, _ *Result) {
+			s.Plan.WorkProgress = []WorkProgress{{WorkReference: WorkReference{TaskID: "task", ItemID: "item"}, Status: "invalid", Reason: "required coverage unavailable"}}
+		}},
+		{"explicit-budget", func(s *Snapshot, _ *Result) { s.Run.Budget.MaxModelRequests = len(s.Requests) }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			s, claim := referenceRepairFixture(t)
+			if test.name != "explicit-budget" {
+				claim.EvidenceIDs = []string{"proof"}
+			}
 			test.edit(&s, &claim)
 			resultValidationClaim(t, &s, claim)
-			if deferResultReferenceRepair(&s, nil) {
-				t.Fatal("ordinary solving entered the reference-only stop path")
+			messages, events, requests := len(s.Messages), len(s.Events), len(s.Requests)
+			if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || len(s.Messages) != messages || len(s.Events) != events || len(s.Requests) != requests {
+				t.Fatalf("acceptance gap scheduled correction or changed outcome: run=%+v result=%+v", s.Run, s.Result)
 			}
 		})
 	}
-	s, _ := referenceRepairFixture(t)
-	s.Run.Budget.MaxModelRequests = len(s.Requests)
-	if !deferResultReferenceRepair(&s, nil) || s.Run.PauseReason != "model request budget exhausted" {
-		t.Fatalf("explicit budget lost precedence: %+v", s.Run)
-	}
-	for _, e := range s.Events {
-		if e.Type == "completion_reference_repair" {
-			t.Fatal("spent a correction turn after explicit budget exhaustion")
-		}
-	}
 }
 
-func TestCompletionReferenceRepairPersistsAndAcceptsNewInput(t *testing.T) {
+func TestCompletionReferenceRepairPersistsIncompleteResult(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			var store *Store
@@ -169,14 +160,9 @@ func TestCompletionReferenceRepairPersistsAndAcceptsNewInput(t *testing.T) {
 			_, err = store.Update(created.Run.ID, func(s *Snapshot) error {
 				resultValidationSource(t, s, "proof", "exec", "exec", "observed")
 				resultValidationSource(t, s, "registration", "artifact_register", "builtin", "registered")
-				claim := Result{Status: "success", EvidenceIDs: []string{"proof", "registration"}, Answers: []Answer{{Value: "observed", EvidenceIDs: []string{"proof"}}}}
-				resultValidationClaim(t, s, claim)
-				if !deferResultReferenceRepair(s, nil) {
-					t.Fatal("missing initial repair")
-				}
-				resultValidationClaim(t, s, claim)
-				if !deferResultReferenceRepair(s, nil) {
-					t.Fatal("missing blocked repair")
+				resultValidationClaim(t, s, Result{Status: "success", EvidenceIDs: []string{"proof", "registration"}, Answers: []Answer{{Value: "observed", EvidenceIDs: []string{"proof"}}}})
+				if continueForEvidence(s) {
+					t.Fatal("invalid reference did not end the turn")
 				}
 				return nil
 			})
@@ -189,17 +175,17 @@ func TestCompletionReferenceRepairPersistsAndAcceptsNewInput(t *testing.T) {
 			}
 			defer reopened.Close()
 			s, err := reopened.Load(created.Run.ID)
-			if err != nil || s.Run.Status != StatusRunning || s.Run.PauseReason != "" || !s.Result.Answers[0].Verified {
-				t.Fatalf("reload discarded correction state: %+v %v", s.Result, err)
+			if err != nil || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || len(s.Result.Answers) != 1 || !s.Result.Answers[0].Verified {
+				t.Fatalf("reload changed the partial outcome: %+v %v", s.Result, err)
 			}
-			s.Messages = append(s.Messages, Message{Role: "user", Content: "Use the saved proof and repair only the JSON references."})
-			if !deferResultReferenceRepair(&s, nil) || s.Run.Status != StatusRunning {
-				t.Fatal("new explicit input did not permit a fresh correction")
+			messages, events := len(s.Messages), len(s.Events)
+			if continueForEvidence(&s) || len(s.Messages) != messages || len(s.Events) != events {
+				t.Fatal("reload restarted an acceptance correction")
 			}
 			s.Run.Status = StatusCancelled
 			refreshResult(&s)
-			if s.Result.Status == "success" || s.Result.Status == "incomplete" {
-				t.Fatal("stale completion pause overrode cancellation")
+			if s.Result.Status != "cancelled" {
+				t.Fatal("partial result overrode cancellation")
 			}
 		})
 	}

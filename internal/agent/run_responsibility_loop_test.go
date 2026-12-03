@@ -67,10 +67,10 @@ func TestRunResponsibilityPiRootDispatchWorkerReceiptAcceptance(t *testing.T) {
 					}
 					return ModelResponse{}, fmt.Errorf("unexpected Worker turn %d", n)
 				}
-				if !responsibilityHasTool(request, "read") || !responsibilityHasTool(request, "exec") {
+				if !responsibilityHasTool(request, "read") || !responsibilityHasTool(request, "exec") || !responsibilityHasTool(request, "write") || !responsibilityHasTool(request, "edit") || !responsibilityHasTool(request, "read_skill") {
 					return ModelResponse{}, fmt.Errorf("root lost its core tools on turn %d", n)
 				}
-				for _, name := range []string{"write", "edit", "read_skill", "artifact_register", "source_search", "task_claim", "task_complete"} {
+				for _, name := range []string{"artifact_register", "source_search", "task_claim", "task_complete"} {
 					if responsibilityHasTool(request, name) {
 						return ModelResponse{}, fmt.Errorf("root exposed %s on turn %d", name, n)
 					}
@@ -275,9 +275,9 @@ func TestCoordinatorSelectionReceiptMatchesProviderSchema(t *testing.T) {
 func TestRunResponsibilityPiHiddenExecutionToolHasNoSideEffects(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "forbidden-write")
-			args := string(mustResponsibilityJSON(t, map[string]string{"path": path, "content": "forbidden"}))
-			p := manualProvider(ToolCall{ID: "hidden-write", Name: "write", Arguments: args})
+			path := filepath.Join(t.TempDir(), "unregistered-artifact")
+			args := string(mustResponsibilityJSON(t, map[string]string{"path": path, "purpose": "unselected call"}))
+			p := manualProvider(ToolCall{ID: "hidden-artifact", Name: "artifact_register", Arguments: args})
 			a, _ := responsibilityAgent(t, backend, p)
 			root, err := a.Create("delegate execution")
 			if err != nil {
@@ -285,19 +285,19 @@ func TestRunResponsibilityPiHiddenExecutionToolHasNoSideEffects(t *testing.T) {
 			}
 			s, err := a.Run(piMigrationContext(t), root.Run.ID)
 			responsibilityNotExecuted(t, s, err)
-			if s.Evidence[0].CallID != "hidden-write" {
+			if s.Evidence[0].CallID != "hidden-artifact" {
 				t.Fatalf("schema rejection settled the wrong call: %s", s.Evidence[0].CallID)
 			}
 			if s.Run.Status != StatusCompleted || len(s.Requests) != 2 || len(s.Workers) != 0 {
 				t.Fatalf("hidden call did not settle once: run=%+v requests=%d", s.Run, len(s.Requests))
 			}
 			for _, req := range s.Requests {
-				if responsibilityHasTool(req, "write") {
+				if responsibilityHasTool(req, "artifact_register") {
 					t.Fatal("root request exposed hidden execution tool")
 				}
 			}
 			if _, err := os.Stat(path); !os.IsNotExist(err) {
-				t.Fatal("pi executed hidden write")
+				t.Fatal("pi created an unselected artifact")
 			}
 		})
 	}

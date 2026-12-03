@@ -286,7 +286,7 @@ func (a *Agent) sourceSearch(ctx context.Context, runID string, call ToolCall) (
 			return out, nil
 		}
 		ref.MIMEType, ref.Name = "application/json", req.Source+"-response.json"
-		ref.Purpose = "Audit-only raw receipt; model access uses normalized items and status."
+		ref.Purpose = "Original search response; normalized candidates and status are available separately."
 		out.Raw = &ref
 	}
 	if readErr != nil || len(raw) > responseLimit {

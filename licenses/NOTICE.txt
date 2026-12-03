@@ -50,6 +50,11 @@ Commit: 8e7e0ea67552383851dfcabfba0c4e9c8d007878; AGPL-3.0, retained in Cairn-AG
 References: Sapper description/doc and intent/fact separation; Cairn claim-before-execution,
 conclusion-before-completion and server/static/index.html buildElements/updateGraph.
 Trace adapts these behaviors to its existing Go Store, worker tree, source-bound report
-receipts and exploration projection. No second scheduler, runtime or graph ledger is imported.
+receipts and exploration projection. Runtime follow-up (2026-12-03) also references
+Sapper lib/sapper.py conclude_with_new_fact/_board_summary and Cairn scheduler/loop.py
+claim conflict and single-future exception handling for saved child observations and
+local tool-conflict feedback. The verification cleanup also follows their fact/intent separation:
+execution completion and optional result assessments do not force checksum entry, report translation
+or corrective model turns. No second scheduler, runtime or graph ledger is imported.
 Fixed step budgets, retries of unknown effects and failure-triggered resource closure are not adopted.
 Existing Muteki and ARTEX source attributions continue to identify earlier adaptations.

@@ -85,6 +85,13 @@ func retiredBuiltinPrompt(hash string) bool {
 		return true
 	case "7dae9c2dcaa8d1af5d1cf93bb82eeb5ceecf3987ad8e20ef387a2cc7d6f357ec": // agent + worker + recon
 		return true
+	// 3b396af canonical built-in composition(s).
+	case "0d1f5ecda84acc621b14149cc83edae0b9d250734d113a9b590981e833b5ad38": // agent + coordinator
+		return true
+	case "80042c543385bb62446f5a000b65005f1b35cec163b69c54f0e4cf8683522a68": // agent + worker
+		return true
+	case "d5f31d9e8a9bedb4706e4d3ec2642212d01a884ef4eaac32c85a53f368d7a1ae": // agent + recon
+		return true
 	// 4f789be canonical built-in composition(s).
 	case "c907ed6856b253a22904c66753640955af46fe4216cd10df63625528b31f3c24": // agent + coordinator
 		return true
@@ -106,15 +113,8 @@ func runtimePrompt(s *Snapshot) string {
 	}
 	note := "\nRuntime delivery policy:"
 	if old {
-		note = "\nCurrent runtime instructions supersede the built-in delegation-only and mandatory work_items instructions above: use current ownership and admitted capabilities for simple work; delegate independent work, never duplicate an owner. work_items are optional unless already declared. Estimates are not deadlines. The managed CLI is curl-cffi; native curl retains its standard syntax. TLS verification is the default; only an explicit override applies, never automatic fallback or replay. Keep goals, constraints, hints, acceptance, scope, source identities and delivery commitments. Runtime delivery policy:"
+		note = "\nCurrent runtime instructions supersede the built-in delegation-only and mandatory work_items instructions above: use current ownership and admitted capabilities for simple work; delegate independent work, never duplicate an owner. work_items are optional unless already declared. Estimates are not deadlines. The managed CLI is curl-cffi; native curl retains its standard syntax. TLS verification is the default; only an explicit override applies, never automatic fallback or replay. Keep goals, constraints, hints, scope, source identities and user-requested deliverables. Checks, hash entry, checkpoints and report formatting are diagnostics rather than prerequisites for actions or ending a turn. Runtime delivery policy:"
 	}
-	switch s.Run.ReportPolicy {
-	case "on_request":
-		note += " Use short internal handoffs unless an explicit report or existing receipt requires delivery."
-	case "final":
-		note += " Deliver the bilingual final report and any explicit or previously committed intermediate reports."
-	default:
-		note += " This Run retains legacy bilingual delivery for each reportable stage and the final report."
-	}
+	note += " Respond in the user's language and fulfill explicit report requests. Missing translations, old acceptance checks, source hashes or report files do not require extra model turns, tool restrictions or a pause. Preserve incomplete outcomes and unknown execution honestly."
 	return s.Prompt + note
 }

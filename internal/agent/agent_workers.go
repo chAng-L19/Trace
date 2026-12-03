@@ -308,6 +308,11 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 		}
 	}
 	frontierBefore := valueHash(before.Plan.Frontier)
+	observationBefore := map[string]string{}
+	firstObservation := true
+	if baseline, ok := ctx.Value(workerObservationBaselineKey{}).(map[string]string); ok {
+		observationBefore, firstObservation = baseline, false
+	}
 	load := func(why string) (Snapshot, error) {
 		if reason != nil {
 			*reason = why
@@ -338,6 +343,20 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 			}
 		}
 		first = false
+		observationsChanged := false
+		observations, err := a.runningWorkerObservations(ctx, id)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		for _, row := range observations {
+			fingerprint := workerObservationFingerprint(row)
+			if previous, ok := observationBefore[row.WorkerID]; !firstObservation && (!ok || previous != fingerprint) {
+				observationsChanged = true
+			}
+			observationBefore[row.WorkerID] = fingerprint
+		}
+		firstObservation = false
+		changed = changed || observationsChanged
 		for _, m := range snap.WorkerMessages {
 			changed = changed || (m.To == "parent" && workerMessageWakes(m))
 		}

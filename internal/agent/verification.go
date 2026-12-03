@@ -263,9 +263,6 @@ func ValidateRequirements(requirements []VerificationRequirement) error {
 		if err := validatePredicate(r.Predicate); err != nil {
 			return err
 		}
-		if r.Category == "cleanup" && (r.ToolID == "" || len(r.ArgumentsHash) != 64) {
-			return fmt.Errorf("cleanup requires an explicit probe tool and arguments SHA256")
-		}
 	}
 	return nil
 }
@@ -341,9 +338,9 @@ func observationAction(a Action) bool {
 	return a.Adapter == "exec" || a.Adapter == "local" || a.Adapter == "mcp" || a.Adapter == "builtin" && (a.Name == "read" || a.Name == "artifact_read")
 }
 
-// A cleanup probe says nothing about later effects. Unknown external calls are
-// treated as potential mutations; bookkeeping and the declared probes are not.
-func cleanupFreshnessFloor(s *Snapshot) int {
+// Only the current check's verified probe executions are excluded. Matching
+// stdout or optional selectors cannot make another action a cleanup probe.
+func cleanupFreshnessFloor(s *Snapshot, probeIDs ...string) int {
 	floor := 0
 	// Children may mutate the same target until they have stopped. Their own
 	// evidence stays in the child ledger; the parent settlement event is enough
@@ -366,8 +363,11 @@ func cleanupFreshnessFloor(s *Snapshot) int {
 			continue
 		}
 		probe := false
-		for _, r := range s.Requirements {
-			if r.Category == "cleanup" && r.ToolID == a.Name && r.ArgumentsHash != "" && r.ArgumentsHash == probeArgumentsHash(a) {
+		for _, e := range s.Evidence {
+			if !hasString(probeIDs, e.ID) || e.RequestID != a.RequestID || e.CallID != a.CallID {
+				continue
+			}
+			if a.Status == "completed" && a.Result != nil && a.Result.EvidenceID == e.ID && evidenceApplicable(s, e) && verifyEvidence(s, &e) == "verified" {
 				probe = true
 				break
 			}
@@ -490,126 +490,26 @@ func verificationContext(s *Snapshot) string {
 	return "\nRuntime verification contract (data): apply only declared local requirements. success_contains is a separate stdout predicate, not a requirement ID. verification_status returns the full contract, check history and source locators.\n" + string(b)
 }
 
-// RequireVerifiedCompletion separates autonomous task completion from a chat turn.
-// The setting is persisted on creation so resume cannot silently weaken it.
+// SetRequireVerifiedCompletion records the requested evidence policy.
+// The persisted policy does not schedule additional model turns.
 func (a *Agent) SetRequireVerifiedCompletion(required bool) {
 	a.requireVerifiedCompletion = required
 }
 
-const workerOutcomeHandoffReason = "delegated execution needs a trace_result handoff using existing observations: declare success, failed or incomplete and retain supported answers, evidence_ids and remaining work; do not repeat target execution to format the handoff"
-
-func outcomeHandoffPending(s *Snapshot) bool {
-	if s.Run.ParentRunID == "" || s.Run.ParentTaskID == "" || s.WorkerContext == nil {
-		return false
-	}
-	final, _ := finalReportContent(s)
-	if _, present := traceResultEnvelope(final); present {
-		return false
-	}
-	for i := len(s.Events) - 1; i >= 0; i-- {
-		event := s.Events[i]
-		if strings.HasPrefix(event.Type, "worker_message:") {
-			var delivery workerDeliveryMarker
-			raw, _ := json.Marshal(event.Data)
-			if json.Unmarshal(raw, &delivery) != nil || delivery.Coalesced || delivery.MessageID == "" || delivery.RepresentativeID != delivery.MessageID || event.Type != "worker_message:"+delivery.MessageID || delivery.InboxRunID == "" || delivery.HistoryMessageID != workerHistoryMessageID(delivery.InboxRunID, delivery.MessageID) {
-				continue
-			}
-			if delivery.Receiver != nil && delivery.Receiver.RunID != s.Run.ID {
-				continue
-			}
-			added := false
-			for _, message := range s.Messages {
-				added = added || message.ID == delivery.HistoryMessageID && message.Role == "user"
-			}
-			for _, previous := range s.Events[:i] {
-				if previous.Type == event.Type {
-					added = false // A retry marker cannot add the same history twice.
-					break
-				}
-			}
-			if added {
-				return false
-			}
-		}
-		switch event.Type {
-		case "message_added", "message_consumed":
-			return false // New business input supersedes a formatting-only turn.
-		case "completion_deferred", "completion_stalled":
-			var audit struct {
-				Reasons []string `json:"reasons"`
-			}
-			raw, _ := json.Marshal(s.Events[i].Data)
-			if json.Unmarshal(raw, &audit) != nil {
-				return false
-			}
-			return len(audit.Reasons) == 1 && audit.Reasons[0] == workerOutcomeHandoffReason
-		}
-	}
-	return false
-}
-
+// Completion diagnostics describe the result. Live children wait through the
+// scheduler; stopped or uncertain execution never requests a corrective turn.
 func continueForEvidence(s *Snapshot) bool {
 	refreshResult(s)
 	if reason := planDispositionFailure(s); reason != "" {
-		// Business disposition is a terminal failure, not an acceptance waiver.
-		// Persist the root outcome so resume and Result cannot reinterpret it.
 		s.Run.Status, s.Run.Error = StatusFailed, reason
 		refreshResult(s)
 		addEvent(s, "plan_failed", "计划已终结，未满足的目标保持失败", map[string]string{"reason": reason})
-		return true // Completion handled; finishPiTurn ends on StatusFailed.
+		return true
 	}
-	var reasons []string
-	if err := toolCleanupError(*s); err != nil {
-		reasons = append(reasons, "local process cleanup remains unresolved: "+err.Error())
+	if runningChildCount(s.Workers) > 0 {
+		// waitPiWorkers waits for a new child observation before another turn.
+		s.Run.Status, s.Run.PauseReason = StatusRunning, ""
+		return true
 	}
-	reasons = append(reasons, rootContractGaps(s)...)
-	reasons = append(reasons, workProgressGaps(s)...)
-	if s.Run.RequireVerifiedCompletion && s.Result.Status != "success" {
-		reasons = append(reasons, "autonomous task has no verified final result: "+s.Result.TerminalReason)
-	}
-	if missing := unmetRequirements(s); len(missing) > 0 {
-		reasons = append(reasons, "unmet verification requirements: "+strings.Join(missing, ", "))
-	}
-	for _, t := range s.Plan.Tasks {
-		if !taskSatisfiedForRoot(s, t) {
-			reasons = append(reasons, "unresolved planned task: "+t.ID)
-		}
-	}
-	for _, w := range s.Workers {
-		if workerUnsettled(s, w) {
-			reasons = append(reasons, "unresolved worker or cleanup: "+w.ID)
-		}
-	}
-	if s.Run.SuccessContains != "" && s.Result.Status != "success" {
-		reasons = append(reasons, fmt.Sprintf("persisted stdout-contains predicate %q has not passed: %s; inspect actual tool stdout and the final claim's evidence_ids/answers, not evidence_check with an invented requirement ID", s.Run.SuccessContains, s.Result.TerminalReason))
-	}
-	if final, _ := finalReportContent(s); final != "" {
-		claim, present := traceResultEnvelope(final)
-		delegated := s.Run.ParentRunID != "" && s.Run.ParentTaskID != "" && s.WorkerContext != nil
-		// Muteki a73535a worker_result.py: publish the outcome before concluding
-		// its intent. Reuse pi's audit turn and the existing source ledger.
-		if !present && delegated && s.Result.Status == "incomplete" {
-			for _, action := range s.Actions {
-				if action.Result != nil && (observationAction(action) || action.Name == "artifact_register") {
-					reasons = append(reasons, workerOutcomeHandoffReason)
-					break
-				}
-			}
-		}
-		// A non-strict worker may honestly hand partial work back to its parent.
-		// It does not waive checks, invalid references or a persisted predicate.
-		partialHandoff := delegated && !s.Run.RequireVerifiedCompletion && claim != nil && claim.Status == "incomplete" && len(reasons) == 0
-		for _, issue := range s.Result.ValidationIssues {
-			if issue.Blocking && issue.Code != "outcome_evidence_missing" {
-				partialHandoff = false
-			}
-		}
-		if present && (claim == nil || claim.Status != "failed") && s.Result.Status != "success" && !partialHandoff {
-			reasons = append(reasons, "structured final result remains incomplete: "+s.Result.TerminalReason)
-		}
-	}
-	if len(reasons) == 0 {
-		return false
-	}
-	return deferIncompleteCompletion(s, reasons)
+	return false
 }

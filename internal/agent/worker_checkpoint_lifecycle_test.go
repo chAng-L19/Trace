@@ -142,7 +142,7 @@ func TestWorkerCheckpointSurvivesReopenAndActualCompaction(t *testing.T) {
 	}
 }
 
-func TestWorkerCheckpointProjectionRejectsChangedInstanceOrDeletedIdentity(t *testing.T) {
+func TestWorkerCheckpointProjectionPreservesChangedBodyAndRejectsDeletedIdentity(t *testing.T) {
 	for _, mutation := range []string{"instance", "source_deleted", "parent_deleted", "receiver_deleted", "source_worker", "source_task", "receiver_worker"} {
 		t.Run(mutation, func(t *testing.T) {
 			a, store, parent, source, _ := checkpointSourceFixture(t)
@@ -205,6 +205,12 @@ func TestWorkerCheckpointProjectionRejectsChangedInstanceOrDeletedIdentity(t *te
 			}
 			after := contextFromRequest(t, ModelRequest{Messages: []Message{{Role: "user", Content: a.workerContextProjection(&child)}}})
 			ref := after.Handoffs[0]
+			if mutation == "instance" {
+				if ref.Status != "changed" || ref.Checkpoint == nil || ref.Checkpoint.Instance != "replacement-instance:90" || workerContextHash(child.WorkerContext) != original {
+					t.Fatalf("changed checkpoint body/diagnostic or original manifest lost: %+v", ref)
+				}
+				return
+			}
 			if ref.Status == "available" || ref.Checkpoint != nil || len(ref.Evidence) != 0 || workerContextHash(child.WorkerContext) != original {
 				t.Fatalf("changed/deleted source reused as current fact: %+v", ref)
 			}

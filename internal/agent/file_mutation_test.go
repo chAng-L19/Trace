@@ -152,7 +152,7 @@ func TestFileMutationConcurrentEditsPreserveIndependentChanges(t *testing.T) {
 	}
 }
 
-func TestFileMutationExpectedHashCheckedAfterAcquiringLock(t *testing.T) {
+func TestFileMutationWriteUsesCurrentFileAfterAcquiringLock(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "shared.txt")
 	if err := os.WriteFile(path, []byte("old"), 0600); err != nil {
 		t.Fatal(err)
@@ -163,7 +163,7 @@ func TestFileMutationExpectedHashCheckedAfterAcquiringLock(t *testing.T) {
 	}
 	result := make(chan error, 1)
 	go func() {
-		_, err := fileOperation("write", FileRequest{Path: path, Content: "lost update", ExpectedHash: promptHash("old")})
+		_, err := fileOperation("write", FileRequest{Path: path, Content: "explicit replacement"})
 		result <- err
 	}()
 	if err := os.WriteFile(path, []byte("new"), 0600); err != nil {
@@ -171,12 +171,12 @@ func TestFileMutationExpectedHashCheckedAfterAcquiringLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	unlock()
-	if err := <-result; err == nil || !strings.Contains(err.Error(), "hash mismatch") {
-		t.Fatalf("stale write: %v", err)
+	if err := <-result; err != nil {
+		t.Fatalf("explicit write rejected: %v", err)
 	}
 	value, err := os.ReadFile(path)
-	if err != nil || string(value) != "new" {
-		t.Fatalf("failed write mutated file: %q %v", value, err)
+	if err != nil || string(value) != "explicit replacement" {
+		t.Fatalf("write did not replace the current file: %q %v", value, err)
 	}
 }
 

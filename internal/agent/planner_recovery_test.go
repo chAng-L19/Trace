@@ -179,22 +179,46 @@ func TestPlannerRevokesInvalidChildEvidence(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			want := "completed"
+			if mutation == "missing_child" {
+				want = "uncertain"
+			}
 			coverage := Coverage(after)
-			if after.Plan.Tasks[0].Status != "uncertain" || coverage.Tested != 0 || coverage.ByStatus["uncertain"] != 3 || len(after.Plan.Frontier) != 0 {
+			if after.Plan.Tasks[0].Status != want || taskSatisfiedForRoot(&after, after.Plan.Tasks[0]) || coverage.Tested != 0 || coverage.ByStatus["uncertain"] != 3 {
 				t.Fatalf("stale derived proof: plan=%+v coverage=%+v", after.Plan, coverage)
 			}
-			if _, err = a.ClaimTask(id, "next", "test", 30); err == nil {
-				t.Fatal("invalid dependency accepted")
+			if mutation == "missing_child" {
+				if len(after.Plan.Frontier) != 0 {
+					t.Fatal("missing source unlocked dependencies")
+				}
+				if _, err = a.ClaimTask(id, "next", "test", 30); err == nil {
+					t.Fatal("missing source dependency accepted")
+				}
+				if _, err = a.DispatchTask(context.Background(), id, "next"); err == nil {
+					t.Fatal("missing source dependency dispatched")
+				}
+			} else {
+				if !hasString(after.Plan.Frontier, "next") || after.Workers[0].Status != "completed" || after.Workers[0].CleanupStatus != "completed" {
+					t.Fatalf("business invalidation changed settled execution: plan=%+v worker=%+v", after.Plan, after.Workers[0])
+				}
+				current, err := store.Load(w.RunID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if current.Run.Status != StatusCompleted || current.Result.Status != "incomplete" || len(current.Requests) != len(child.Requests) || len(current.Actions) != len(child.Actions) {
+					t.Fatalf("invalid source proof replayed execution or retained success: run=%s result=%+v", current.Run.Status, current.Result)
+				}
 			}
-			if _, err = a.DispatchTask(context.Background(), id, "next"); err == nil {
-				t.Fatal("invalid dependency dispatched")
+			reloaded, err := NewStore(store.root)
+			if err != nil {
+				t.Fatal(err)
 			}
-			reloaded, _ := NewStore(store.root)
+			t.Cleanup(func() { reloaded.Close() })
 			again, err := reloaded.Load(id)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if again.Plan.Tasks[0].Status != "uncertain" || again.Run.EventSeq != after.Run.EventSeq {
+			if again.Plan.Tasks[0].Status != want || again.Run.EventSeq != after.Run.EventSeq {
 				t.Fatal("invalidation not durable/idempotent")
 			}
 		})
@@ -222,8 +246,9 @@ func TestPlannerRevocationCascadesAndPersistsOnRejectedClaim(t *testing.T) {
 	if _, err = a.CompleteTask(id, "middle", "manual", "completed", nil); err != nil {
 		t.Fatal(err)
 	}
-	_, err = store.Update(w.RunID, func(s *Snapshot) error { s.Evidence[0].ContentHash = "changed"; return nil })
-	if err != nil {
+	// A missing execution source revokes completion and cascades; a stale
+	// business proof alone leaves completed dependencies runnable.
+	if err = os.Remove(filepath.Join(store.root, w.RunID+".json")); err != nil {
 		t.Fatal(err)
 	}
 	// No explicit parent read precedes claim: invalidation must commit even

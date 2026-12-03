@@ -33,8 +33,9 @@ func TestRuntimeAuditResultReportIsNotBusinessClaim(t *testing.T) {
 			if s.Result.Status != "incomplete" || s.Result.Summary != tc.summary || len(s.Result.EvidenceIDs) != 0 || len(s.Result.Answers) != 0 {
 				t.Fatalf("report supplied or revived a business claim: %+v", s.Result)
 			}
-			if !continueForEvidence(&s) || !outcomeHandoffPending(&s) {
-				t.Fatal("missing current business claim must use the existing outcome handoff")
+			messages, events := len(s.Messages), len(s.Events)
+			if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Result.Status != "incomplete" || len(s.Messages) != messages || len(s.Events) != events {
+				t.Fatal("missing business claim retried, became success or changed its sources")
 			}
 
 			// The same observation and claim are valid as a sibling of trace_report.

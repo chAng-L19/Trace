@@ -120,12 +120,12 @@ func TestRunResponsibilityInitialSchemaJSONSQLite(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				for _, name := range []string{"read", "exec", "plan", "worker_dispatch", "worker_message", "worker_wait", "artifact_read", "session_read", "tool_search", "tool_select"} {
+				for _, name := range []string{"read", "write", "edit", "read_skill", "exec", "plan", "worker_dispatch", "worker_message", "worker_wait", "artifact_read", "session_read", "tool_search", "tool_select"} {
 					if !responsibilityHasTool(req, name) {
 						t.Fatalf("coordinator missing %s", name)
 					}
 				}
-				for _, name := range []string{"write", "edit", "read_skill", "artifact_register", "source_search", "task_claim", "task_complete"} {
+				for _, name := range []string{"artifact_register", "source_search", "task_claim", "task_complete"} {
 					if responsibilityHasTool(req, name) {
 						t.Fatalf("coordinator exposed unselected schema %s", name)
 					}

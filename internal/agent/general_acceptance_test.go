@@ -146,7 +146,7 @@ func TestGeneralAgentCrossTaskAcceptance(t *testing.T) {
 			steps = append(steps, generalAcceptanceStep{"source", "read", generalArgs(FileRequest{Path: source})}, generalCheck("source-check", "source", "source"))
 			if mode == "code_fix_review" {
 				content = "assert 21 + 21 == 42\nprint('G7-code_fix_review')\n"
-				steps = append(steps, generalAcceptanceStep{"fix", "edit", generalArgs(FileRequest{Path: source, OldText: "20 + 21", NewText: "21 + 21", ExpectedHash: promptHash(input)})}, generalAcceptanceStep{"execute", "exec", generalArgs(map[string]any{"command": "python3 '" + source + "'", "timeout_seconds": 10})})
+				steps = append(steps, generalAcceptanceStep{"fix", "edit", generalArgs(FileRequest{Path: source, OldText: "20 + 21", NewText: "21 + 21"})}, generalAcceptanceStep{"execute", "exec", generalArgs(map[string]any{"command": "python3 '" + source + "'", "timeout_seconds": 10})})
 				requirements = append(requirements, VerificationRequirement{ID: "executed", Description: "actual patched code assertion", Category: "goal", ToolID: "exec", Predicate: EvidencePredicate{Kind: "equals", Value: marker + "\n"}})
 				steps = append(steps, generalCheck("execution-check", "execute", "executed"))
 			} else if mode == "file_analysis" {

@@ -2,8 +2,9 @@ package agent
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -89,6 +90,94 @@ func cleanupProofFixture(t *testing.T) (*Agent, *Store, string) {
 	return a, store, id
 }
 
+func TestCleanupProbeExpiresAfterMutationWithMatchingStdout(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, mutationOutput := range []string{"clean", "dirty"} {
+			t.Run(backend+"/"+mutationOutput, func(t *testing.T) {
+				ctx := context.Background()
+				target := filepath.Join(t.TempDir(), "cleanup-target")
+				quoted := "'" + strings.ReplaceAll(filepath.ToSlash(target), "'", "'\"'\"'") + "'"
+				probe := "if test ! -e " + quoted + "; then printf clean; else printf dirty; fi"
+				mutation := "printf changed > " + quoted + " && printf " + mutationOutput
+				cleanup := "rm -f " + quoted + " && printf clean"
+				calls := []ToolCall{}
+				for _, step := range []struct{ id, command string }{{"probe", probe}, {"mutation", mutation}, {"cleanup", cleanup}, {"fresh", probe}} {
+					calls = append(calls, ToolCall{ID: step.id, Name: "exec", Arguments: fmt.Sprintf(`{"command":%q}`, step.command)})
+				}
+				a, store := responsibilityAgent(t, backend, manualProvider(calls...))
+				id := createTestRun(t, a)
+				r := VerificationRequirement{ID: "cleanup", Description: "target absent after work", Category: "cleanup", Predicate: EvidencePredicate{Kind: "equals", Value: "clean"}}
+				if _, err := a.SetVerificationRequirements(id, []VerificationRequirement{r}); err != nil {
+					t.Fatal(err)
+				}
+				waitTestRun(t, a, id)
+				execute := func(callID, command string) Snapshot {
+					t.Helper()
+					s, err := a.executeCommand(ctx, id, callID, execShellArgv(command))
+					if err != nil {
+						t.Fatal(err)
+					}
+					action := s.Actions[len(s.Actions)-1]
+					if action.Result == nil {
+						t.Fatal("execution lost its result")
+					}
+					expected := "clean"
+					if command == mutation {
+						expected = mutationOutput
+					}
+					if output, ok := verifiedOutput(&s, action.Result.EvidenceID); !ok || output != expected {
+						t.Fatalf("expected verified stdout %q, got %q verified=%v", expected, output, ok)
+					}
+					return s
+				}
+				s := execute("probe", probe)
+				oldID := s.Actions[len(s.Actions)-1].Result.EvidenceID
+				s, err := a.CheckEvidence(ctx, id, r.ID, []string{oldID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if check := latestCheck(&s, r.ID); check == nil || check.Status != "pass" {
+					t.Fatalf("original cleanup probe did not pass: %+v", s.Checks)
+				}
+				status, pauseReason, requests := s.Run.Status, s.Run.PauseReason, len(s.Requests)
+				mutated := execute("mutation", mutation)
+				mutationID := mutated.Actions[len(mutated.Actions)-1].Result.EvidenceID
+				if content, err := os.ReadFile(target); err != nil || string(content) != "changed" {
+					t.Fatalf("mutation did not change the target: %q %v", content, err)
+				}
+				s, err = store.Load(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if check := latestCheck(&s, r.ID); check == nil || check.Status != "unknown" {
+					t.Fatalf("saved cleanup check survived later mutation with identical stdout: %+v", s.Checks)
+				}
+				if s.Run.Status != status || s.Run.PauseReason != pauseReason || len(s.Requests) != requests {
+					t.Fatalf("stale cleanup check changed scheduling: run=%+v requests=%d", s.Run, len(s.Requests))
+				}
+				s, err = a.CheckEvidence(ctx, id, r.ID, []string{oldID, mutationID})
+				if err != nil || latestCheck(&s, r.ID) == nil || latestCheck(&s, r.ID).Status != "unknown" {
+					t.Fatalf("combined old probe and later mutation waived freshness: checks=%+v err=%v", s.Checks, err)
+				}
+				execute("cleanup", cleanup)
+				s = execute("fresh", probe)
+				freshID := s.Actions[len(s.Actions)-1].Result.EvidenceID
+				status = s.Run.Status
+				s, err = a.CheckEvidence(ctx, id, r.ID, []string{freshID})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if check := latestCheck(&s, r.ID); check == nil || check.Status != "pass" || len(s.Checks) != 3 || s.Checks[0].Status != "unknown" || s.Checks[1].Status != "unknown" {
+					t.Fatalf("fresh probe did not pass independently of stale check: %+v", s.Checks)
+				}
+				if s.Run.Status != status || s.Run.PauseReason != pauseReason || len(s.Requests) != requests {
+					t.Fatalf("freshness assessment changed scheduling: run=%+v requests=%d", s.Run, len(s.Requests))
+				}
+			})
+		}
+	}
+}
+
 func TestCleanupProbeMustStartAfterMutationSettles(t *testing.T) {
 	a, store, id := cleanupProofFixture(t)
 	entered, release := make(chan struct{}), make(chan struct{})
@@ -142,8 +231,7 @@ func TestCleanupRequiresProbeAfterWorkerSettlement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// An immutable receipt lets us test when an observation counts without
-	// granting an opaque command permission to run alongside a live owner.
+	// A cleanup receipt must observe the state after the retained visit settles.
 	args := fmt.Sprintf(`{"hash":%q}`, ref.Hash)
 	probe := ToolCall{ID: "probe", Name: "artifact_read", Arguments: args}
 	fresh := ToolCall{ID: "fresh", Name: probe.Name, Arguments: args}
@@ -157,26 +245,6 @@ func TestCleanupRequiresProbeAfterWorkerSettlement(t *testing.T) {
 	}
 	_, w := capacityFixtureChild(t, a, id, "0")
 	waitTestRun(t, a, id)
-
-	// Exercise a genuinely registered exec adapter with the same name and
-	// cleanup arguments. Its name never makes this operation read-only.
-	originalTool := a.registry.tools[probe.Name]
-	executable := originalTool
-	executable.Adapter = "exec"
-	a.registry.tools[probe.Name] = executable
-	_, err = a.executeAction(ctx, id, probe.ID, "exec", nil, func() ToolResult {
-		t.Fatal("opaque action reached execution with an active Worker")
-		return ToolResult{}
-	})
-	a.registry.tools[probe.Name] = originalTool
-	var busy *ExecutionIsolationError
-	if !errors.As(err, &busy) || busy.Owner != id+"/"+w.TaskID {
-		t.Fatalf("want the registered Worker owner, got %v", err)
-	}
-	s, err := store.Load(id)
-	if err != nil || len(s.Actions) != 0 || len(s.Evidence) != 0 {
-		t.Fatalf("denied probe left an intent or receipt: %v", err)
-	}
 
 	read := func(call ToolCall) string {
 		t.Helper()
@@ -207,7 +275,7 @@ func TestCleanupRequiresProbeAfterWorkerSettlement(t *testing.T) {
 	if err := settlementOperation(t, a, store, id, w, func(child *Snapshot) { child.Run.Status = StatusCompleted }); err != nil {
 		t.Fatal(err)
 	}
-	s, err = store.Load(id)
+	s, err := store.Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}

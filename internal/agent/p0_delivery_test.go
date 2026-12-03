@@ -222,8 +222,9 @@ func TestP0NaturalRootAndPendingStages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if planDispositionFailure(&s) != "" || !continueForEvidence(&s) || s.Run.Status == StatusCompleted || s.Run.Status == StatusFailed {
-		t.Fatal("failed stage or empty claim prematurely terminated root")
+	messages, events := len(s.Messages), len(s.Events)
+	if planDispositionFailure(&s) != "" || continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Result.Status != "incomplete" || len(s.Messages) != messages || len(s.Events) != events {
+		t.Fatal("pending stages were accepted, retried or recorded as terminal failure")
 	}
 	if _, err = store.Update(s.Run.ID, func(s *Snapshot) error { s.Requests = []ModelRequest{{ID: "started"}}; return nil }); err != nil {
 		t.Fatal(err)
@@ -245,8 +246,8 @@ func TestP0NaturalCheckedCompletionVersusYield(t *testing.T) {
 	if _, err := store.Update(id, func(dst *Snapshot) error { *dst = s; return nil }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.YieldWorker(id, "done", "all done"); err == nil {
-		t.Fatal("successful predicate yielded incomplete")
+	if yielded, err := a.YieldWorker(id, "review", "continue optional review"); err != nil || yielded.WorkerCheckpoint == nil || yielded.Run.Status != StatusPaused {
+		t.Fatalf("passing predicate blocked an explicit yield: %+v %v", yielded.Run, err)
 	}
 	s.Run.Status = StatusCompleted
 	s.Messages = append(s.Messages, Message{Role: "assistant", Content: "Observed successful result; finished."})
@@ -284,8 +285,8 @@ func TestP0PassedChecksFinishWithoutJSON(t *testing.T) {
 	if err != nil || len(unmetRequirements(&checked)) != 0 {
 		t.Fatalf("check %v %+v", err, checked.Checks)
 	}
-	if _, err = a.YieldWorker(id, "done", "done"); err == nil {
-		t.Fatal("passed checks incorrectly yielded")
+	if yielded, err := a.YieldWorker(id, "review", "review remaining context"); err != nil || yielded.WorkerCheckpoint == nil || yielded.Run.Status != StatusPaused {
+		t.Fatalf("passing checks blocked an explicit yield: %+v %v", yielded.Run, err)
 	}
 	checked.Run.Status = StatusCompleted
 	checked.Messages = append(checked.Messages, Message{Role: "assistant", Content: "The requested observation passed its check."})

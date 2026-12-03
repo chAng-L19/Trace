@@ -47,7 +47,7 @@ type HandoffNotReadyError struct {
 }
 
 func (e *HandoffNotReadyError) Error() string {
-	return fmt.Sprintf("task %s awaits explicit handoff checkpoints from %v", e.TaskID, e.Sources)
+	return fmt.Sprintf("task %s has unavailable handoff source identities: %v", e.TaskID, e.Sources)
 }
 
 func checkpointData(s *Snapshot) *WorkerCheckpoint {
@@ -89,9 +89,6 @@ func validateCheckpoint(s *Snapshot, checkpoint *WorkerCheckpoint) error {
 		seen[id] = true
 		ref := WorkerContextEvidence{ID: id, SourceRunID: s.Run.ID}
 		contextEvidence(s, &ref)
-		if ref.Status != "source_verified" {
-			return fmt.Errorf("checkpoint evidence %s is not verified in this worker ledger: %s", id, ref.Error)
-		}
 		if checkpoint.EvidenceHashes == nil {
 			checkpoint.EvidenceHashes = map[string]string{}
 		}
@@ -107,13 +104,17 @@ func validateCheckpoint(s *Snapshot, checkpoint *WorkerCheckpoint) error {
 	return nil
 }
 
-// Preserve dispatch-time evidence pins even for checkpoints predating hashes.
+// Preserve source changes as diagnostics without discarding the handoff body.
 func reprojectCheckpoint(source *Snapshot, pinned WorkerContextHandoff) WorkerContextHandoff {
 	current := projectCheckpoint(source, pinned.SourceTaskID, pinned.WorkerID, pinned.CheckpointHash)
-	if current.Status != "available" {
+	if pinned.SourceRunID != source.Run.ID {
+		current.Status, current.Error, current.Checkpoint, current.Evidence = "unavailable", "handoff source run changed", nil, nil
 		return current
 	}
-	valid := pinned.SourceRunID == source.Run.ID && pinned.CheckpointHash != "" && len(pinned.Evidence) == len(current.Evidence)
+	if current.Checkpoint == nil {
+		return current
+	}
+	valid := len(pinned.Evidence) == len(current.Evidence)
 	for i, ev := range current.Evidence {
 		if i >= len(pinned.Evidence) {
 			valid = false
@@ -123,7 +124,7 @@ func reprojectCheckpoint(source *Snapshot, pinned WorkerContextHandoff) WorkerCo
 		valid = valid && old.SourceRunID == ev.SourceRunID && old.ID == ev.ID && old.ContentHash != "" && old.ContentHash == ev.ContentHash
 	}
 	if !valid {
-		current.Status, current.Error, current.Checkpoint, current.Evidence = "changed", "source-qualified handoff evidence changed; request a new explicit handoff", nil, nil
+		current.Status, current.Error = "changed", "source-qualified handoff evidence changed since dispatch"
 	}
 	return current
 }
@@ -148,14 +149,20 @@ func (a *Agent) validateHandoffManifestLocked(parent *Snapshot, task PlanTask, m
 	}
 	for i, sourceID := range task.HandoffTaskIDs {
 		ref := manifest[i]
-		if ref.Status != "available" || ref.SourceTaskID != sourceID || !handoffRegistered(parent, ref) {
+		if ref.SourceTaskID != sourceID {
+			return fmt.Errorf("handoff source task does not match task contract")
+		}
+		if ref.SourceRunID == "" && ref.WorkerID == "" {
+			continue
+		}
+		if !handoffRegistered(parent, ref) {
 			return &HandoffNotReadyError{TaskID: task.ID, Sources: []string{sourceID}}
 		}
 		source, err := a.store.loadLocked(ref.SourceRunID)
 		if err != nil {
 			return err
 		}
-		if source.Run.Deleted || source.Run.ParentRunID != parent.Run.ID || source.Run.ParentTaskID != sourceID || reprojectCheckpoint(&source, ref).Status != "available" {
+		if source.Run.Deleted || source.Run.ParentRunID != parent.Run.ID || source.Run.ParentTaskID != sourceID {
 			return &HandoffNotReadyError{TaskID: task.ID, Sources: []string{sourceID}}
 		}
 	}
@@ -174,29 +181,33 @@ func projectCheckpoint(source *Snapshot, taskID, workerID, pinned string) Worker
 		return ref
 	}
 	hash := workerContextHash(cp)
-	if pinned != "" && pinned != hash {
-		ref.Status, ref.Error = "changed", "source checkpoint changed; request a new explicit handoff"
-		return ref
-	}
 	ref.CheckpointHash, ref.Checkpoint, ref.Status = hash, cp, "available"
+	if pinned != "" && pinned != hash {
+		ref.Status, ref.Error = "changed", "source checkpoint changed since dispatch"
+	}
 	for _, id := range cp.EvidenceIDs {
 		ev := WorkerContextEvidence{SourceRunID: source.Run.ID, ID: id, ContentHash: cp.EvidenceHashes[id]}
 		contextEvidence(source, &ev)
 		ref.Evidence = append(ref.Evidence, ev)
-		if ev.Status != "source_verified" {
-			ref.Status, ref.Error = "invalid", "checkpoint source evidence is no longer verified"
+		if ev.Status != "source_verified" && ref.Status == "available" {
+			ref.Status, ref.Error = ev.Status, "checkpoint source evidence: "+ev.Error
 		}
 	}
 	return ref
 }
 
-// Explicit handoffs are scheduling prerequisites: do not launch a receiver
-// before each source has a durable checkpoint to project into its context.
+// Handoffs check existing execution identities, not checkpoint availability.
 func (a *Agent) taskHandoffPrerequisitesLocked(parent *Snapshot, task PlanTask) ([]string, error) {
 	missing := []string{}
 	for _, sourceID := range task.HandoffTaskIDs {
 		sourceTask, err := planTask(parent, sourceID)
-		if err != nil || sourceTask.ChildRunID == "" || sourceTask.WorkerID == "" {
+		if err != nil {
+			return nil, err
+		}
+		if sourceTask.ChildRunID == "" && sourceTask.WorkerID == "" {
+			continue
+		}
+		if sourceTask.ChildRunID == "" || sourceTask.WorkerID == "" {
 			missing = append(missing, sourceID)
 			continue
 		}
@@ -219,7 +230,7 @@ func (a *Agent) taskHandoffPrerequisitesLocked(parent *Snapshot, task PlanTask) 
 			}
 			return nil, err
 		}
-		if source.Run.Deleted || source.Run.ParentRunID != parent.Run.ID || source.Run.ParentTaskID != sourceID || checkpointData(&source) == nil || projectCheckpoint(&source, sourceID, sourceTask.WorkerID, "").Status != "available" {
+		if source.Run.Deleted || source.Run.ParentRunID != parent.Run.ID || source.Run.ParentTaskID != sourceID {
 			missing = append(missing, sourceID)
 		}
 	}

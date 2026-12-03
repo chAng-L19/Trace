@@ -3,9 +3,7 @@ package agent
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -16,9 +14,7 @@ import (
 	"os"
 )
 
-// Hash the complete source with bounded memory, then gate the same open file
-// before selecting a page. Offset/line/base64 requests cannot bypass the gate.
-func readFilePage(path string, r FileRequest, checks []func(string) error) (any, error) {
+func readFilePage(path string, r FileRequest) (any, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -36,17 +32,6 @@ func readFilePage(path string, r FileRequest, checks []func(string) error) (any,
 	}
 	if r.StartLine < 0 || r.LineCount < 0 {
 		return nil, fmt.Errorf("invalid line range")
-	}
-	digest := sha256.New()
-	n, err := io.Copy(digest, f)
-	if err != nil {
-		return nil, err
-	}
-	hash := hex.EncodeToString(digest.Sum(nil))
-	for _, check := range checks {
-		if err = check(hash); err != nil {
-			return nil, err
-		}
 	}
 	limit := r.Limit
 	if limit == 0 {
@@ -107,16 +92,9 @@ func readFilePage(path string, r FileRequest, checks []func(string) error) (any,
 	if err != nil && err != io.EOF {
 		return nil, err
 	}
-	result := map[string]any{"path": path, "hash": hash, "bytes": int(info.Size()), "offset": int(start), "next_offset": int(end), "content": string(page), "data_base64": base64.StdEncoding.EncodeToString(page), "mime_type": http.DetectContentType(header[:headerBytes]), "eof": end == info.Size()}
+	result := map[string]any{"path": path, "bytes": int(info.Size()), "offset": int(start), "next_offset": int(end), "content": string(page), "data_base64": base64.StdEncoding.EncodeToString(page), "mime_type": http.DetectContentType(header[:headerBytes]), "eof": end == info.Size()}
 	if config, format, err := image.DecodeConfig(io.NewSectionReader(f, 0, 64<<10)); err == nil {
 		result["image"] = map[string]any{"format": format, "width": config.Width, "height": config.Height}
-	}
-	after, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if n != info.Size() || after.Size() != info.Size() || !after.ModTime().Equal(info.ModTime()) {
-		return nil, fmt.Errorf("file changed during read")
 	}
 	if r.StartLine > 0 {
 		result["start_line"] = r.StartLine

@@ -202,7 +202,7 @@ func refreshResult(s *Snapshot) {
 	}
 	for _, task := range s.Plan.Tasks {
 		if !taskSatisfiedForRoot(s, task) {
-			result.TerminalReason = "planned tasks remain unresolved"
+			result.TerminalReason = "planned task goal or declared requirements remain unsatisfied: " + task.ID
 			s.Result = result
 			return
 		}
@@ -269,11 +269,6 @@ func refreshResult(s *Snapshot) {
 	}
 	for _, id := range result.EvidenceIDs {
 		if _, ok := verifiedOutput(s, id); !ok {
-			predicateAllowed = false
-		}
-	}
-	for _, answer := range result.Answers {
-		if !answer.Verified {
 			predicateAllowed = false
 		}
 	}

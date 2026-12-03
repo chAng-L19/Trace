@@ -20,9 +20,6 @@ func (a *Agent) executorOwnershipLocked(s *Snapshot, claimControl bool) ([]execu
 		if a.workerRunID != "" || a.workerVisit != 0 {
 			return nil, fmt.Errorf("executor worker lifecycle does not own run %s", s.Run.ID)
 		}
-		if err := a.checkRootExecutionIsolationLocked(s); err != nil {
-			return nil, err
-		}
 		root := executorOwner{RunID: s.Run.ID}
 		var claims int
 		var leaseUntil time.Time
@@ -111,56 +108,17 @@ func (a *Agent) executorOwnershipLocked(s *Snapshot, claimControl bool) ([]execu
 	return owners, nil
 }
 
-// A plan key is a declaration, not confinement of an opaque command. Until an
-// adapter binds its actual write target, do not overlap root effects with a
-// live worker or a worker whose effects or resource cleanup are unknown.
-func (a *Agent) checkRootExecutionIsolationLocked(root *Snapshot) error {
-	check := func(node *Snapshot) error {
-		registered := make(map[string]string, len(node.Workers))
-		for _, w := range node.Workers {
-			if workerUnsettled(node, w) {
-				return &ExecutionIsolationError{Owner: node.Run.ID + "/" + w.TaskID}
-			}
-			registered[w.RunID] = w.TaskID
-		}
-		for _, t := range node.Plan.Tasks {
-			// This includes the durable reservation before the Worker is registered.
-			if t.Status == "uncertain" || t.Status == "running" && (node != root || t.ChildRunID != "") || t.ChildRunID != "" && registered[t.ChildRunID] != t.ID {
-				return &ExecutionIsolationError{Owner: node.Run.ID + "/" + t.ID}
-			}
-		}
-		if node != root && unresolvedWorkActions(node) {
-			return &ExecutionIsolationError{Owner: node.Run.ID}
-		}
-		return nil
-	}
-	if err := check(root); err != nil || len(root.Workers) == 0 {
-		return err
-	}
-	nodes, err := a.workerTreeLocked(root, root)
-	if err != nil {
-		return err
-	}
-	for _, node := range nodes[1:] {
-		if err := check(node); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 type ExecutionIsolationError struct{ Owner string }
 
 func (e *ExecutionIsolationError) Error() string {
-	return fmt.Sprintf("unscoped execution cannot overlap execution or unresolved cleanup owned by %s", e.Owner)
+	return fmt.Sprintf("execution claim is unavailable or ambiguous for %s", e.Owner)
 }
 
 func (a *Agent) revalidateExecutorOwnershipLocked(s *Snapshot, action *Action, admitted []executorOwner, result *ToolResult) {
 	current, err := a.executorOwnershipLocked(s, a.registry.claimControl(action.Name, action.Adapter))
 	if err == nil && s.Run.ParentTaskID == "" && a.registry.claimControl(action.Name, action.Adapter) && len(admitted) == 1 && admitted[0].RunID == s.Run.ID {
 		// Claim and completion change the root's bound task by design. The
-		// root/worker isolation above and the transactional claim checks still apply.
+		// transactional claim checks still apply.
 		return
 	}
 	if err == nil && !slices.Equal(admitted, current) {

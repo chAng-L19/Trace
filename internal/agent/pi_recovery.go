@@ -32,7 +32,7 @@ func piCancellationOnly(err error, ctx context.Context) bool {
 
 type piRecovery struct {
 	Response ModelResponse
-	Tools    []ToolDefinition
+	Request  ModelRequest
 	Settled  map[string]bool
 }
 
@@ -121,7 +121,7 @@ func (a *Agent) preparePiRecovery(id string) (piRecovery, bool, error) {
 	}
 	for _, request := range s.Requests {
 		if request.ID == requestID {
-			recovery.Tools = request.Tools
+			recovery.Request = request
 			return recovery, true, nil
 		}
 	}

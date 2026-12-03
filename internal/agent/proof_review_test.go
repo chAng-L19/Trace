@@ -311,8 +311,8 @@ func TestProofReviewNestedActionKeepsOriginalRequest(t *testing.T) {
 			t.Fatal("nested review evidence detached from action")
 		}
 	}
-	if s.Findings[0].Status != "reviewed" || !s.Run.BudgetActiveSince.IsZero() || s.Run.Status != StatusPaused || s.Run.PauseReason != "model request budget exhausted" {
-		t.Fatal("nested review or outer budget did not finish")
+	if s.Findings[0].Status != "reviewed" || !s.Run.BudgetActiveSince.IsZero() || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" {
+		t.Fatal("nested review lost its completed execution or active budget")
 	}
 }
 
@@ -335,8 +335,8 @@ func TestProofReviewRequestInputContinuesWithoutDroppingRequirements(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	if s.Run.Status != StatusPaused || s.Run.PauseReason != "model request budget exhausted" || len(s.Requests) != 2 || len(s.Requirements) != 1 || s.Result.Status == "success" {
-		t.Fatalf("missing input stopped progress or dropped the evidence gate: %+v", s.Run)
+	if s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || len(s.Requests) != 2 || len(s.Requirements) != 1 || s.Result.Status != "incomplete" {
+		t.Fatalf("missing input stopped progress or lost the declared requirement: %+v", s.Run)
 	}
 	if len(s.Actions) != 1 || s.Actions[0].Result == nil || s.Actions[0].Result.ExitCode != 0 {
 		t.Fatal("missing-input observation was not archived")

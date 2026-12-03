@@ -213,11 +213,12 @@ func planDispositionFailure(s *Snapshot) string {
 	return "plan explicitly closed without completing its goals: " + strings.Join(failures, "; ")
 }
 
-// A replacement can satisfy the plan's aggregate goal, never the old task ID
-// as a dependency. Cycles are rejected on mutation and guarded on legacy loads.
+// Aggregate business satisfaction requires verified declared goals; completed
+// alone still advances scheduling through taskDone. A replacement satisfies the
+// aggregate goal, never the old dependency ID. Guard cycles on legacy loads.
 func planTaskSatisfied(p *PlanState, t PlanTask, seen map[string]bool) bool {
 	if taskDone(t) {
-		return true
+		return t.Status == "verified" || t.SuccessContains == "" && len(t.Requirements) == 0
 	}
 	if t.Status != "superseded" || seen[t.ID] {
 		return false

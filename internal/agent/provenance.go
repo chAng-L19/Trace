@@ -59,7 +59,7 @@ func evidenceSupports(source *Snapshot, ids []string, predicate string) bool {
 }
 
 func taskDone(t PlanTask) bool {
-	return t.Status == "verified" || (t.Status == "completed" && t.SuccessContains == "" && len(t.Requirements) == 0)
+	return t.Status == "verified" || t.Status == "completed"
 }
 
 func (store *Store) refreshDerivedLocked(s *Snapshot, visiting map[string]bool) bool {
@@ -122,23 +122,33 @@ func (store *Store) verifyDerivedLocked(s *Snapshot, visiting map[string]bool, m
 			if task.EvidenceRunID != "" && task.EvidenceRunID != s.Run.ID {
 				valid = valid && taskScopeMatches(source, *task) && task.EvidenceRunID == task.ChildRunID && source != nil && source.Result.Status == "success" && sameTaskRequirements(source.Requirements, task.Requirements)
 			}
-		} else if task.ChildRunID != "" {
-			source := sourceFor(task.ChildRunID)
-			valid = taskScopeMatches(source, *task) && (source.Run.Status == StatusCompleted && source.Result.Status != "failed" || reportBusinessReady(source)) && len(task.Requirements) == 0
-			// A settled turn stays completed in ordinary chat. A strict child
-			// still needs the business success required at initial settlement.
-			if valid && source.Run.RequireVerifiedCompletion {
-				valid = source.Result.Status == "success"
+			if !valid {
+				task.Status = "completed"
+				task.Error = "source business evidence no longer supports verification"
+				invalidate("task", task.ID, task.EvidenceRunID, task.Error)
 			}
 		}
-		if valid && task.ChildRunID != "" {
-			valid = false
-			for _, w := range s.Workers {
-				if w.ID == task.WorkerID && w.TaskID == task.ID && w.RunID == task.ChildRunID && (w.Status == "completed" && w.CleanupStatus == "completed" || reportBusinessSettled(s.Run.ID, w, sourceFor(task.ChildRunID)) || reportBusinessContinuing(s.Run.ID, w, sourceFor(task.ChildRunID))) {
-					valid = true
-					break
+		if task.ChildRunID != "" {
+			source := sourceFor(task.ChildRunID)
+			valid = taskScopeMatches(source, *task) && source != nil && !source.Run.Deleted
+			failed := valid && (source.Run.Status == StatusFailed || source.Result.Status == "failed")
+			valid = valid && (failed || source.Run.Status == StatusCompleted || reportBusinessReady(source))
+			if valid {
+				valid = false
+				for _, w := range s.Workers {
+					if w.ID == task.WorkerID && w.TaskID == task.ID && w.RunID == task.ChildRunID && (failed || w.Status == "completed" && w.CleanupStatus == "completed" || reportBusinessSettled(s.Run.ID, w, source) || reportBusinessContinuing(s.Run.ID, w, source)) {
+						valid = true
+						break
+					}
 				}
 			}
+			if valid && failed {
+				task.Status, task.Error = "failed", source.Result.TerminalReason
+				invalidate("task", task.ID, task.ChildRunID, task.Error)
+				continue
+			}
+		} else {
+			valid = true
 		}
 		if !valid {
 			task.Status = "uncertain"

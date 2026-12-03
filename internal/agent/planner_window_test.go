@@ -191,8 +191,11 @@ func TestTaskWindowEstimateValidationAndContract(t *testing.T) {
 		t.Fatal("started stage progress changed")
 	}
 	s, err := a.CompleteTask(id, "work", "w", "completed", nil)
-	if err != nil || taskDone(s.Plan.Tasks[0]) {
-		t.Fatalf("stage completion promoted business success: %v", err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Plan.Tasks[0].Status != "completed" || !taskDone(s.Plan.Tasks[0]) || taskSatisfiedForRoot(&s, s.Plan.Tasks[0]) || s.Result.Status != "incomplete" {
+		t.Fatalf("execution completion lost the unsatisfied business contract: task=%+v result=%+v", s.Plan.Tasks[0], s.Result)
 	}
 	view, _, err := a.plannerContextAt(id)
 	if err != nil || !strings.Contains(view, "scheduling_window") || !strings.Contains(view, "business success") {

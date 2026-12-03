@@ -75,8 +75,14 @@ func TestSourceSearchHTTPContractsCASAndCandidates(t *testing.T) {
 			if err != nil || promptHash(string(raw)) != result.Raw.Hash {
 				t.Fatal("raw CAS changed")
 			}
-			if _, err = a.builtin(context.Background(), id, ToolCall{Name: "artifact_read", Arguments: fmt.Sprintf(`{"hash":%q,"offset":1,"limit":1}`, result.Raw.Hash)}); err == nil {
-				t.Fatal("search receipt became model-readable")
+			value, err := a.builtin(context.Background(), id, ToolCall{Name: "artifact_read", Arguments: fmt.Sprintf(`{"hash":%q,"offset":1,"limit":1}`, result.Raw.Hash)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			page := value.(ArtifactSlice)
+			part, err := base64.StdEncoding.DecodeString(page.DataBase64)
+			if err != nil || string(part) != string(raw[1:2]) || page.Content != string(raw[1:2]) || page.Hash != result.Raw.Hash || page.Offset != 1 || page.NextOffset != 2 || page.Bytes != int64(len(raw)) || page.EOF {
+				t.Fatalf("raw receipt page changed: %+v %v", page, err)
 			}
 			if s.SearchUsage[source].Requests != 1 || s.SearchUsage[source].ResultSlots != 100 {
 				t.Fatalf("missing quota receipt: %+v", s.SearchUsage)

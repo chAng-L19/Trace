@@ -20,10 +20,11 @@ func TestEvidenceChainsQualifiedReuseAndNoNewProof(t *testing.T) {
 	if err != nil || chain.Verification != "verified" || len(chain.Operations) != 1 || chain.Operations[0].Action == nil {
 		t.Fatalf("chain: %+v %v", chain, err)
 	}
-	ref := EvidenceChainReference{SourceRunID: source.Run.ID, ChainID: chain.Chain.ID, ChainHash: chain.Chain.ContentHash}
+	ref := EvidenceChainReference{SourceRunID: source.Run.ID, ChainID: chain.Chain.ID}
 	if _, err = store.ReferenceEvidenceChain(target.Run.ID, ref); err != nil {
 		t.Fatal(err)
 	}
+	ref.ChainHash = "old-pin"
 	if _, err = store.ReferenceEvidenceChain(target.Run.ID, ref); err != nil {
 		t.Fatal(err)
 	}
@@ -31,6 +32,10 @@ func TestEvidenceChainsQualifiedReuseAndNoNewProof(t *testing.T) {
 	if err != nil || len(snap.EvidenceChainRefs) != 1 || len(snap.Evidence) != 0 || len(snap.Actions) != 0 || snap.Result.Status == "success" {
 		t.Fatalf("reference created proof: %+v %v", snap, err)
 	}
+	if snap.EvidenceChainRefs[0].ChainHash != chain.Chain.ContentHash {
+		t.Fatal("reference did not capture the current source hash")
+	}
+	ref = snap.EvidenceChainRefs[0]
 	if _, err = evidenceReferences(&snap, []string{chain.Chain.ID}); err == nil {
 		t.Fatal("chain accepted as executed stdout")
 	}
@@ -62,6 +67,12 @@ func TestEvidenceChainsQualifiedReuseAndNoNewProof(t *testing.T) {
 	}
 	if err = store.DeleteEvidenceChain(source.Run.ID, chain.Chain.ID); err != nil {
 		t.Fatal(err)
+	}
+	if _, err = store.GetEvidenceChain(source.Run.ID, chain.Chain.ID); err == nil {
+		t.Fatal("deleted source chain remained readable")
+	}
+	if _, err = store.ReferenceEvidenceChain(target.Run.ID, ref); err == nil {
+		t.Fatal("deleted source chain remained referenceable")
 	}
 	if _, err = store.GetEvidence(source.Run.ID, e.ID); err != nil {
 		t.Fatal("removing chain deleted raw operation", err)
@@ -109,8 +120,12 @@ func TestEvidenceChainsCrossRunIdentityAndInvalidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	read, err := store.GetEvidenceChain(target.Run.ID, entry.Chain.ID)
-	if err != nil || read.Verification != "invalid" {
-		t.Fatal("chain hash not checked", err)
+	if err != nil || read.Verification != "verified" || read.SourceStatus != "changed" || read.SourceReason == "" || read.Chain.Summary != "changed" || read.Chain.ContentHash == entry.Chain.ContentHash || read.Chain.ContentHash != chainHash(read.Chain) {
+		t.Fatalf("chain metadata change blocked its actual source: %+v %v", read, err)
+	}
+	reused, err := store.ReferenceEvidenceChain(target.Run.ID, EvidenceChainReference{SourceRunID: target.Run.ID, ChainID: entry.Chain.ID, ChainHash: entry.Chain.ContentHash})
+	if err != nil || len(reused.EvidenceChainRefs) != 1 || reused.EvidenceChainRefs[0].ChainHash != read.Chain.ContentHash {
+		t.Fatalf("changed source hash was not captured on reuse: %+v %v", reused.EvidenceChainRefs, err)
 	}
 	var original EvidenceChain
 	if err = json.Unmarshal(before, &original); err != nil {
@@ -121,16 +136,22 @@ func TestEvidenceChainsCrossRunIdentityAndInvalidation(t *testing.T) {
 	}
 }
 
-func TestEvidenceChainsRejectDuplicateMissingAndChangedSteps(t *testing.T) {
+func TestEvidenceChainsCaptureHashAndRejectDuplicateOrMissingSteps(t *testing.T) {
 	_, store, source, _ := catalogFixture(t)
 	e := source.Evidence[0]
 	for _, steps := range [][]EvidenceChainStep{
 		{{EvidenceID: "missing"}},
-		{{EvidenceID: e.ID, ContentHash: "changed"}},
+		{{RunID: "missing-run", EvidenceID: e.ID}},
 		{{EvidenceID: e.ID}, {EvidenceID: e.ID}},
 	} {
 		if _, err := store.CreateEvidenceChain(source.Run.ID, EvidenceChain{Name: "chain", Summary: "purpose", Steps: steps}); err == nil {
 			t.Fatal("invalid chain accepted", steps)
+		}
+	}
+	for _, oldHash := range []string{"", "changed"} {
+		entry, err := store.CreateEvidenceChain(source.Run.ID, EvidenceChain{Name: "chain", Summary: "purpose", Steps: []EvidenceChainStep{{EvidenceID: e.ID, ContentHash: oldHash}}})
+		if err != nil || entry.Verification != "verified" || entry.Chain.Steps[0].RunID != source.Run.ID || entry.Chain.Steps[0].ContentHash != e.ContentHash {
+			t.Fatalf("step hash was not captured from the actual source: %+v %v", entry, err)
 		}
 	}
 }
@@ -171,8 +192,9 @@ func TestEvidenceMethodEvolutionPreservesVariantsAndPinnedHistory(t *testing.T) 
 		t.Fatal("experience parent removed")
 	}
 	evolved.DerivedFrom[0].ChainHash = "changed"
-	if _, err = store.CreateEvidenceChain(source.Run.ID, evolved); err == nil {
-		t.Fatal("stale parent accepted")
+	reused, err := store.CreateEvidenceChain(source.Run.ID, evolved)
+	if err != nil || reused.Verification != "verified" || reused.Chain.ID != next.Chain.ID || reused.Chain.DerivedFrom[0].ChainHash != base.Chain.ContentHash {
+		t.Fatalf("old parent pin blocked source reuse: %+v %v", reused, err)
 	}
 }
 
@@ -229,15 +251,16 @@ func TestEvidenceMethodAncestryInvalidatesAcrossDistinctLeaves(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		name   string
-		mutate func(*Snapshot)
+		name, verification string
+		mutate             func(*Snapshot)
 	}{
-		{"leaf_content", func(s *Snapshot) { s.Evidence[0].Content += "tampered" }},
-		{"leaf_missing", func(s *Snapshot) { s.Evidence = nil }},
-		{"action_arguments", func(s *Snapshot) { s.Actions[0].Arguments += "tampered" }},
-		{"chain_missing", func(s *Snapshot) { s.EvidenceChains = nil }},
-		{"chain_metadata", func(s *Snapshot) { s.EvidenceChains[0].Lesson += "tampered" }},
-		{"rehashed_parent", func(s *Snapshot) {
+		{"leaf_content", "invalid", func(s *Snapshot) { s.Evidence[0].Content += "tampered" }},
+		{"leaf_missing", "invalid", func(s *Snapshot) { s.Evidence = nil }},
+		{"action_arguments", "invalid", func(s *Snapshot) { s.Actions[0].Arguments += "tampered" }},
+		{"chain_missing", "invalid", func(s *Snapshot) { s.EvidenceChains = nil }},
+		{"chain_metadata", "verified", func(s *Snapshot) { s.EvidenceChains[0].Lesson += "changed" }},
+		{"step_pin", "verified", func(s *Snapshot) { s.EvidenceChains[0].Steps[0].ContentHash = "old-pin" }},
+		{"rehashed_parent", "verified", func(s *Snapshot) {
 			s.EvidenceChains[0].Lesson += "changed version"
 			s.EvidenceChains[0].ContentHash = chainHash(s.EvidenceChains[0])
 		}},
@@ -249,8 +272,11 @@ func TestEvidenceMethodAncestryInvalidatesAcrossDistinctLeaves(t *testing.T) {
 			}
 			for _, descendant := range []EvidenceChainEntry{middle, last} {
 				read, err := store.GetEvidenceChain(descendant.RunID, descendant.Chain.ID)
-				if err != nil || read.Verification != "invalid" {
-					t.Fatalf("ancestry not revoked: %+v %v", read, err)
+				if err != nil || read.Verification != tc.verification {
+					t.Fatalf("actual ancestry status lost: %+v %v", read, err)
+				}
+				if tc.verification == "verified" && (read.SourceStatus != "changed" || read.SourceReason == "") {
+					t.Fatalf("old ancestor hash was not diagnostic: %+v", read)
 				}
 				if len(read.Operations) != 1 || read.Operations[0].Verification != "verified" {
 					t.Fatal("test changed descendant leaf instead of ancestor")
@@ -307,29 +333,38 @@ func TestEvidenceMethodDiamondAndHiddenDescendantDeletion(t *testing.T) {
 	}
 }
 
-func TestEvidenceMethodRejectsMissingOrUnpinnedParents(t *testing.T) {
+func TestEvidenceMethodCapturesParentHashAndRejectsMissingSources(t *testing.T) {
 	a, store := newTestAgent(t, resultProvider{})
 	base := methodTestChain(t, a, store, "base")
 	valid := methodTestRef(base)
 	for _, tc := range []struct {
-		name   string
-		mutate func(*EvidenceChainReference)
+		name      string
+		wantError bool
+		mutate    func(*EvidenceChainReference)
 	}{
-		{"empty_hash", func(r *EvidenceChainReference) { r.ChainHash = "" }},
-		{"wrong_hash", func(r *EvidenceChainReference) { r.ChainHash = "changed" }},
-		{"missing_chain", func(r *EvidenceChainReference) { r.ChainID = "chain-missing" }},
-		{"missing_run", func(r *EvidenceChainReference) { r.SourceRunID = "missing-run" }},
+		{"empty_hash", false, func(r *EvidenceChainReference) { r.ChainHash = "" }},
+		{"wrong_hash", false, func(r *EvidenceChainReference) { r.ChainHash = "changed" }},
+		{"missing_chain", true, func(r *EvidenceChainReference) { r.ChainID = "chain-missing" }},
+		{"missing_run", true, func(r *EvidenceChainReference) { r.SourceRunID = "missing-run" }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before, err := store.ListEvidenceChains()
+			if err != nil {
+				t.Fatal(err)
+			}
 			ref := valid
 			tc.mutate(&ref)
 			chain := EvidenceChain{Name: "derived", Summary: "purpose", Variant: "variant", Applicability: "condition", Lesson: "lesson", Steps: base.Chain.Steps, DerivedFrom: []EvidenceChainReference{ref}}
-			if _, err := store.CreateEvidenceChain(base.RunID, chain); err == nil {
-				t.Fatal("invalid ancestry accepted")
+			entry, err := store.CreateEvidenceChain(base.RunID, chain)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("ancestry reuse: %+v %v", entry, err)
+			}
+			if !tc.wantError && (entry.Verification != "verified" || entry.Chain.DerivedFrom[0].ChainHash != base.Chain.ContentHash) {
+				t.Fatalf("actual parent hash not captured: %+v", entry)
 			}
 			entries, err := store.ListEvidenceChains()
-			if err != nil || len(entries) != 1 {
-				t.Fatalf("rejected creation persisted a chain: %+v %v", entries, err)
+			if err != nil || tc.wantError && len(entries) != len(before) {
+				t.Fatalf("failed creation changed saved chains: %+v %v", entries, err)
 			}
 		})
 	}
@@ -468,6 +503,22 @@ func TestEvidenceMethodAncestorCASMissingOrCorrupt(t *testing.T) {
 }
 
 func TestEvidenceChainBuiltinsReuseWithoutExecutionProof(t *testing.T) {
+	for _, tool := range evidenceChainDefinitions() {
+		params := tool.Function.Parameters.(map[string]any)
+		properties := params["properties"].(map[string]any)
+		if _, ok := properties["chain_hash"]; ok {
+			t.Fatalf("%s asks the model for a source hash", tool.Function.Name)
+		}
+		if tool.Function.Name == "evidence_chain_create" {
+			for _, field := range []string{"steps", "derived_from"} {
+				items := properties[field].(map[string]any)["items"].(map[string]any)
+				fields := items["properties"].(map[string]any)
+				if fields["content_hash"] != nil || fields["chain_hash"] != nil {
+					t.Fatalf("%s asks the model for a source hash", field)
+				}
+			}
+		}
+	}
 	a, store, source, _ := catalogFixture(t)
 	target, err := a.Create("read and reuse a method")
 	if err != nil {
@@ -507,20 +558,30 @@ func TestEvidenceChainBuiltinsReuseWithoutExecutionProof(t *testing.T) {
 	if !ok || len(matches) != 1 || matches[0].SourceRunID != source.Run.ID {
 		t.Fatalf("cross-run search failed: %+v", found)
 	}
-	readArgs := map[string]string{"run_id": source.Run.ID, "chain_id": base.Chain.ID, "chain_hash": base.Chain.ContentHash}
+	readArgs := map[string]string{"run_id": source.Run.ID, "chain_id": base.Chain.ID}
 	read := call("evidence_chain_read", readArgs, false).(EvidenceChainEntry)
 	if len(read.Operations) != 1 || read.Operations[0].RunID != source.Run.ID || read.Operations[0].Evidence.ContentHash != source.Evidence[0].ContentHash {
 		t.Fatal("read lost source identity")
 	}
 	readArgs["chain_hash"] = "wrong-hash"
-	call("evidence_chain_read", readArgs, true)
-	created := call("evidence_chain_create", EvidenceChain{Name: "composed-source", Summary: "retained source", Variant: "reference-only", Applicability: "source available", Lesson: "no new execution", DerivedFrom: []EvidenceChainReference{methodTestRef(base)}, Steps: base.Chain.Steps}, false).(EvidenceChainEntry)
-	if created.RunID != target.Run.ID || created.Chain.Steps[0].RunID != source.Run.ID {
+	read = call("evidence_chain_read", readArgs, false).(EvidenceChainEntry)
+	if read.Verification != "verified" || read.SourceStatus != "changed" || read.SourceReason == "" || read.ExpectedHash != "wrong-hash" || read.Chain.ContentHash != base.Chain.ContentHash || len(read.Operations) != 1 {
+		t.Fatalf("old read pin blocked current source: %+v", read)
+	}
+	created := call("evidence_chain_create", map[string]any{"name": "composed-source", "summary": "retained source", "variant": "reference-only", "applicability": "source available", "lesson": "no new execution", "derived_from": []map[string]string{{"source_run_id": source.Run.ID, "chain_id": base.Chain.ID}}, "steps": []map[string]string{{"run_id": source.Run.ID, "evidence_id": source.Evidence[0].ID}}}, false).(EvidenceChainEntry)
+	if created.RunID != target.Run.ID || created.Chain.Steps[0].RunID != source.Run.ID || created.Chain.Steps[0].ContentHash != source.Evidence[0].ContentHash || created.Chain.DerivedFrom[0].ChainHash != base.Chain.ContentHash {
 		t.Fatal("creation rewrote leaf provenance")
 	}
-	ref := methodTestRef(base)
-	ref.Purpose = "support comparison"
-	call("evidence_chain_reference", ref, false)
+	refArgs := map[string]string{"source_run_id": source.Run.ID, "chain_id": base.Chain.ID, "purpose": "support comparison"}
+	for _, oldHash := range []string{"", "old-pin"} {
+		if oldHash != "" {
+			refArgs["chain_hash"] = oldHash
+		}
+		ref := call("evidence_chain_reference", refArgs, false).(EvidenceChainReference)
+		if ref.SourceRunID != source.Run.ID || ref.ChainID != base.Chain.ID || ref.ChainHash != base.Chain.ContentHash || ref.Purpose != refArgs["purpose"] {
+			t.Fatalf("reference returned caller hash instead of saved source: %+v", ref)
+		}
+	}
 	snap, err := store.Load(target.Run.ID)
 	if err != nil || len(snap.EvidenceChains) != 1 || len(snap.EvidenceChainRefs) != 1 {
 		t.Fatal("builtin changes were not persisted", err)

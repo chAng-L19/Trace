@@ -76,10 +76,10 @@ func (l *piTurns) Recover(ctx context.Context) (*agentloop.Turn, error) {
 	if !pending {
 		return nil, nil
 	}
-	l.lastResponse = recovery.Response
+	l.request, l.lastResponse = recovery.Request, recovery.Response
 	// Recovery may mix fresh calls with historical observations. The loop
 	// emits the original batch in declaration order, without parallel writes.
-	turn := loopTurn(recovery.Response, recovery.Tools, nil)
+	turn := loopTurn(recovery.Response, recovery.Request.Tools, nil)
 	for i := range turn.Calls {
 		turn.Calls[i].Settled = recovery.Settled[turn.Calls[i].ID]
 	}
@@ -138,7 +138,7 @@ func (l *piTurns) Model(ctx context.Context) (agentloop.Turn, error) {
 			return l.failedModelTurn(ctx, snap.Run.Error, callErr), nil
 		}
 		if delay == 0 {
-			if (reportDeliveryPending(&snap) || request.Purpose == "outcome_delivery") && len(response.ToolCalls) > 0 {
+			if reportDeliveryPending(&snap) && len(response.ToolCalls) > 0 {
 				if err = l.Prepare(ctx); err != nil {
 					return agentloop.Turn{}, err
 				}
@@ -243,8 +243,15 @@ func (l *piTurns) execute(ctx context.Context, loopCall agentloop.Call, manual, 
 		}
 		toolCtx = context.WithValue(ctx, piDeferredResultKey{}, true)
 	}
+	if call.Name == "worker_wait" {
+		toolCtx = workerObservationContext(toolCtx, id, l.request)
+	}
 	snap, err = a.executePendingTool(toolCtx, id, call)
 	if err != nil {
+		var conflict *ExecutionIsolationError
+		if errors.As(err, &conflict) {
+			return a.observePiToolFailure(id, call, err, parallel)
+		}
 		return "", false, err
 	}
 	if isStopped(snap.Run.Status) {
@@ -355,7 +362,7 @@ func (l *piTurns) Result(_ context.Context, loopCall agentloop.Call, outcome age
 
 func (l *piTurns) Finish(ctx context.Context) (bool, error) {
 	if len(l.lastResponse.ToolCalls) == 0 && !reportResumeOnly(ctx) {
-		if err := l.a.waitPiWorkers(ctx, l.id); err != nil {
+		if err := l.a.waitPiWorkers(workerObservationContext(ctx, l.id, l.request), l.id); err != nil {
 			return false, err
 		}
 	}
@@ -363,8 +370,13 @@ func (l *piTurns) Finish(ctx context.Context) (bool, error) {
 }
 
 func (a *Agent) observePiToolFailure(id string, call ToolCall, cause error, deferred bool) (string, bool, error) {
+	result := ToolResult{ExitCode: -1, Error: cause.Error()}
+	var conflict *ExecutionIsolationError
+	if errors.As(cause, &conflict) {
+		result.WorkerStatus = "not_started"
+	}
 	if deferred {
-		raw, err := json.Marshal(ToolResult{ExitCode: -1, Error: cause.Error()})
+		raw, err := json.Marshal(result)
 		return string(raw), true, err
 	}
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
@@ -377,7 +389,7 @@ func (a *Agent) observePiToolFailure(id string, call ToolCall, cause error, defe
 		}
 		observed, err := appendHistoricalToolObservation(s, call, cause.Error())
 		if err == nil && !observed {
-			raw, marshalErr := json.Marshal(ToolResult{ExitCode: -1, Error: cause.Error()})
+			raw, marshalErr := json.Marshal(result)
 			if marshalErr != nil {
 				return marshalErr
 			}
@@ -467,7 +479,7 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 	if err != nil {
 		return ModelRequest{}, err
 	}
-	if isStopped(snap.Run.Status) {
+	if isStopped(snap.Run.Status) || snap.Run.Status == StatusCompleted {
 		return ModelRequest{}, errPiHalt
 	}
 	if ctx.Err() != nil {
@@ -509,11 +521,28 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 	if err != nil {
 		return ModelRequest{}, err
 	}
+	childObservations := ""
+	if len(snap.Workers) > 0 && !reportResumeOnly(ctx) && !reportDeliveryPending(&snap) {
+		observations, err := a.runningWorkerObservations(ctx, id)
+		if err != nil {
+			return ModelRequest{}, err
+		}
+		if len(observations) > 0 {
+			raw, err := json.Marshal(observations)
+			if err != nil {
+				return ModelRequest{}, err
+			}
+			childObservations = workerObservationHeader + string(raw)
+		}
+	}
 	archiveStarted := time.Now()
 	snap, err = a.store.Update(id, func(s *Snapshot) error {
 		s.projectionMask = contextRedactor(a.contextSecrets())
 		defer func() { s.projectionMask = nil }()
 		s.workerContextMessage = workerContext
+		if s.Run.Status == StatusCompleted {
+			return errPiHalt
+		}
 		if isStopped(s.Run.Status) {
 			return nil
 		}
@@ -551,7 +580,7 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 		if err != nil {
 			return err
 		}
-		runtimeObservations := plannerContext + verificationContext(s) + contextLedgerContext(s, inherited) + a.stageModelContext() + a.reconContext(s) + budgetObservation
+		runtimeObservations := plannerContext + childObservations + verificationContext(s) + contextLedgerContext(s, inherited) + a.stageModelContext() + a.reconContext(s) + budgetObservation
 		if !reportResumeOnly(ctx) && !reportDeliveryPending(s) {
 			if err := a.prepareInputMessages(s); err != nil {
 				s.Run.Status, s.Run.PauseReason, s.Run.Error = StatusFailed, "", err.Error()
@@ -559,14 +588,12 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 				return nil
 			}
 		}
-		handoffOnly := outcomeHandoffPending(s)
 		var definitions []ToolDefinition
 		var toolHint string
 		var contextErr error
 		if reportDeliveryPending(s) {
 			definitions, toolHint = nil, "Report delivery only: return source-bound bilingual report text. No tool execution is admitted in this phase."
-		} else if handoffOnly {
-			definitions, toolHint = nil, "Outcome delivery only: return trace_result from existing sources. No tools are admitted; unsupported outcomes remain incomplete."
+
 		} else {
 			definitions, toolHint, contextErr = a.modelTools(s, catalog, runtimeObservations)
 		}
@@ -602,8 +629,7 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 		request := ModelRequest{ID: fmt.Sprintf("%s-%04d", id, s.Run.RequestSeq), PromptHash: s.Run.PromptHash, Messages: messages, Tools: definitions, CreatedAt: now, MaxOutputTokens: s.Run.Context.OutputReserve, ContextTokens: estimate, CompactionID: compactionID, PlannerThrough: plannerThrough}
 		if reportDeliveryPending(s) {
 			request.Purpose = "report_delivery"
-		} else if handoffOnly {
-			request.Purpose = "outcome_delivery"
+
 		}
 		if summary != nil {
 			request.Purpose = "context_summary"
@@ -754,13 +780,6 @@ func (a *Agent) settlePiResponse(ctx context.Context, id string, request ModelRe
 			return nil
 		}
 		*requestRetries = 0
-		if request.Purpose == "outcome_delivery" && len(response.ToolCalls) > 0 {
-			s.Responses[len(s.Responses)-1].Error = "outcome delivery does not admit tool execution"
-			s.Run.Status, s.Run.PauseReason = StatusRunning, ""
-			s.Messages = append(s.Messages, Message{Role: "user", Content: "Runtime completion audit: " + workerOutcomeHandoffReason + ". The attempted tool calls were not executed; return the outcome using the existing sources.", CreatedAt: time.Now().UTC()})
-			addEvent(s, "outcome_delivery_tool_rejected", "结果补交回合未执行工具；保留已有观察等待结构化结果", map[string]string{"request_id": request.ID})
-			return nil
-		}
 		if reportDeliveryPending(s) && len(response.ToolCalls) > 0 {
 			s.Responses[len(s.Responses)-1].Error = "report delivery does not admit tool execution"
 			pauseReportDelivery(s, "report_delivery_no_progress", "report delivery requested tools; no target action was executed")

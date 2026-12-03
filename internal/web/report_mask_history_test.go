@@ -120,7 +120,7 @@ func testFindingFieldHistoryOnReportWire(t *testing.T, backend string, retained 
 			t.Error(err)
 		}
 		wire.Store(string(body))
-		http.Error(w, "capture complete", http.StatusBadRequest) // non-retryable; only inspect the first wire
+		http.Error(w, "unexpected automatic report request", http.StatusBadRequest)
 	}))
 	defer httpSink.Close()
 	reopened := findingMaskServer(t, root, &agent.OpenAIProvider{BaseURL: httpSink.URL, Model: "fixture"})
@@ -132,29 +132,32 @@ func testFindingFieldHistoryOnReportWire(t *testing.T, backend string, retained 
 	}
 	for _, pin := range []agent.ReportArchive{first, second} {
 		if !slices.ContainsFunc(after.Reports, func(r agent.ReportArchive) bool { return reflect.DeepEqual(r, pin) }) {
-			t.Fatal("report resume changed a fixed finding receipt")
+			t.Fatal("retiring report scheduling changed a fixed finding receipt")
 		}
 	}
-	if !retained {
-		if calls.Load() != 0 || before.Run.RequestSeq != after.Run.RequestSeq || !reflect.DeepEqual(before.Requests, after.Requests) {
-			t.Fatal("unverifiable v1 field reached the request archive or HTTP transport")
-		}
-		if after.Run.Status != agent.StatusPaused || after.Run.PauseReason != "report_delivery_error" || after.ReportDelivery == nil || !strings.Contains(after.ReportDelivery.Error, "field mask unverifiable") {
-			t.Fatalf("missing durable mask-history pause: %+v (%v)", after.ReportDelivery, runErr)
-		}
-		return
+	if runErr != nil || after.Run.Status != agent.StatusCompleted || after.Run.PauseReason != "" || after.ReportDelivery == nil || after.ReportDelivery.Pending {
+		t.Fatalf("historical report scheduling did not retire: run=%+v delivery=%+v err=%v", after.Run, after.ReportDelivery, runErr)
 	}
-	if calls.Load() != 1 || after.Run.RequestSeq != before.Run.RequestSeq+1 || len(after.Requests) != len(before.Requests)+1 {
-		t.Fatalf("verified fields did not reach exactly one real provider request: %v", runErr)
+	if calls.Load() != 0 || wire.Load() != nil || before.Run.RequestSeq != after.Run.RequestSeq || !reflect.DeepEqual(before.Requests, after.Requests) {
+		t.Fatal("historical report state archived or sent an automatic translation request")
 	}
-	q := after.Requests[len(after.Requests)-1]
-	archive, err := json.Marshal(q.Messages)
-	if err != nil || q.Purpose != "report_delivery" {
-		t.Fatalf("expected archived report messages: %v", err)
+	if !reflect.DeepEqual(before.Messages, after.Messages) || !reflect.DeepEqual(before.Actions, after.Actions) {
+		t.Fatal("retiring report scheduling rewrote source history or replayed execution")
 	}
-	for _, raw := range []string{string(archive), wire.Load().(string)} {
-		if strings.Contains(raw, old) || !strings.Contains(raw, hint+"[redacted]") || !strings.Contains(raw, "原始记录步骤：[redacted]") {
-			t.Fatal("wire/archive lost the constraint or exposed the retired finding value")
+	for _, pin := range []agent.ReportArchive{first, second} {
+		for _, file := range pin.Files {
+			language := "zh-CN"
+			if strings.HasSuffix(file.Name, ".en.md") {
+				language = "en"
+			}
+			w := request(t, reopened.Handler(), "GET", "/api/runs/"+id+"/export?format=report&report_id="+pin.ID+"&language="+language, nil, 200)
+			body := w.Body.Bytes()
+			if fmt.Sprintf("%x", sha256.Sum256(body)) != file.Hash || int64(len(body)) != file.Bytes || strings.Contains(string(body), old) {
+				t.Fatal("historical report download changed its CAS bytes or exposed the retired secret")
+			}
+			if pin.ID == first.ID && !strings.Contains(string(body), "原始记录步骤：[redacted]") {
+				t.Fatal("fixed report lost its redacted original source field")
+			}
 		}
 	}
 }

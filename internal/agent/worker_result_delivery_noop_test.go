@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -26,9 +25,9 @@ func workerReportNoopFixture(t *testing.T, backend string) (*Agent, *Store, stri
 		s.Run.RequireVerifiedCompletion = true
 		resultValidationSource(t, s, "proof", "read", "builtin", "report-proof")
 		resultValidationClaim(t, s, Result{Status: "success", Summary: "Verified proof", EvidenceIDs: []string{"proof"}, Answers: []Answer{{Kind: "marker", Value: "report-proof", EvidenceIDs: []string{"proof"}}}})
-		if !continueForReport(s) {
-			return fmt.Errorf("fixture did not enter report delivery")
-		}
+		// Persist the pre-settlement state of an older worker; no scheduler is invoked.
+		s.Run.Status = StatusRunning
+		s.ReportDelivery = &ReportDeliveryState{Pending: true, Error: "historical missing report"}
 		return nil
 	})
 	if err != nil || !reportBusinessReady(&child) || child.Run.Status != StatusRunning {
@@ -80,45 +79,36 @@ func TestWorkerResultDuplicateSkipsParentCommit(t *testing.T) {
 				writes = 0
 				attempts := 4
 				if path == "finish-turn" {
-					attempts = 2 // One resolved language, then an unchanged missing language.
+					attempts = 1
 				}
 				for i := 0; i < attempts; i++ {
 					if path == "finish-turn" {
-						response := ModelResponse{Content: "English translation remains pending."}
-						if i == 0 {
-							response, err = u7TranslationResponse(ModelRequest{Messages: childBefore.Messages})
-							if err != nil {
-								t.Fatal(err)
-							}
-						}
-						if _, err := store.Update(worker.RunID, func(s *Snapshot) error {
-							s.Messages = append(s.Messages, Message{Role: "assistant", ReportOnly: true, Content: response.Content, CreatedAt: time.Now().UTC()})
-							return nil
-						}); err != nil {
+						if _, err := store.Update(worker.RunID, func(s *Snapshot) error { retireAutomaticReportWait(s); return nil }); err != nil {
 							t.Fatal(err)
 						}
-						end, err := publisher.finishPiTurn(context.Background(), worker.RunID, ModelRequest{Purpose: "report_delivery"}, response)
-						if err != nil || end != (i == 1) {
-							t.Fatalf("report finish step %d: end=%v err=%v", i, end, err)
+						source, _, _ := finalReportTurn(&childBefore)
+						end, err := publisher.finishPiTurn(context.Background(), worker.RunID, ModelRequest{}, ModelResponse{Content: source})
+						if err != nil || !end {
+							t.Fatalf("ordinary finish: end=%v err=%v", end, err)
 						}
 					} else if err := publisher.publishWorkerResult(worker.RunID); err != nil {
 						t.Fatal(err)
 					}
 					after := workerReportNoopRaw(t, store, id)
 					if writes != 0 || valueHash(before) != valueHash(after) || !before.Run.UpdatedAt.Equal(after.Run.UpdatedAt) || before.Run.EventSeq != after.Run.EventSeq {
-						t.Fatalf("duplicate %d rewrote parent: writes=%d hash=%s/%s time=%v/%v events=%d/%d", i, writes, valueHash(before), valueHash(after), before.Run.UpdatedAt, after.Run.UpdatedAt, before.Run.EventSeq, after.Run.EventSeq)
+						t.Fatalf("duplicate %d rewrote parent: writes=%d", i, writes)
 					}
 				}
 				childAfter, err := store.Load(worker.RunID)
 				wantStatus := StatusRunning
 				if path == "finish-turn" {
-					wantStatus = StatusPaused
+					wantStatus = StatusCompleted
 				}
-				if err != nil || workerBusinessSourceHash(&childBefore) != workerBusinessSourceHash(&childAfter) || !reportBusinessReady(&childAfter) || childAfter.Run.Status != wantStatus || childAfter.Run.Budget != childBefore.Run.Budget || len(childAfter.Actions) != 1 {
-					t.Fatalf("report continuation changed business/budget or replayed: %v", err)
+				if err != nil || workerBusinessSourceHash(&childBefore) != workerBusinessSourceHash(&childAfter) || !businessResultReady(&childAfter) || childAfter.Run.Status != wantStatus || childAfter.Run.Budget != childBefore.Run.Budget || len(childAfter.Actions) != 1 {
+					t.Fatalf("ordinary finish changed business/budget or replayed: %v", err)
 				}
-				if path == "finish-turn" && (childAfter.Run.EventSeq != childBefore.Run.EventSeq+2 || childAfter.Run.PauseReason != "report_delivery_no_progress") {
-					t.Fatalf("missing natural report feedback: events=%d/%d", childBefore.Run.EventSeq, childAfter.Run.EventSeq)
+				if path == "finish-turn" && (reportDeliveryPending(&childAfter) || childAfter.Run.PauseReason != "" || publisher.reportFilesComplete(&childAfter) || childAfter.WorkerSettlement != nil) {
+					t.Fatal("finish manufactured report files or lifecycle cleanup")
 				}
 				other, err := NewStore(store.root)
 				if err != nil {
@@ -167,7 +157,7 @@ func TestWorkerResultChangedSourceAndVisitStillCommit(t *testing.T) {
 	}
 }
 
-func TestWorkerResultDuplicatePiTranslationsSkipParentCommit(t *testing.T) {
+func TestWorkerResultDuplicatePiCompletionSkipsParentCommit(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			publisher, store, id, worker := workerReportNoopFixture(t, backend)
@@ -175,6 +165,10 @@ func TestWorkerResultDuplicatePiTranslationsSkipParentCommit(t *testing.T) {
 				t.Fatal(err)
 			}
 			before := workerReportNoopRaw(t, store, id)
+			childBefore, err := store.Load(worker.RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
 			writes, calls := 0, 0
 			store.beforePersist = func(got string) {
 				if got == id {
@@ -182,32 +176,22 @@ func TestWorkerResultDuplicatePiTranslationsSkipParentCommit(t *testing.T) {
 				}
 			}
 			defer func() { store.beforePersist = nil }()
-			publisher.provider = settlementProviderFunc(func(_ context.Context, request ModelRequest) (ModelResponse, error) {
+			publisher.provider = settlementProviderFunc(func(_ context.Context, _ ModelRequest) (ModelResponse, error) {
 				calls++
-				parent, err := store.Load(id)
-				if err != nil {
-					return ModelResponse{}, err
-				}
-				if len(request.Tools) != 0 || writes != 0 || valueHash(parent) != valueHash(before) {
-					return ModelResponse{}, fmt.Errorf("translation %d exposed tools or rewrote parent: tools=%d writes=%d", calls, len(request.Tools), writes)
-				}
-				if calls > 2 || request.Purpose != "report_delivery" {
-					return ModelResponse{}, fmt.Errorf("unexpected translation call %d: %q", calls, request.Purpose)
-				}
-				return u7TranslationResponse(request)
+				t.Fatal("retired report wait requested an extra model round")
+				return ModelResponse{}, nil
 			})
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			// Run the existing pi loop under its normal child run lock. The
-			// fixture owns no background lease/settlement goroutine, so only
-			// publishWorkerResult can write the parent during these turns.
+			// This fixture has no background executor or cleanup receipt. Finishing
+			// the model response alone must not release its parent's reservation.
 			child, err := publisher.Run(ctx, worker.RunID)
-			if err != nil || calls != 2 || writes != 0 || child.Run.Status != StatusCompleted || child.Result.Status != "success" || reportDeliveryPending(&child) || len(child.Actions) != 1 || !publisher.reportFilesComplete(&child) {
-				t.Fatalf("natural pi report continuation: calls=%d writes=%d run=%+v result=%+v err=%v", calls, writes, child.Run, child.Result, err)
+			if err != nil || calls != 0 || writes != 0 || child.Run.Status != StatusCompleted || child.Result.Status != "success" || reportDeliveryPending(&child) || len(child.Actions) != 1 || publisher.reportFilesComplete(&child) || child.WorkerSettlement != nil || valueHash(child.Actions) != valueHash(childBefore.Actions) || valueHash(child.Requests) != valueHash(childBefore.Requests) {
+				t.Fatalf("ordinary pi finish: calls=%d writes=%d run=%+v result=%+v err=%v", calls, writes, child.Run, child.Result, err)
 			}
 			after := workerReportNoopRaw(t, store, id)
 			if valueHash(before) != valueHash(after) || !before.Run.UpdatedAt.Equal(after.Run.UpdatedAt) || before.Run.EventSeq != after.Run.EventSeq || occupiedWorkerSlots(&after) != 1 {
-				t.Fatal("natural pi translations mutated parent or released unsettled worker")
+				t.Fatal("normal completion rewrote parent or released unsettled worker")
 			}
 		})
 	}

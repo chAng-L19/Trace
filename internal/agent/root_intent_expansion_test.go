@@ -100,7 +100,7 @@ func TestExplicitRootContractCannotForgeAutomaticIntent(t *testing.T) {
 	}
 }
 
-func TestRootCleanupBlocksCompletionAfterManualOutcome(t *testing.T) {
+func TestRootCleanupDiagnosticDoesNotRescheduleManualOutcome(t *testing.T) {
 	for _, missing := range []bool{false, true} {
 		s := stageScopeSnapshot(t, nil)
 		s.Run.SuccessContains = "true"
@@ -114,8 +114,8 @@ func TestRootCleanupBlocksCompletionAfterManualOutcome(t *testing.T) {
 		if s.Result.Status == "success" || !strings.Contains(s.Result.TerminalReason, "cleanup") {
 			t.Fatalf("manual outcome bypassed cleanup: %+v", s.Result)
 		}
-		if !continueForEvidence(&s) || s.Run.Status == StatusCompleted {
-			t.Fatal("cleanup did not defer completion")
+		if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Result.Status == "success" {
+			t.Fatal("cleanup diagnostic rescheduled work or fabricated success")
 		}
 		s.Actions[len(s.Actions)-1].ResourceCleanupStatus = "completed"
 		s.Run.Status = StatusCompleted

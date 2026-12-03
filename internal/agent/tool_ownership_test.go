@@ -3,7 +3,6 @@ package agent
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -101,7 +100,7 @@ func TestCoordinatorNetworkPreflightReturnsActualHealth(t *testing.T) {
 					want = 1
 				}
 				if action.Status != "completed" || action.Result.OutcomeUncertain || action.Result.ExitCode != want || strings.TrimSpace(action.Result.Stdout) != strconv.Itoa(status) {
-					t.Fatalf("health was inferred instead of observed: %+v", action)
+					t.Fatalf("health was inferred instead of observed: %+v result=%+v", action, action.Result)
 				}
 				if !responsibilityHasTool(provider.requests[0], "exec") {
 					t.Fatal("coordinator request did not expose exec")
@@ -111,7 +110,7 @@ func TestCoordinatorNetworkPreflightReturnsActualHealth(t *testing.T) {
 	}
 }
 
-func TestCoordinatorPreflightCannotTakeUnsettledWorkerOwnership(t *testing.T) {
+func TestCoordinatorPreflightKeepsIndependentWorkerOwnership(t *testing.T) {
 	for _, state := range []string{"running", "uncertain"} {
 		t.Run(state, func(t *testing.T) {
 			a, store := responsibilityAgent(t, "json", MockProvider{})
@@ -131,14 +130,12 @@ func TestCoordinatorPreflightCannotTakeUnsettledWorkerOwnership(t *testing.T) {
 			call := ToolCall{ID: "preflight", Name: "exec", Arguments: "{}"}
 			responsibilityPending(t, a, run.Run.ID, call)
 			ran := false
-			_, err = a.executeAction(context.Background(), run.Run.ID, call.ID, "exec", nil, func() ToolResult { ran = true; return ToolResult{} })
-			var blocked *ExecutionIsolationError
-			if !errors.As(err, &blocked) || ran {
-				t.Fatalf("preflight took unsettled owner: ran=%t err=%v", ran, err)
+			s, err := a.executeAction(context.Background(), run.Run.ID, call.ID, "exec", nil, func() ToolResult { ran = true; return ToolResult{Stdout: "local health"} })
+			if err != nil || !ran || len(s.Actions) != 1 || s.Actions[0].Result.OutcomeUncertain {
+				t.Fatalf("independent preflight blocked: ran=%t actions=%+v err=%v", ran, s.Actions, err)
 			}
-			s, err := store.Load(run.Run.ID)
-			if err != nil || len(s.Actions) != 0 {
-				t.Fatalf("blocked preflight wrote intent: %+v %v", s.Actions, err)
+			if s.Plan.Tasks[0].Status != state || s.Plan.Tasks[0].WorkerID != "worker" || s.Plan.Tasks[0].ChildRunID != "child" || state == "running" && s.Workers[0].Status != "running" {
+				t.Fatal("preflight changed the retained Worker ownership")
 			}
 		})
 	}

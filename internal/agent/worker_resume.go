@@ -143,122 +143,7 @@ func workerReportSourceCurrent(ctx context.Context, s *Snapshot) bool {
 	return ok && source.hash != "" && workerReportCleanupSettled(source.parent, source.worker, s) && pinnedReportBusiness(s) && s.WorkerSettlement.BusinessSourceHash == source.hash
 }
 
-// Report admission uses the run lock for exclusion, not an execution lease.
-// Neither a broken archive nor a stale source is permission to run target tools.
-func (a *Agent) prepareWorkerReport(admission, ctx context.Context, child Snapshot) (context.Context, func(), AgentWorker, error) {
-	var w AgentWorker
-	parent, err := a.store.Load(child.Run.ParentRunID)
-	if err != nil {
-		return nil, nil, w, err
-	}
-	task, err := planTask(&parent, child.Run.ParentTaskID)
-	if err != nil || task.ChildRunID != child.Run.ID || taskDisposed(*task) || parent.Run.Deleted || child.Run.Deleted {
-		return nil, nil, w, fmt.Errorf("report source is no longer the current worker")
-	}
-	for _, current := range parent.Workers {
-		if current.ID == task.WorkerID && current.TaskID == task.ID && current.RunID == child.Run.ID {
-			w = current
-			break
-		}
-	}
-	if !workerReportCleanupSettled(parent.Run.ID, w, &child) {
-		return nil, nil, w, fmt.Errorf("report delivery requires the current settled cleanup receipt")
-	}
-	if child.Run.Status != StatusCompleted {
-		if err := a.checkReportParent(&parent); err != nil {
-			return nil, nil, w, err
-		}
-		// Old report failures projected a failed parent task even when the
-		// business source was verified. Recheck its original contract; repairing
-		// its documents is not permission to reopen an unrelated failed task.
-		if !taskDone(*task) {
-			if task.Status != w.Status || w.Status != "failed" && w.Status != "paused" {
-				return nil, nil, w, fmt.Errorf("worker task is not settled for report delivery")
-			}
-			projected := *task
-			settleWorkerBusiness(&projected, &child)
-			if !taskDone(projected) {
-				return nil, nil, w, fmt.Errorf("historical report failure does not match its business task: %s", projected.Error)
-			}
-		}
-		if waitingForChildReports(child.Run) || len(child.Workers) != 0 {
-			// Release a nested delivery gate bottom-up. Checking it while loading
-			// the child transaction also handles a crash after its leaf finished.
-			child, err = a.store.Update(child.Run.ID, func(s *Snapshot) error {
-				if err := admission.Err(); err != nil {
-					return err
-				}
-				if !workerReportCleanupSettled(parent.Run.ID, w, s) || !pinnedReportBusiness(s) {
-					return fmt.Errorf("descendant report source or cleanup changed")
-				}
-				if pending := a.pendingChildReportDeliveryLocked(s, map[string]bool{}); len(pending) != 0 {
-					return fmt.Errorf("descendant report delivery is pending: %s", pending[0])
-				}
-				if waitingForChildReports(s.Run) {
-					s.Run.Status, s.Run.PauseReason = StatusCompleted, ""
-					if !reportDeliveryPending(s) {
-						continueForReport(s)
-					} else {
-						s.Run.Status = StatusRunning
-					}
-				}
-				if !pinnedReportBusiness(s) {
-					return fmt.Errorf("descendant delivery changed its pinned business result")
-				}
-				return nil
-			})
-			if err != nil {
-				return nil, nil, w, err
-			}
-		}
-		if !reportBusinessSettled(parent.Run.ID, w, &child) {
-			return nil, nil, w, fmt.Errorf("report delivery business source is no longer current")
-		}
-	}
-	// Fixed files can be restored without opening an execution visit, including
-	// after completion. A receipt mismatch is not a missing translation.
-	if child.Run.Status == StatusCompleted && w.Status == "completed" && a.store.ReportFilesComplete(&child) {
-		return nil, nil, w, fmt.Errorf("worker is completed; no report files need repair")
-	}
-	complete, err := a.store.repairReportFiles(admission, child.Run.ID)
-	if err != nil {
-		return nil, nil, w, err
-	}
-	if !complete && (child.Run.Status == StatusCompleted || len(pendingReportDocuments(&child)) == 0) {
-		return nil, nil, w, fmt.Errorf("report files do not match their fixed source and document receipts")
-	}
-	if complete && reportDeliveryPending(&child) {
-		// File repair is not a translation turn. Recheck the pinned business and
-		// all files before committing the child side of the publication gap.
-		_, err = a.store.Update(child.Run.ID, func(s *Snapshot) error {
-			if err := admission.Err(); err != nil {
-				return err
-			}
-			if !reportBusinessSettled(parent.Run.ID, w, s) || len(pendingReportDocuments(s)) != 0 || !a.store.ReportFilesComplete(s) || len(a.pendingChildReportDeliveryLocked(s, map[string]bool{})) != 0 {
-				return fmt.Errorf("report source or files changed after repair")
-			}
-			s.Run.Status, s.Run.PauseReason, s.Run.Error = StatusCompleted, "", ""
-			s.ReportDelivery.Pending, s.ReportDelivery.Error = false, ""
-			return nil
-		})
-		if err != nil {
-			return nil, nil, w, err
-		}
-	}
-	if err := admission.Err(); err != nil {
-		return nil, nil, w, err
-	}
-	ctx, release, err := a.workers.begin(ctx)
-	if err != nil {
-		return nil, nil, w, err
-	}
-	return context.WithValue(ctx, workerReportKey{}, workerReportSource{parent.Run.ID, w, child.WorkerSettlement.BusinessSourceHash}), release, w, nil
-}
-
-func workerNeedsReportResume(s *Snapshot) bool {
-	return reportDeliveryPending(s) || waitingForChildReports(s.Run) || s.Run.Status == StatusCompleted && needsReportDelivery(s)
-}
-
+// Legacy diagnostic only; execution admission does not select report-only resumes.
 // Caller holds the existing child execution lock. Reclaim the same worker and
 // task only after its previous lifecycle finished cleanup; never create a Run.
 func (a *Agent) prepareWorkerResume(ctx context.Context, child Snapshot) (context.Context, func(), AgentWorker, error) {
@@ -269,17 +154,64 @@ func (a *Agent) prepareWorkerResumeWithAdmission(admission, ctx context.Context,
 	if err := admission.Err(); err != nil {
 		return nil, nil, AgentWorker{}, err
 	}
+	if child.Run.Deleted {
+		return nil, nil, AgentWorker{}, &schedulingCandidateChangedError{TaskID: child.Run.ParentTaskID}
+	}
 	var w, reconciled AgentWorker
 	var blocked *TaskBlockedError
 	var err error
-	if workerNeedsReportResume(&child) {
-		return a.prepareWorkerReport(admission, ctx, child)
+	if reportDeliveryPending(&child) || reportPause(child.Run) {
+		child, err = a.store.Update(child.Run.ID, func(s *Snapshot) error {
+			if err := admission.Err(); err != nil {
+				return err
+			}
+			retireAutomaticReportWait(s)
+			return nil
+		})
+		if err != nil {
+			return nil, nil, w, err
+		}
 	}
 	child, err = a.reconcileExecResourcesLocked(child.Run.ID, worker.ReconcileResourceOwner)
 	if err != nil {
 		return nil, nil, w, err
 	}
-	if child.Run.Status == StatusCompleted || child.Run.Status == StatusCancelled {
+	pendingInput := child.HasPendingInput()
+	if child.Run.Status == StatusCompleted && !pendingInput {
+		pendingInput, err = a.pendingWorkerInput(&child)
+		if err != nil {
+			return nil, nil, w, err
+		}
+	}
+	pendingExecution := len(pendingToolCalls(&child)) > 0 || runningChildCount(child.Workers) > 0
+	if child.Run.Status == StatusCompleted && !pendingInput && !pendingExecution {
+		_, err = a.store.Update(child.Run.ParentRunID, func(parent *Snapshot) error {
+			if err := admission.Err(); err != nil {
+				return err
+			}
+			task, err := planTask(parent, child.Run.ParentTaskID)
+			if err != nil || parent.Run.Deleted || task.ChildRunID != child.Run.ID || taskDisposed(*task) {
+				return fmt.Errorf("worker is no longer registered to this task")
+			}
+			for _, current := range parent.Workers {
+				if current.ID != task.WorkerID || current.RunID != child.Run.ID || current.TaskID != task.ID {
+					continue
+				}
+				if err := a.applyWorkerSettlementLocked(parent, current); err != nil {
+					return err
+				}
+				for _, settled := range parent.Workers {
+					if settled.ID == current.ID {
+						w = settled
+						return nil
+					}
+				}
+			}
+			return fmt.Errorf("worker registration changed")
+		})
+		return ctx, nil, w, err
+	}
+	if child.Run.Status == StatusCancelled {
 		return nil, nil, w, &schedulingCandidateChangedError{TaskID: child.Run.ParentTaskID}
 	}
 	ctx, release, err := a.workers.begin(ctx)
@@ -327,7 +259,7 @@ func (a *Agent) prepareWorkerResumeWithAdmission(admission, ctx context.Context,
 			if err != nil {
 				return err
 			}
-			if latestChild.Run.Deleted || latestChild.Run.Status == StatusCompleted || latestChild.Run.Status == StatusCancelled {
+			if latestChild.Run.Deleted || latestChild.Run.Status == StatusCompleted && !pendingInput && !pendingExecution && !latestChild.HasPendingInput() || latestChild.Run.Status == StatusCancelled {
 				return &schedulingCandidateChangedError{TaskID: task.ID}
 			}
 			if latestChild.Run.ParentRunID != parent.Run.ID || latestChild.Run.ParentTaskID != task.ID {
@@ -453,6 +385,10 @@ func (a *Agent) resumeWorker(ctx, lifetime context.Context, id, workerID string)
 		unlock()
 		return AgentWorker{}, err
 	}
+	if release == nil {
+		unlock()
+		return w, nil
+	}
 	go func() {
 		defer release()
 		defer unlock()
@@ -470,6 +406,9 @@ func (a *Agent) resumeWorkerOperation(ctx context.Context, child Snapshot, opera
 	ctx, release, w, err := a.prepareWorkerResume(ctx, child)
 	if err != nil {
 		return child, err
+	}
+	if release == nil {
+		return a.store.Load(child.Run.ID)
 	}
 	defer release()
 	return a.runChildOperation(ctx, child.Run.ParentRunID, w, operation)
@@ -515,7 +454,7 @@ func (a *Agent) resumePausedWorkers(ctx context.Context, id string) error {
 			}
 			ready = ready || a.hasPendingWorkerInput(&child)
 		}
-		if child.Run.Status != StatusPaused || !ready || reportDeliveryBlocked(&child) || len(pendingToolCalls(&child)) > 0 {
+		if child.Run.Status != StatusPaused || !ready || len(pendingToolCalls(&child)) > 0 {
 			unlock()
 			continue
 		}
@@ -527,6 +466,10 @@ func (a *Agent) resumePausedWorkers(ctx context.Context, id string) error {
 				continue
 			}
 			return err
+		}
+		if release == nil {
+			unlock()
+			continue
 		}
 		go func() {
 			defer release()

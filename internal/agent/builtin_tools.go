@@ -33,10 +33,10 @@ func builtinDefinitions() []ToolDefinition {
 	}, "required": []string{"id", "description", "category", "predicate"}}}
 	add("tool_search", "Search builtin and external schemas by name/description. Empty query pages the directory. Select stable IDs to load schemas.", map[string]any{"query": str(), "offset": integer(), "limit": integer()})
 	add("tool_select", "Select builtin or external schemas by stable ID for subsequent requests. Add by default; replace=true resets the set. Selection persists on resume.", map[string]any{"ids": array(), "replace": map[string]string{"type": "boolean"}}, "ids")
-	add("read", "Read file byte range or start_line/line_count; return SHA256, byte-faithful base64, MIME and image dimensions. stdout is JSON with escaped file text in content; full text verification uses json_equals at /content. Final answers.value must be a literal stdout substring, such as the returned hash or unchanged label, not decoded file JSON.", map[string]any{"path": str(), "offset": integer(), "limit": integer(), "start_line": integer(), "line_count": integer()}, "path")
-	add("write", "Atomically write UTF-8 file; optional expected_hash detects concurrent edits.", map[string]any{"path": str(), "content": str(), "expected_hash": str()}, "path", "content")
-	add("edit", "Atomically apply one exact old_text/new_text or an edits array, returning changed-line diff; expected_hash detects concurrent edits.", map[string]any{"path": str(), "old_text": str(), "new_text": str(), "expected_hash": str(), "edits": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"old_text": str(), "new_text": str()}, "required": []string{"old_text", "new_text"}}}}, "path")
-	add("artifact_read", "Read a byte-faithful CAS artifact page (default 4 KiB, max 64 KiB); advance using next_offset. Raw search receipts are audit-only; use normalized source_search items/status. Large pages may themselves be archived.", map[string]any{"hash": str(), "offset": integer(), "limit": integer()}, "hash")
+	add("read", "Read file byte range or start_line/line_count; return content, byte-faithful base64, MIME and image dimensions. Advance using next_offset for byte pages or next_line for line pages.", map[string]any{"path": str(), "offset": integer(), "limit": integer(), "start_line": integer(), "line_count": integer()}, "path")
+	add("write", "Atomically write UTF-8 file.", map[string]any{"path": str(), "content": str()}, "path", "content")
+	add("edit", "Atomically apply one exact old_text/new_text or an edits array, returning changed-line diff.", map[string]any{"path": str(), "old_text": str(), "new_text": str(), "edits": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"old_text": str(), "new_text": str()}, "required": []string{"old_text", "new_text"}}}}, "path")
+	add("artifact_read", "Read a byte-faithful CAS artifact page (default 4 KiB, max 64 KiB); advance using next_offset. Large pages may themselves be archived.", map[string]any{"hash": str(), "offset": integer(), "limit": integer()}, "hash")
 	add("artifact_register", "Register an existing regular file as a deliverable, copying its exact bytes into CAS. Optional name and purpose describe the file; returns its hash, byte count and detected MIME type. This does not verify its conclusions.", map[string]any{"path": str(), "name": str(), "purpose": str()}, "path")
 	add("search_sources", "Read enabled native search data sources and shared concurrency/rate bounds. Credentials and endpoints are never returned. Real MCP search tools remain in the MCP directory.", map[string]any{})
 	add("source_search", "Retrieve exactly one FOFA/Quake/Shodan search page only when current task facts require it. page starts at 1; page_size defaults to 100 and Shodan requires 100. Results are unverified discovery candidates; raw response is archived in CAS. Observe partial/next_page/auth/quota/rate/outcome_unknown; no automatic retries. Never use search hits as proof of target state, ownership, version or a vulnerability.", map[string]any{"source": map[string]any{"type": "string", "enum": []string{"fofa", "quake", "shodan"}}, "query": str(), "page": integer(), "page_size": integer()}, "source", "query")
@@ -44,11 +44,11 @@ func builtinDefinitions() []ToolDefinition {
 	add("task_claim", "Claim or heartbeat a frontier task with a worker lease. Use a stable manual claim identity or the AgentWorker ID returned by dispatch, never a Run ID. A child may use its own WorkerContext.worker_id to execute one local task in its current worker slot; other manual identities reserve a new slot.", map[string]any{"task_id": str(), "worker_id": str(), "lease_seconds": map[string]any{"type": "integer", "maximum": maxBudgetSeconds}}, "task_id", "worker_id", "lease_seconds")
 	add("task_retry", "Reopen a failed child task only after cleanup completed and its ledger proves zero actions. Preserves the old attempt and never replays executed actions; use worker_dispatch afterwards.", map[string]any{"task_id": str()}, "task_id")
 	add("task_dispose", "Explicitly close unfinished, settled work without replaying effects or deleting evidence. blocked/abandoned remain failures for legacy Runs. With an explicit immutable root_contract, a fully settled stage may be retired without claiming the root acceptance passed. superseded requires an existing replacement preserving the same goal and acceptance contract; replan pending dependencies explicitly, since the old ID never becomes a successful dependency. Live workers or unknown cleanup reject disposition.", map[string]any{"task_id": str(), "status": map[string]any{"type": "string", "enum": []string{"blocked", "abandoned", "superseded"}}, "reason": str(), "replacement_task_id": str()}, "task_id", "status", "reason")
-	add("task_complete", "Conclude an owned task in this Run's plan; only the owning parent Run may complete its parent task, using its held claim identity. Dispatched child tasks are settled by the worker lifecycle. A child must not claim/complete a task in the parent's plan; finish with a final result after checks pass; yield only unfinished work. verified requires real execution evidence and the business predicate.", map[string]any{"task_id": str(), "worker_id": str(), "status": str(), "evidence_ids": array()}, "task_id", "worker_id", "status")
+	add("task_complete", "Conclude an owned task in this Run's plan; only the owning parent Run may complete its parent task, using its held claim identity. Dispatched child tasks are settled by the worker lifecycle. A child must not claim/complete a task in the parent's plan; finish with a final result or explicitly yield a concrete next action. verified requires real execution evidence and the business predicate.", map[string]any{"task_id": str(), "worker_id": str(), "status": str(), "evidence_ids": array()}, "task_id", "worker_id", "status")
 	add("worker_dispatch", "Dispatch a ready task by task_id, or omit task_id to dispatch the priority frontier within the configured root-tree admission ceiling (shared by nested workers); pending tasks beyond capacity do not start workers or model requests. With task_id returns the child; without it returns workers, state and any blockers.", map[string]any{"task_id": str()})
 	add("worker_status", "Read current child runs, messages and task frontier.", map[string]any{})
 	add("worker_history", "Read an explicit bounded page of this Run worker messages, workers or tasks. open_help=true pages unresolved help in current snapshot order. parent=true reads the registered parent shared ledger; omitted current-view records are not resolved or deleted.", map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"messages", "workers", "tasks"}}, "offset": integer(), "limit": integer(), "open_help": map[string]string{"type": "boolean"}, "parent": map[string]string{"type": "boolean"}}, "kind")
-	add("worker_yield", "Pause UNFINISHED child work with a concrete next action. Do not use after successful acceptance; return a final result instead. Prefer checkpoint as JSON WorkerHandoff: subject, instance, progress, findings[], negative_results[], next_action, evidence_ids[]; non-JSON text is retained as next_action for compatibility. Evidence IDs must already verify in this child Run. Checkpoint is handoff context, never new evidence or task completion. Releases the slot after cleanup; parent may resume the same worker/run later.", map[string]any{"reason": str(), "checkpoint": str()}, "reason", "checkpoint")
+	add("worker_yield", "Yield the current child visit with a concrete next action, including an explicit handoff after a checked result. Prefer checkpoint as JSON WorkerHandoff: subject, instance, progress, findings[], negative_results[], next_action, evidence_ids[]; non-JSON text is retained as next_action for compatibility. Evidence IDs identify source records; missing or changed sources remain diagnostics. Checkpoint is handoff context, never new evidence or task completion. Releases the slot after cleanup; parent may resume the same worker/run later.", map[string]any{"reason": str(), "checkpoint": str()}, "reason", "checkpoint")
 	add("worker_resume", "Continue an existing failed or paused child with the same worker/run identity and prior history, after cleanup. Never creates a new attempt or replays completed actions; unresolved tool effects still require explicit resolution. Cancelled/completed children stay terminal.", map[string]any{"worker_id": str()}, "worker_id")
 	add("worker_wait", "Wait up to 300 seconds by default; return early on any worker outcome or new durable input. Other workers keep running. Use this instead of shell sleep or polling loops to await children.", map[string]any{"seconds": map[string]any{"type": "integer", "maximum": maxBudgetSeconds}})
 	add("worker_message", "Send a durable message to a child, parent, or sibling, delivered between tool batches. Optional kind: help (attempts, blocker and needed decision), report, reply, resolved. reply/resolved require reply_to naming the original help ID between the same participants. Delivery, reply and resolution are separate; resolved does not complete a task or resume a paused worker. Reuse operation_id for retries of the same logical send; a changed payload requires a new ID.", map[string]any{"operation_id": str(), "to": str(), "content": str(), "kind": map[string]any{"type": "string", "enum": []string{"help", "report", "reply", "resolved"}}, "reply_to": str()}, "to", "content")
@@ -58,7 +58,7 @@ func builtinDefinitions() []ToolDefinition {
 	add("asset_relate", "Add a relation between existing assets with optional execution evidence.", map[string]any{"from": str(), "to": str(), "kind": str(), "evidence_ids": array()}, "from", "to", "kind")
 	add("assets", "Inspect asset coverage and relation graph.", map[string]any{})
 	add("skills_list", "List installed runtime skill metadata; bodies are loaded only on demand.", map[string]any{})
-	add("read_skill", "Read a named UTF-8 runtime skill (maximum 65536 bytes), returning its body, source, SHA256 and immutable artifact. Optionally pin an expected_sha256 from a previous read.", map[string]any{"name": str(), "expected_sha256": str()}, "name")
+	add("read_skill", "Read the current named UTF-8 runtime skill (maximum 65536 bytes), returning its body, source and immutable artifact.", map[string]any{"name": str()}, "name")
 	add("session_read", "Read the archived message by ID. With byte offset or limit, page content bytes (base64, next_offset, view sha256, source_sha256); configured secrets are masked before paging. Max 4096 bytes/page.", map[string]any{"message_id": str(), "offset": integer(), "limit": integer()}, "message_id")
 	out = append(out, verificationDefinitions()...)
 	out = append(out, evidenceChainDefinitions()...)
@@ -151,7 +151,7 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 				}
 			}
 		}
-		return fileOperation(call.Name, r, a.store.checkModelArtifactRead)
+		return fileOperation(call.Name, r)
 	case "artifact_read":
 		var r struct {
 			Hash          string
@@ -162,9 +162,6 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 		}
 		if r.Limit == 0 {
 			r.Limit = 4096
-		}
-		if err := a.store.checkModelArtifactRead(r.Hash); err != nil {
-			return nil, err
 		}
 		return a.store.ReadArtifact(r.Hash, r.Offset, r.Limit)
 	case "plan":
@@ -348,6 +345,11 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 		}
 		activity := a.compactWorkerActivity(s)
 		activity["wait_reason"] = reason
+		observations, err := a.runningWorkerObservations(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		activity["saved_observations"] = observations
 		return activity, nil
 	case "worker_message":
 		var r struct {
@@ -435,13 +437,12 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 		return a.ModelSkills(), nil
 	case "read_skill":
 		var r struct {
-			Name           string `json:"name"`
-			ExpectedSHA256 string `json:"expected_sha256,omitempty"`
+			Name string `json:"name"`
 		}
 		if err := decodeBuiltin(call.Arguments, &r); err != nil {
 			return nil, err
 		}
-		return a.readModelSkillDocument(r.Name, r.ExpectedSHA256)
+		return a.readModelSkillDocument(r.Name)
 	}
 	return nil, fmt.Errorf("unknown builtin %s", call.Name)
 }

@@ -27,6 +27,13 @@ func (a *Agent) finishPiTurn(ctx context.Context, id string, request ModelReques
 		requestID := request.ID
 		delivering := reportDeliveryPending(s)
 		if !delivering {
+			for _, event := range s.Events {
+				if event.Type == "plan_updated" && event.Sequence > request.PlannerThrough && !request.CreatedAt.IsZero() && event.CreatedAt.After(request.CreatedAt) {
+					s.Run.Status = StatusRunning
+					addEvent(s, "completion_deferred", "模型请求后计划已更新，交回本轮新事实", map[string]int{"plan_sequence": event.Sequence})
+					return nil
+				}
+			}
 			steered := consumeMailbox(s, "steer")
 			followed := consumeMailbox(s, "follow_up")
 			if steered || followed {
@@ -85,17 +92,20 @@ func (a *Agent) finishPiTurn(ctx context.Context, id string, request ModelReques
 			addEvent(s, "run_completed", "报告补交已完成；保留排队业务输入供独立恢复处理", map[string]string{"request_id": requestID, "prompt_hash": s.Run.PromptHash})
 			return nil
 		}
-		if !reportDeliveryPending(s) && continueForEvidence(s) {
-			return nil
-		}
-		if pending, err := a.deferForChildReportDelivery(s); err != nil || pending {
-			return err
-		}
-		if continueForReport(s) || isStopped(s.Run.Status) {
-			return nil
-		}
-		if ready, err := a.finalReportFilesLocked(s); err != nil || !ready {
-			return err
+		if !delivering {
+			if continueForEvidence(s) {
+				return nil
+			}
+		} else {
+			if pending, err := a.deferForChildReportDelivery(s); err != nil || pending {
+				return err
+			}
+			if continueForReport(s) || isStopped(s.Run.Status) {
+				return nil
+			}
+			if ready, err := a.finalReportFilesLocked(s); err != nil || !ready {
+				return err
+			}
 		}
 		// Sources may have been revoked while translation was pending. Once
 		// delivery clears, apply the original business audit before terminating.

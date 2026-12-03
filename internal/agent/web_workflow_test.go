@@ -88,7 +88,7 @@ func TestWebWorkflowSkillMissingDependencyKeepsDirectoryHonest(t *testing.T) {
 	if err := a.ConfigureSkills([]string{filepath.Join("..", "..", ".trace", "skills", "web-analysis")}); err != nil {
 		t.Fatal(err)
 	}
-	doc, err := a.readModelSkillDocument("web-analysis", "")
+	doc, err := a.readModelSkillDocument("web-analysis")
 	if err != nil {
 		t.Fatal(err)
 	}

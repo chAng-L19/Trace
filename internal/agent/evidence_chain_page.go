@@ -116,8 +116,8 @@ func (s *Store) EvidenceChainPage(runID string, scoped bool, query, before strin
 			entry.Verification, entry.SourceStatus, entry.SourceReason = "invalid", "missing", "固定来源会话或链路缺失；未替换为最新版本"
 		}
 		entry.Key, entry.Reference, entry.ExpectedHash, entry.Purpose = row.Key, row.Reference, row.ExpectedHash, row.Purpose
-		if err == nil && row.Reference && entry.Chain.ContentHash != row.ExpectedHash {
-			entry.Verification, entry.SourceStatus, entry.SourceReason = "invalid", "changed", "链路与固定引用 hash 不一致；未替换为最新版本"
+		if err == nil && row.Reference && row.ExpectedHash != "" && entry.Chain.ContentHash != row.ExpectedHash && entry.Verification != "invalid" {
+			entry.SourceStatus, entry.SourceReason = "changed", "来源链 hash 与历史引用不同；返回当前内容"
 		}
 		page.Items = append(page.Items, entry)
 	}

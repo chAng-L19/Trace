@@ -36,13 +36,13 @@ func TestSchedulerPersistedPredicateIsVisibleWithoutRequirements(t *testing.T) {
 	if successPredicate(&s).(map[string]any)["matched"] != false {
 		t.Fatal("stale predicate match")
 	}
+	messageHash, actionHash, requests := valueHash(s.Messages), valueHash(s.Actions), len(s.Requests)
 	s.Run.Status = StatusCompleted
-	if !continueForEvidence(&s) {
-		t.Fatal("unmet predicate ended run")
+	if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Result.Status != "incomplete" || !strings.Contains(s.Result.TerminalReason, "predicate") {
+		t.Fatalf("unmet predicate became a scheduling gate or lost its diagnostic: run=%+v result=%+v", s.Run, s.Result)
 	}
-	text := s.Messages[len(s.Messages)-1].Content
-	if !strings.Contains(text, "not-observed") || !strings.Contains(text, "not evidence_check") {
-		t.Fatal("completion audit hides actual contract")
+	if valueHash(s.Messages) != messageHash || valueHash(s.Actions) != actionHash || len(s.Requests) != requests {
+		t.Fatal("unmet predicate injected corrective work or replayed execution")
 	}
 }
 
@@ -56,15 +56,14 @@ func (p *incompleteThenInputProvider) Complete(_ context.Context, _ ModelRequest
 	return ModelResponse{ToolCalls: []ToolCall{{ID: "need-input", Name: "request_input", Arguments: `{"reason":"fixture requires operator value"}`}}}, nil
 }
 
-func TestSchedulerExplicitIncompleteDoesNotCompleteChildOrUnlockDependency(t *testing.T) {
+func TestSchedulerExplicitIncompleteCompletesChildWithoutVerifyingBusiness(t *testing.T) {
 	p := &incompleteThenInputProvider{}
 	a, store := newTestAgent(t, p)
 	a.SetRequireVerifiedCompletion(true)
 	two := 2
 	a.ConfigureBudget(BudgetOverride{MaxModelRequests: &two})
 	id := createTestRun(t, a)
-	_, err := a.SetPlan(id, []PlanTask{{ID: "one", Goal: "inspect"}, {ID: "two", Goal: "dependent", Dependencies: []string{"one"}}})
-	if err != nil {
+	if _, err := a.SetPlan(id, []PlanTask{{ID: "one", Goal: "inspect"}, {ID: "two", Goal: "dependent", Dependencies: []string{"one"}}}); err != nil {
 		t.Fatal(err)
 	}
 	w, err := a.DispatchTask(context.Background(), id, "one")
@@ -77,8 +76,8 @@ func TestSchedulerExplicitIncompleteDoesNotCompleteChildOrUnlockDependency(t *te
 		t.Fatal(err)
 	}
 	child, err := store.Load(w.RunID)
-	if err != nil || child.Run.Status != StatusPaused || child.Run.PauseReason != "model request budget exhausted" || len(child.Requests) != 2 || s.Plan.Tasks[0].Status != "paused" || len(s.Plan.Frontier) != 0 {
-		t.Fatalf("incomplete child unlocked work: child=%+v plan=%+v err=%v", child.Run, s.Plan, err)
+	if err != nil || child.Run.Status != StatusCompleted || child.Result.Status != "incomplete" || child.Result.TerminalReason != "structured result reports incomplete work" || child.Run.PauseReason != "" || len(child.Requests) != 1 || p.calls != 1 || len(child.Actions) != 0 || s.Plan.Tasks[0].Status != "completed" || !hasString(s.Plan.Frontier, "two") || s.Workers[0].Status != "completed" || s.Workers[0].CleanupStatus != "completed" || occupiedWorkerSlots(&s) != 0 || !child.WorkerSettlement.matches(id, s.Workers[0]) {
+		t.Fatalf("explicit incomplete was verified, replayed or became a continuation gate: child=%+v result=%+v plan=%+v err=%v", child.Run, child.Result, s.Plan, err)
 	}
 }
 
@@ -307,7 +306,7 @@ func TestSchedulerBuiltinResumePreservesUnresolvedBoundaries(t *testing.T) {
 	}
 }
 
-func TestSchedulerMalformedStructuredResultDoesNotFinishTurn(t *testing.T) {
+func TestSchedulerMalformedStructuredResultFinishesWithIncompleteDiagnostics(t *testing.T) {
 	for _, body := range []string{`{"trace_result":null}`, `{"trace_result":"invalid"}`, `{"trace_result":{},"trace_result":{}}`, "```json\n{\"trace_result\":null}\n```"} {
 		t.Run(body, func(t *testing.T) {
 			p := &scriptedProvider{responses: []ModelResponse{{Content: body}, {ToolCalls: []ToolCall{{ID: "input", Name: "request_input", Arguments: `{"reason":"need an operator value"}`}}}}}
@@ -315,9 +314,10 @@ func TestSchedulerMalformedStructuredResultDoesNotFinishTurn(t *testing.T) {
 			two := 2
 			a.ConfigureBudget(BudgetOverride{MaxModelRequests: &two})
 			s, err := a.Run(context.Background(), createTestRun(t, a))
-			if err != nil || s.Run.Status != StatusPaused || s.Run.PauseReason != "model request budget exhausted" || len(s.Requests) != 2 {
-				t.Fatalf("invalid envelope ended work: %+v %v", s.Run, err)
+			if err != nil || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || len(s.Requests) != 1 || len(p.requests) != 1 || len(s.Actions) != 0 || len(pendingToolCalls(&s)) != 0 {
+				t.Fatalf("invalid envelope forced another turn or fabricated success: run=%+v result=%+v err=%v", s.Run, s.Result, err)
 			}
+			resultValidationIssue(t, &s, "malformed_result", "trace_result", "", -1, true)
 		})
 	}
 }
@@ -365,8 +365,15 @@ func TestSchedulerWorkerResumePreservesExecutedAction(t *testing.T) {
 	if child.Run.Status != StatusCompleted || child.Result.Status != "success" || len(child.Actions) != 1 || len(s.Workers) != 1 || s.Workers[0].Status != "completed" || !store.ReportFilesComplete(&child) {
 		t.Fatalf("resume replayed action or lost result: %+v actions=%d workers=%d", child.Result, len(child.Actions), len(s.Workers))
 	}
-	if _, err = a.ResumeWorker(context.Background(), id, w.ID); err == nil {
-		t.Fatal("completed worker resumed")
+	before := child
+	settled := s.Workers[0]
+	resumed, err = a.ResumeWorker(context.Background(), id, w.ID)
+	if err != nil || valueHash(resumed) != valueHash(settled) || a.HasActiveWorkers() {
+		t.Fatalf("idle completed worker restarted: %+v %v", resumed, err)
+	}
+	after, err := store.Load(w.RunID)
+	if err != nil || valueHash(after.WorkerSettlement) != valueHash(before.WorkerSettlement) || valueHash(after.Actions) != valueHash(before.Actions) || len(after.Requests) != len(before.Requests) || after.Run.Status != StatusCompleted || after.Result.Status != "success" {
+		t.Fatalf("idle resume replayed execution or rewrote its receipt: %v", err)
 	}
 	if _, err = a.ResumeWorker(context.Background(), id, "parent"); err == nil {
 		t.Fatal("parent accepted as child")

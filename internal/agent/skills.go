@@ -2,8 +2,6 @@ package agent
 
 import (
 	"bufio"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
@@ -189,27 +187,17 @@ func (a *Agent) ReadSkill(name string) (string, error) {
 }
 
 func readSkillBody(path string) (string, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("skill must be a regular file")
-	}
-	if info.Size() > maxSkillBytes {
-		return "", fmt.Errorf("skill exceeds %d byte limit", maxSkillBytes)
-	}
 	f, err := openSkillFile(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	before, err := f.Stat()
+	info, err := f.Stat()
 	if err != nil {
 		return "", err
 	}
-	if !before.Mode().IsRegular() || !os.SameFile(info, before) {
-		return "", fmt.Errorf("skill changed while opening; rediscover and retry")
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("skill must be a regular file")
 	}
 	body, err := io.ReadAll(io.LimitReader(f, maxSkillBytes+1))
 	if err != nil {
@@ -218,32 +206,14 @@ func readSkillBody(path string) (string, error) {
 	if len(body) > maxSkillBytes {
 		return "", fmt.Errorf("skill exceeds %d byte limit", maxSkillBytes)
 	}
-	after, err := f.Stat()
-	if err != nil {
-		return "", err
-	}
-	current, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	if !os.SameFile(before, current) || before.Size() != int64(len(body)) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || !after.ModTime().Equal(current.ModTime()) {
-		return "", fmt.Errorf("skill changed during read; retry with its current identity")
-	}
 	if !utf8.Valid(body) {
 		return "", fmt.Errorf("skill is not valid UTF-8")
 	}
 	return string(body), nil
 }
 
-// The tool ledger and CAS retain the exact loaded revision, while a subsequent
-// read still observes the current file. expectedSHA256 makes a pinned read explicit.
-func (a *Agent) readModelSkillDocument(name, expectedSHA256 string) (SkillRead, error) {
-	if expectedSHA256 != "" {
-		decoded, err := hex.DecodeString(expectedSHA256)
-		if err != nil || len(decoded) != sha256.Size || strings.ToLower(expectedSHA256) != expectedSHA256 {
-			return SkillRead{}, fmt.Errorf("expected_sha256 must be 64 lowercase hexadecimal characters")
-		}
-	}
+// The tool ledger retains the exact bytes loaded from the current skill file.
+func (a *Agent) readModelSkillDocument(name string) (SkillRead, error) {
 	for _, skill := range a.skills {
 		if skill.Name != name {
 			continue
@@ -255,16 +225,11 @@ func (a *Agent) readModelSkillDocument(name, expectedSHA256 string) (SkillRead, 
 		if err != nil {
 			return SkillRead{}, err
 		}
-		digest := sha256.Sum256([]byte(body))
-		hash := hex.EncodeToString(digest[:])
-		if expectedSHA256 != "" && expectedSHA256 != hash {
-			return SkillRead{}, fmt.Errorf("skill revision mismatch: expected %s, current %s", expectedSHA256, hash)
-		}
 		ref, err := a.store.PutArtifact("skill", []byte(body))
 		if err != nil {
 			return SkillRead{}, err
 		}
-		return SkillRead{Name: name, Path: skill.Path, Source: skill.Source, SHA256: hash, Bytes: len(body), Body: body, Artifact: ref}, nil
+		return SkillRead{Name: name, Path: skill.Path, Source: skill.Source, SHA256: ref.Hash, Bytes: len(body), Body: body, Artifact: ref}, nil
 	}
 	return SkillRead{}, fmt.Errorf("skill not found: %s", name)
 }

@@ -57,7 +57,11 @@ func (s *Store) deleteEvidenceRecords(id, evidenceID string, conversation, retai
 	if snap.Run.Status == StatusRunning || snap.Run.Status == StatusWaitingTool {
 		return result, fmt.Errorf("请先暂停会话，等待执行结束后再删除")
 	}
-	if err := toolCleanupError(snap); err != nil {
+	cleanupErr := toolCleanupError(snap)
+	if conversation {
+		cleanupErr = toolResourceCleanupError(snap)
+	}
+	if err := cleanupErr; err != nil {
 		return result, fmt.Errorf("工具资源清理尚未确认，保留执行账本: %w", err)
 	}
 	if conversation {
@@ -126,7 +130,7 @@ func (s *Store) checkDescendantCleanupLocked(id string) (func(), error) {
 		if child.Run.Status == StatusRunning || child.Run.Status == StatusWaitingTool && !settledChildForDeletion(child, all) {
 			return releaseAll, fmt.Errorf("子运行 %s 尚在执行，请先完成清理", rid)
 		}
-		if err := toolCleanupError(child); err != nil {
+		if err := toolResourceCleanupError(child); err != nil {
 			return releaseAll, fmt.Errorf("子运行 %s 工具资源清理尚未确认: %w", rid, err)
 		}
 		if err := deletionWorkerCleanupError(child, all); err != nil {
@@ -160,8 +164,16 @@ func pausedWorkerForDeletion(parent Snapshot, w AgentWorker, all map[string]Snap
 		// of current completion, nor a reason to prevent deleting stopped work.
 		previous := w
 		previous.Visit = r.Visit
-		if r.Visit > w.Visit || !r.matches(parent.Run.ID, previous) || r.CleanupStatus != "completed" || r.CleanupError != "" || r.LifecycleCleanupError != "" || r.ToolCleanupError != "" || r.DescendantCleanupPending {
+		if r.Visit > w.Visit || !r.matches(parent.Run.ID, previous) || r.LifecycleCleanupError != "" || r.DescendantCleanupPending {
 			return false
+		}
+		if r.CleanupStatus != "completed" || r.CleanupError != "" || r.ToolCleanupError != "" {
+			// A current versioned receipt can contain only the business ownership
+			// hold. Deleting stopped work neither accepts nor replays its effects.
+			hold := toolCleanupError(child)
+			if r.Visit != w.Visit || r.CleanupVersion != 1 || r.CleanupStatus != "uncertain" || hold == nil || r.ToolCleanupError != hold.Error() || r.CleanupError != r.ToolCleanupError || toolResourceCleanupError(child) != nil {
+				return false
+			}
 		}
 	}
 	return true

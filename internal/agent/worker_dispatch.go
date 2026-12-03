@@ -56,11 +56,6 @@ func (a *Agent) dispatchTask(ctx, lifetime context.Context, id, taskID string) (
 		return abort(err)
 	}
 	workerContext.WorkerID, workerContext.RunID = wid, childID
-	for _, handoff := range workerContext.Handoffs {
-		if handoff.Status != "available" {
-			return abort(&HandoffNotReadyError{TaskID: taskID, Sources: []string{handoff.SourceTaskID}})
-		}
-	}
 	workerContext.MethodCandidates = a.recallWorkerMethods(task.Goal)
 	inputs, err := taskInputAttachments(&snap, task.InputAttachmentIDs)
 	if err != nil {

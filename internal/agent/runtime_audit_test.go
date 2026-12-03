@@ -453,8 +453,8 @@ func TestRuntimeAuditMalformedResultCannotUseImplicitSuccess(t *testing.T) {
 			if err != nil || s.Result.Status != "incomplete" {
 				t.Fatalf("ambiguous explicit result accepted through %s: %+v %v", mode, s.Result, err)
 			}
-			if !continueForEvidence(&s) {
-				t.Fatal("ambiguous result terminated instead of requesting concrete continuation")
+			if continueForEvidence(&s) || s.Run.Status != StatusCompleted || s.Result.Status != "incomplete" {
+				t.Fatal("ambiguous result forced another model round or became successful")
 			}
 		})
 	}

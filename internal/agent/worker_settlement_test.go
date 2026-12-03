@@ -317,11 +317,19 @@ func TestWorkerSettlementResumeInvalidatesPreviousVisit(t *testing.T) {
 }
 
 func TestWorkerSettlementControlAndResultRecovery(t *testing.T) {
-	for _, scenario := range []string{"parent_cancel", "parent_pause", "incomplete", "waiting_tool", "predicate"} {
+	for _, scenario := range []string{"parent_cancel", "parent_pause", "incomplete", "waiting_tool", "predicate", "requirements", "failed"} {
 		t.Run(scenario, func(t *testing.T) {
 			a, store, id, w := settlementFixture(t)
 			if scenario == "predicate" {
 				if _, err := store.Update(id, func(s *Snapshot) error { s.Plan.Tasks[0].SuccessContains = "required-proof"; return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "requirements" {
+				if _, err := store.Update(id, func(s *Snapshot) error {
+					s.Plan.Tasks[0].Requirements = []VerificationRequirement{{ID: "proof", Description: "unmet proof", Category: "goal", Predicate: EvidencePredicate{Kind: "contains", Value: "proof"}}}
+					return nil
+				}); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -335,6 +343,8 @@ func TestWorkerSettlementControlAndResultRecovery(t *testing.T) {
 					s.Run.RequireVerifiedCompletion = true
 				case "waiting_tool":
 					s.Run.Status = StatusWaitingTool
+				case "failed":
+					s.Run.Status, s.Run.Error = StatusFailed, "actual execution failure"
 				}
 			})
 			restore()
@@ -358,12 +368,12 @@ func TestWorkerSettlementControlAndResultRecovery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			want := map[string]string{"parent_cancel": "cancelled", "parent_pause": "paused", "incomplete": "uncertain", "waiting_tool": "uncertain", "predicate": "failed"}[scenario]
+			want := map[string]string{"parent_cancel": "cancelled", "parent_pause": "paused", "incomplete": "completed", "waiting_tool": "uncertain", "predicate": "completed", "requirements": "completed", "failed": "failed"}[scenario]
 			if recovered.Plan.Tasks[0].Status != want || recovered.Workers[0].CleanupStatus != "completed" {
 				t.Fatalf("control/result changed: %+v", recovered.Plan.Tasks[0])
 			}
-			if hasString(recovered.Plan.Frontier, "next") {
-				t.Fatal("unverified result unlocked dependency")
+			if hasString(recovered.Plan.Frontier, "next") != (want == "completed") {
+				t.Fatalf("frontier disagrees with execution completion: %+v", recovered.Plan)
 			}
 		})
 	}
@@ -440,5 +450,76 @@ func TestWorkerSettlementBackgroundFailureIsObservable(t *testing.T) {
 	}
 	if err := a.StopWorkers(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestWorkerSettlementCompletionSurvivesReopenJSONSQLite(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, scenario := range []string{"strict_incomplete", "predicate", "requirements", "failed", "legacy_uncertain"} {
+			t.Run(backend+"/"+scenario, func(t *testing.T) {
+				a, store, id, w := settlementFixture(t)
+				if scenario == "predicate" || scenario == "requirements" {
+					if _, err := store.Update(id, func(s *Snapshot) error {
+						if scenario == "predicate" {
+							s.Plan.Tasks[0].SuccessContains = "unobserved-proof"
+						} else {
+							s.Plan.Tasks[0].Requirements = []VerificationRequirement{{ID: "proof", Description: "unmet proof", Category: "goal", Predicate: EvidencePredicate{Kind: "contains", Value: "proof"}}}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := settlementOperation(t, a, store, id, w, func(s *Snapshot) {
+					s.Run.Status, s.Run.RequireVerifiedCompletion = StatusCompleted, true
+					if scenario == "failed" {
+						s.Run.Status, s.Run.Error = StatusFailed, "actual execution failure"
+					}
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if scenario == "legacy_uncertain" {
+					if _, err := store.Update(id, func(s *Snapshot) error {
+						s.Workers[0].Status, s.Plan.Tasks[0].Status = "uncertain", "uncertain"
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if backend == "sqlite" {
+					if err := MigrateStoreToSQLite(store.root); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for reopen := 0; reopen < 2; reopen++ {
+					if err := store.Close(); err != nil {
+						t.Fatal(err)
+					}
+					reopened, err := NewStore(store.root)
+					if err != nil {
+						t.Fatal(err)
+					}
+					store, a.store = reopened, reopened
+					saved, err := a.RecoverWorkers(id)
+					if err != nil {
+						t.Fatal(err)
+					}
+					want := "completed"
+					if scenario == "failed" {
+						want = "failed"
+					}
+					if saved.Plan.Tasks[0].Status != want || saved.Workers[0].Status != want || saved.Workers[0].Visit != w.Visit || saved.Workers[0].CleanupStatus != "completed" || occupiedWorkerSlots(&saved) != 0 || hasString(saved.Plan.Frontier, "next") != (want == "completed") {
+						t.Fatalf("reopen resurrected a business gate: %+v %+v", saved.Workers, saved.Plan)
+					}
+					child, err := store.Load(w.RunID)
+					if err != nil || child.Result.Status == "success" || len(child.Requests)+len(child.Actions) != 0 {
+						t.Fatalf("reopen fabricated proof or replayed execution: %+v %v", child.Result, err)
+					}
+				}
+				if err := store.Close(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }

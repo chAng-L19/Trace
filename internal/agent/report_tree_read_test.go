@@ -10,8 +10,8 @@ import (
 	"testing"
 )
 
-// A valid, strict three-level tree. Revoking only the leaf observation must
-// reach the parent and root through the existing task provenance rules.
+// Each parent explicitly requires its child's proof. Revoking the leaf must
+// reach the root while the supplied report bodies remain historical CAS data.
 func reportReadTree(t *testing.T, backend string) (*Store, []Snapshot) {
 	t.Helper()
 	store, root := u7Store(t, backend)
@@ -26,10 +26,10 @@ func reportReadTree(t *testing.T, backend string) (*Store, []Snapshot) {
 	for i := len(tree) - 1; i >= 0; i-- {
 		proof := stageScopeSnapshot(t, nil)
 		_, err := store.Update(tree[i].Run.ID, func(s *Snapshot) error {
-			s.Run.Status, s.Run.RequireVerifiedCompletion, s.Run.SuccessContains = StatusCompleted, true, "true"
+			s.Run.Status, s.Run.SuccessContains = StatusCompleted, "true"
 			s.Requests, s.Responses, s.Actions, s.Evidence = proof.Requests, proof.Responses, proof.Actions, proof.Evidence
 			s.Events, s.Run.EventSeq = proof.Events, proof.Run.EventSeq
-			s.Messages = append(proof.Messages, Message{Role: "assistant", Content: "The recorded observation met the review condition."})
+			s.Messages = proof.Messages
 			if i > 0 {
 				s.Run.ParentRunID, s.Run.ParentTaskID = tree[i-1].Run.ID, "part"
 			}
@@ -37,9 +37,10 @@ func reportReadTree(t *testing.T, backend string) (*Store, []Snapshot) {
 				child := &tree[i+1]
 				w := AgentWorker{ID: "worker", RunID: child.Run.ID, TaskID: "part", Visit: 1, Status: "completed", CleanupStatus: "completed"}
 				s.Workers = []AgentWorker{w}
-				s.Plan.Tasks = []PlanTask{{ID: w.TaskID, WorkerID: w.ID, ChildRunID: w.RunID, Status: "completed"}}
+				s.Plan.Tasks = []PlanTask{{ID: w.TaskID, WorkerID: w.ID, ChildRunID: w.RunID, Status: "verified", SuccessContains: "true", EvidenceRunID: child.Run.ID, EvidenceIDs: []string{child.Evidence[0].ID}}}
 				s.ChildReports = []ChildReport{newChildReport(s.Run.ID, w, child, "completed")}
 			}
+			resultValidationClaim(t, s, Result{Status: "success", Summary: "The recorded observation met the review condition.", EvidenceIDs: []string{proof.Evidence[0].ID}, Report: &u7Text})
 			return nil
 		})
 		if err != nil {
@@ -175,8 +176,18 @@ func TestReportDownloadsReadOnlyAcrossSourceTree(t *testing.T) {
 			}
 			for i, run := range tree {
 				s, err := store.loadRawLocked(run.Run.ID)
-				if err != nil || s.Result.Status == "success" || s.Run.EventSeq <= run.Run.EventSeq || len(s.Reports) <= len(run.Reports) {
-					t.Fatalf("normal load did not persist level %d revocation, event and archive: %v", i, err)
+				if err != nil || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || s.Result.Status != "incomplete" || s.Run.EventSeq <= run.Run.EventSeq || reportDeliveryPending(&s) {
+					t.Fatalf("normal load did not persist level %d business revocation without pausing execution: run=%+v result=%+v err=%v", i, s.Run, s.Result, err)
+				}
+				if !reflect.DeepEqual(s.Actions, run.Actions) || !reflect.DeepEqual(s.Requests, run.Requests) || len(s.Reports) < len(run.Reports) || !reflect.DeepEqual(s.Reports[:len(run.Reports)], run.Reports) {
+					t.Fatalf("level %d revocation replayed work or rewrote historical receipts", i)
+				}
+				for _, saved := range run.Reports {
+					for _, file := range saved.Files {
+						if promptHash(u7Read(t, store, file.Hash)) != file.Hash {
+							t.Fatalf("level %d historical CAS body changed: %s", i, file.Hash)
+						}
+					}
 				}
 			}
 		})

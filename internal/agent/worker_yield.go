@@ -26,29 +26,6 @@ func (a *Agent) YieldWorkerWithHandoff(id, reason, checkpoint string, handoff *W
 		if len(pendingToolCalls(s)) > 1 {
 			return fmt.Errorf("worker_yield must be the last unresolved call; finish the tool batch first")
 		}
-		refreshVerification(s)
-		accepted := len(s.Requirements) > 0 && len(unmetRequirements(s)) == 0
-		if s.Run.SuccessContains != "" {
-			matched := false
-			for _, ev := range s.Evidence {
-				output, ok := verifiedOutput(s, ev.ID)
-				if ok && strings.Contains(output, s.Run.SuccessContains) {
-					matched = true
-					break
-				}
-			}
-			accepted = matched && (len(s.Requirements) == 0 || len(unmetRequirements(s)) == 0)
-		}
-		for _, task := range s.Plan.Tasks {
-			accepted = accepted && taskSatisfiedForRoot(s, task)
-		}
-		for _, w := range s.Workers {
-			accepted = accepted && !workerUnsettled(s, w)
-		}
-		accepted = accepted && toolCleanupError(*s) == nil
-		if accepted {
-			return fmt.Errorf("declared acceptance already passed: finish this child with a final result, not worker_yield; runtime still checks plan, evidence and cleanup")
-		}
 		cp := &WorkerCheckpoint{Reason: reason, Summary: checkpoint, CreatedAt: time.Now().UTC(), WorkerHandoff: WorkerHandoff{NextAction: checkpoint}}
 		if handoff != nil {
 			cp.WorkerHandoff = *handoff

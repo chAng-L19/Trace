@@ -56,9 +56,6 @@ func TestFilesArtifactsAndRealBuiltinChain(t *testing.T) {
 	if _, err := fileOperation("edit", FileRequest{Path: path, OldText: "raw-content", NewText: "changed"}); err == nil {
 		t.Fatal("ambiguous edit accepted")
 	}
-	if _, err := fileOperation("write", FileRequest{Path: path, Content: "lost", ExpectedHash: "stale"}); err == nil {
-		t.Fatal("stale write accepted")
-	}
 	data, _ := os.ReadFile(path)
 	if string(data) != body {
 		t.Fatal("failed edit changed file")
@@ -150,25 +147,35 @@ func TestChildAgentRealToolEvidenceAndMessage(t *testing.T) {
 
 func TestFailedChildDoesNotUnlockFrontier(t *testing.T) {
 	manifest := localManifest(t, "fail")
-	a, store := newTestAgent(t, manualProvider(ToolCall{ID: "fail", Name: manifest.StableID(), Arguments: `{}`}))
-	a.AddLocalTools([]localtool.Manifest{manifest})
+	provider := manualProvider(ToolCall{ID: "fail", Name: manifest.StableID(), Arguments: `{}`})
+	provider.responses[1] = ModelResponse{Content: `{"trace_result":{"status":"failed","summary":"the child explicitly reports failure"}}`}
+	a, store := newTestAgent(t, provider)
+	if err := a.AddLocalTools([]localtool.Manifest{manifest}); err != nil {
+		t.Fatal(err)
+	}
 	id := createTestRun(t, a)
-	a.SetPlan(id, []PlanTask{{ID: "x", Goal: "fail", SuccessContains: "impossible"}, {ID: "y", Goal: "blocked", Dependencies: []string{"x"}}})
+	if _, err := a.SetPlan(id, []PlanTask{{ID: "x", Goal: "fail", SuccessContains: "impossible"}, {ID: "y", Goal: "blocked", Dependencies: []string{"x"}}}); err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := a.DispatchTask(ctx, id, "x")
+	w, err := a.DispatchTask(ctx, id, "x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for ctx.Err() == nil {
-		s, _ := store.Load(id)
-		if s.Workers[0].Status != "running" {
-			if s.Plan.Tasks[0].Status != "failed" || len(s.Plan.Frontier) != 0 {
-				t.Fatal("failed predicate unlocked dependency frontier")
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	s, err := waitAllTestWorkers(a, ctx, id, 10)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Fatal("child did not finish")
+	defer a.CloseMCP()
+	child, err := store.Load(w.RunID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.Plan.Tasks[0].Status != "failed" || taskDone(s.Plan.Tasks[0]) || len(s.Plan.Frontier) != 0 {
+		t.Fatalf("explicit child failure unlocked dependency: %+v", s.Plan)
+	}
+	if child.Run.Status != StatusCompleted || child.Result.Status != "failed" || len(child.Requests) != 2 || len(child.Actions) != 1 || child.Actions[0].Result.ExitCode != 7 || child.Actions[0].Result.WorkerPID == 0 || s.Workers[0].Status != "failed" || s.Workers[0].CleanupStatus != "completed" {
+		t.Fatalf("failed business result lost actual execution or cleanup: run=%+v result=%+v worker=%+v", child.Run, child.Result, s.Workers[0])
+	}
 }

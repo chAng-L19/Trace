@@ -73,7 +73,7 @@ func (s *Store) PurgeRun(id string) (EvidenceDeleteResult, error) {
 	}
 	for _, rid := range deleting {
 		snap := all[rid]
-		if err := toolCleanupError(snap); err != nil {
+		if err := toolResourceCleanupError(snap); err != nil {
 			return result, fmt.Errorf("会话 %s 工具资源清理尚未确认，保留执行账本: %w", rid, err)
 		}
 		if snap.Run.Status == StatusRunning || snap.Run.Status == StatusWaitingTool && !settledChildForDeletion(snap, all) {

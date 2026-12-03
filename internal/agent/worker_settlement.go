@@ -163,8 +163,15 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if current == nil {
 		return fmt.Errorf("worker settlement visit changed")
 	}
+	if retireAutomaticReportWait(&child) {
+		refreshResult(&child)
+		if err := a.store.saveLocked(child); err != nil {
+			return err
+		}
+	}
 	alreadySettled := current.SettledVisit != nil && *current.SettledVisit == w.Visit
-	if alreadySettled && (current.CleanupStatus == "completed" || receipt.CleanupStatus != "completed" || toolCleanupError(child) != nil) {
+	completionChanged := child.Run.Status == StatusCompleted && receipt.CleanupStatus == "completed" && toolCleanupError(child) == nil && (current.Status == "paused" || current.Status == "uncertain" || task.Status == "paused" || task.Status == "uncertain")
+	if alreadySettled && !completionChanged && (current.CleanupStatus == "completed" || receipt.CleanupStatus != "completed" || toolCleanupError(child) != nil) {
 		return nil
 	}
 	if receipt.DescendantSettlementPending {
@@ -202,12 +209,6 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if err != nil || child.Run.Status == StatusFailed || child.Result.Status == "failed" {
 		status = "failed"
 	}
-	// Autonomous children must satisfy their persisted Judge contract before
-	// normal termination can unlock dependent work. Ordinary chat workers
-	// retain their existing turn-completion semantics.
-	if child.Run.Status == StatusCompleted && child.Run.RequireVerifiedCompletion && child.Result.Status == "incomplete" {
-		status = "uncertain"
-	}
 	if child.Run.Status == StatusWaitingTool || child.Run.Status == StatusRunning || child.Run.Status == StatusCreated {
 		status = "uncertain"
 	}
@@ -217,20 +218,11 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if child.Run.Status == StatusCancelled || s.Run.Status == StatusCancelled {
 		status = "cancelled"
 	}
-	// A report-only pause retains a resumable Worker, but successful business
-	// work can satisfy dependencies after this visit's actual cleanup. The
-	// parent's separate delivery gate still requires all bilingual file reports.
-	taskStatus := status
-	reportWait := reportPause(child.Run) && (waitingForChildReports(child.Run) || reportDeliveryPending(&child))
-	if reportWait && (!workerParentStopped(s.Run) || waitingForChildReports(s.Run)) && cleanupErr == nil &&
-		!receipt.DescendantCleanupPending && !receipt.DescendantSettlementPending && pinnedReportBusiness(&child) {
-		taskStatus = "completed"
-	}
-	task.Status, task.Error = taskStatus, ""
+	task.Status, task.Error = status, ""
 	task.LeaseUntil = time.Time{}
 	task.EvidenceRunID = w.RunID
 	task.EvidenceIDs = nil
-	if taskStatus == "completed" {
+	if status == "completed" {
 		settleWorkerBusiness(task, &child)
 	}
 	if cleanupErr != nil {
@@ -272,12 +264,11 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 }
 
 // Compute the task projection from the original child contract, independently
-// of the report bytes and lifecycle receipt. Historical repairs use this same gate.
+// of the report bytes and lifecycle receipt. Missing proof remains diagnostic.
 func settleWorkerBusiness(task *PlanTask, child *Snapshot) {
 	task.Status, task.Error = "completed", ""
 	task.EvidenceRunID, task.EvidenceIDs = child.Run.ID, nil
 	if task.SuccessContains != "" {
-		task.Status = "failed"
 		for _, ev := range child.Evidence {
 			output, valid := verifiedOutput(child, ev.ID)
 			if valid && child.Result.Status == "success" && strings.Contains(output, task.SuccessContains) {
@@ -285,12 +276,12 @@ func settleWorkerBusiness(task *PlanTask, child *Snapshot) {
 				task.EvidenceIDs = append(task.EvidenceIDs, ev.ID)
 			}
 		}
-		if task.Status == "failed" {
+		if task.Status != "verified" {
 			task.Error = "task predicate not satisfied by child execution evidence"
 		}
 	}
 	if len(task.Requirements) > 0 {
-		if task.Status != "failed" && child.Result.Status == "success" && sameTaskRequirements(child.Requirements, task.Requirements) && taskRequirementsSatisfied(child, *task) {
+		if (task.SuccessContains == "" || task.Status == "verified") && child.Result.Status == "success" && sameTaskRequirements(child.Requirements, task.Requirements) && taskRequirementsSatisfied(child, *task) {
 			task.Status = "verified"
 			for _, requirement := range task.Requirements {
 				for _, evidenceID := range latestCheck(child, requirement.ID).EvidenceIDs {
@@ -300,7 +291,7 @@ func settleWorkerBusiness(task *PlanTask, child *Snapshot) {
 				}
 			}
 		} else {
-			task.Status = "failed"
+			task.Status = "completed"
 			task.Error = "task structured requirements not satisfied by child execution evidence"
 		}
 	}
@@ -321,8 +312,8 @@ func (a *Agent) publishSettledWorkerReport(id string, w AgentWorker) error {
 		if err != nil {
 			return err
 		}
-		if child.Run.Deleted || child.Run.ParentRunID != id || child.Run.ParentTaskID != w.TaskID || child.Run.Status != StatusCompleted || reportDeliveryPending(&child) || !a.store.ReportFilesComplete(&child) || len(a.pendingChildReportDeliveryLocked(&child, map[string]bool{})) != 0 {
-			return fmt.Errorf("completed report files are not available for this worker")
+		if child.Run.Deleted || child.Run.ParentRunID != id || child.Run.ParentTaskID != w.TaskID || child.Run.Status != StatusCompleted {
+			return fmt.Errorf("completed worker result is not available for this owner")
 		}
 		for i := range parent.Workers {
 			current := &parent.Workers[i]

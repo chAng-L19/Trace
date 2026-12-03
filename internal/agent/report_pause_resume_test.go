@@ -2,30 +2,38 @@ package agent
 
 import (
 	"context"
-	"os"
-	"path/filepath"
+	"encoding/json"
+	"strings"
 	"testing"
 )
 
-func TestOperatorPausePreservesChildReportResumeAcrossReopen(t *testing.T) {
+func TestOperatorPauseReopensReportHistoryAsOrdinaryRun(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		for _, kind := range []string{"steer", "follow_up"} {
 			t.Run(backend+"/"+kind, func(t *testing.T) {
-				a, store, id, _, child := completedReportChild(t, backend)
-				missing := child.Reports[len(child.Reports)-1].Files[1]
-				if err := os.Remove(filepath.Join(store.root, "artifacts", missing.Hash)); err != nil {
+				store, _ := u7Store(t, backend)
+				a, err := New(store, MockProvider{}, "")
+				if err != nil {
 					t.Fatal(err)
 				}
-				before := rootReportClaim(t, a, id, true)
-				if before.Run.PauseReason != "child_report_delivery_pending" || reportDeliveryPending(&before) || before.Result.Status != "success" {
-					t.Fatalf("fixture lost child-only wait: %+v", before.Run)
+				created, err := a.Create("Retain the original observation")
+				if err != nil {
+					t.Fatal(err)
 				}
-				source := workerBusinessSourceHash(&before)
+				id := created.Run.ID
+				before := rootReportClaim(t, a, id, false)
+				if _, err := store.Update(id, func(s *Snapshot) error {
+					s.Run.Status, s.Run.PauseReason = StatusPaused, "child_report_delivery_pending"
+					s.ReportDelivery = &ReportDeliveryState{Pending: true, Error: "English report is missing", Remaining: map[string]int{"en": 1}}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := a.QueueMessage(id, kind, "QUEUED ROOT WORK"); err != nil {
 					t.Fatal(err)
 				}
 				paused, err := a.Pause(id)
-				if err != nil || paused.Run.PauseReason != "operator_pause" || paused.Result.Status != "success" || workerBusinessSourceHash(&paused) != source {
+				if err != nil || paused.Run.PauseReason != "operator_pause" || paused.Result.Status != "success" || workerBusinessSourceHash(&paused) != workerBusinessSourceHash(&before) {
 					t.Fatalf("operator takeover lost business: %+v %+v %v", paused.Run, paused.Result, err)
 				}
 				if reportPause(paused.Run) || a.checkReportParent(&paused) == nil {
@@ -40,28 +48,39 @@ func TestOperatorPausePreservesChildReportResumeAcrossReopen(t *testing.T) {
 				}
 				t.Cleanup(func() { reopened.Close() })
 				calls := 0
-				resumed, err := New(reopened, settlementProviderFunc(func(_ context.Context, request ModelRequest) (ModelResponse, error) {
+				resumed, err := New(reopened, settlementProviderFunc(func(ctx context.Context, request ModelRequest) (ModelResponse, error) {
 					calls++
-					t.Fatalf("child-only resume sent model request: %s", request.Purpose)
-					return ModelResponse{}, nil
+					if calls != 1 || reportResumeOnly(ctx) || request.Purpose == "report_delivery" || len(request.Tools) == 0 {
+						t.Fatal("operator resume inherited report-only scheduling")
+					}
+					seen := false
+					for _, message := range request.Messages {
+						seen = seen || message.Role == "user" && strings.Contains(message.Content, "QUEUED ROOT WORK")
+					}
+					if !seen {
+						t.Fatal("queued work missing after reopen")
+					}
+					raw, err := json.Marshal(map[string]Result{"trace_result": {Status: "success", Summary: "Queued request processed from retained observations", EvidenceIDs: []string{"root-proof"}}})
+					return ModelResponse{Content: string(raw)}, err
 				}), "")
 				if err != nil {
 					t.Fatal(err)
 				}
-				loaded, err := reopened.Load(id)
-				if err != nil || !childReportResumePending(&loaded) || loaded.Result.Status != "success" {
-					t.Fatalf("reopen lost report phase: %+v %v", loaded.Run, err)
+				after, err := resumed.Run(context.Background(), id)
+				if err != nil || after.Run.Status != StatusCompleted || after.Run.PauseReason != "" || reportDeliveryPending(&after) || after.Result.Status != "success" || after.Result.CleanupStatus != "unknown" || calls != 1 || after.HasPendingInput() || valueHash(after.Actions) != valueHash(before.Actions) || valueHash(after.Evidence) != valueHash(before.Evidence) {
+					t.Fatalf("ordinary resume lost input or replayed business: run=%+v result=%+v calls=%d err=%v", after.Run, after.Result, calls, err)
 				}
-				waiting, err := resumed.Run(context.Background(), id)
-				if err != nil || waiting.Run.PauseReason != "child_report_delivery_pending" || waiting.Result.Status != "success" || workerBusinessSourceHash(&waiting) != source || calls != 0 || !waiting.HasPendingInput() {
-					t.Fatalf("report resume opened business: %+v %+v calls=%d %v", waiting.Run, waiting.Result, calls, err)
+				if after.ReportDelivery == nil || after.ReportDelivery.Error != "English report is missing" || after.ReportDelivery.Remaining["en"] != 1 || reopened.ReportFilesComplete(&after) {
+					t.Fatal("ordinary completion fabricated report delivery or erased diagnostics")
 				}
-				if ok, err := reopened.RepairReportFiles(child.Run.ID); err != nil || !ok {
-					t.Fatalf("repair pinned child files: %v", err)
+				messages := 0
+				for _, message := range after.Messages {
+					if message.Role == "user" && message.Content == "QUEUED ROOT WORK" {
+						messages++
+					}
 				}
-				completed, err := resumed.Run(context.Background(), id)
-				if err != nil || completed.Run.Status != StatusCompleted || calls != 0 || !completed.HasPendingInput() || workerBusinessSourceHash(&completed) != source {
-					t.Fatalf("delivery completion consumed queued work: %+v calls=%d %v", completed.Run, calls, err)
+				if messages != 1 {
+					t.Fatalf("queued work appended %d times", messages)
 				}
 			})
 		}

@@ -330,11 +330,21 @@ func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, ru
 	if snapshot.Run.ParentTaskID != "" && a.workerRunID != id {
 		return a.resumeWorkerLocked(parent, snapshot)
 	}
-	if snapshot.Run.ParentTaskID == "" && (reportDeliveryPending(&snapshot) || childReportResumePending(&snapshot)) {
-		if len(pendingToolCalls(&snapshot)) > 0 {
-			return snapshot, fmt.Errorf("report delivery cannot resume an unresolved tool batch")
+	retiredReportWait := reportDeliveryPending(&snapshot) || reportPause(snapshot.Run)
+	if retiredReportWait {
+		if parent.Err() != nil {
+			return snapshot, context.Cause(parent)
 		}
-		parent = context.WithValue(parent, reportResumeKey{}, workerBusinessSourceHash(&snapshot))
+		snapshot, err = a.store.Update(id, func(s *Snapshot) error {
+			if parent.Err() != nil {
+				return context.Cause(parent)
+			}
+			retireAutomaticReportWait(s)
+			return nil
+		})
+		if err != nil {
+			return Snapshot{}, err
+		}
 	}
 	if !reportResumeOnly(parent) {
 		snapshot, err = a.reconcileExecResourcesLocked(id, worker.ReconcileResourceOwner)
@@ -342,17 +352,32 @@ func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, ru
 			return Snapshot{}, err
 		}
 	}
+	if retiredReportWait && snapshot.Run.Status == StatusCompleted && !snapshot.HasPendingInput() {
+		pending, err := a.pendingWorkerInput(&snapshot)
+		if err != nil {
+			return snapshot, err
+		}
+		if !pending {
+			return snapshot, nil
+		}
+	}
 	a, err = a.withRunModel(snapshot.Run)
 	if err != nil {
 		return snapshot, err
 	}
-	if snapshot.Run.PromptHash != promptHash(snapshot.Prompt) {
-		return a.fail(id, fmt.Errorf("saved prompt hash mismatch"))
-	}
 	restoredWaiting := false
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
-		if s.Run.Status == StatusCancelled || s.Run.Status == StatusCompleted && !s.HasPendingInput() {
+		if s.Run.Status == StatusCancelled {
 			return fmt.Errorf("run is %s", s.Run.Status)
+		}
+		if s.Run.Status == StatusCompleted && !s.HasPendingInput() {
+			pending, err := a.pendingWorkerInput(s)
+			if err != nil {
+				return err
+			}
+			if !pending {
+				return fmt.Errorf("run is %s", s.Run.Status)
+			}
 		}
 		if workerReportOnly(parent) {
 			if !workerReportSourceCurrent(parent, s) || !reportDeliveryPending(s) {
@@ -386,6 +411,10 @@ func (a *Agent) runLocked(parent context.Context, id string) (final Snapshot, ru
 					return nil
 				}
 			}
+		}
+		if current := promptHash(s.Prompt); s.Run.PromptHash != current || s.Run.PromptBytes != len(s.Prompt) {
+			addEvent(s, "prompt_metadata_refreshed", "按保存的提示词正文更新元数据", map[string]string{"previous_hash": s.Run.PromptHash, "current_hash": current})
+			s.Run.PromptHash, s.Run.PromptBytes = current, len(s.Prompt)
 		}
 		settleBudgetTime(s)
 		applyBudget(s, a.budget)

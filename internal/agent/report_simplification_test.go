@@ -142,24 +142,14 @@ func TestReportWrongSourceKeepsAcceptedLanguage(t *testing.T) {
 	}
 }
 
-func TestReportExplicitRootResumeSkipsBusinessInputsAndUnrelatedAttachments(t *testing.T) {
+func TestReportExplicitProjectionSkipsBusinessInputsAndUnrelatedAttachments(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			store, _ := u7Store(t, backend)
-			calls := 0
-			provider := settlementProviderFunc(func(_ context.Context, request ModelRequest) (ModelResponse, error) {
-				calls++
-				if request.Purpose != "report_delivery" || len(request.Tools) != 0 {
-					t.Fatal("report resume opened business request")
-				}
-				for _, message := range request.Messages {
-					if strings.Contains(message.Content, "QUEUED-BUSINESS") {
-						t.Fatal("queued business input entered report request")
-					}
-				}
-				return u7TranslationResponse(request)
-			})
-			a, err := New(store, provider, "")
+			a, err := New(store, settlementProviderFunc(func(context.Context, ModelRequest) (ModelResponse, error) {
+				t.Fatal("report projection requested a model round")
+				return ModelResponse{}, nil
+			}), "")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -171,30 +161,47 @@ func TestReportExplicitRootResumeSkipsBusinessInputsAndUnrelatedAttachments(t *t
 			if err != nil {
 				t.Fatal(err)
 			}
+			const secret = "retired-report-projection-secret"
+			store.ConfigureReportSecrets([]string{secret})
 			before, err := store.Update(created.Run.ID, func(s *Snapshot) error {
 				s.Messages = append(s.Messages, Message{Role: "user", Content: "Historical optional input", Attachments: []InputAttachment{input}})
 				resultValidationSource(t, s, "proof", "exec", "exec", "observed-proof")
-				resultValidationClaim(t, s, Result{Status: "success", Summary: "Saved conclusion", EvidenceIDs: []string{"proof"}, Answers: []Answer{{Value: "observed-proof", EvidenceIDs: []string{"proof"}}}})
-				continueForReport(s)
-				pauseReportDelivery(s, "report_delivery_error", "interrupted translation")
+				resultValidationClaim(t, s, Result{Status: "success", Summary: "Saved conclusion", EvidenceIDs: []string{"proof"}, Answers: []Answer{{Value: "observed-proof", EvidenceIDs: []string{"proof"}}}, Report: &ReportText{ZhCN: u7Text.ZhCN + " " + secret}})
+				if !continueForReport(s) {
+					t.Fatal("explicit report fixture did not request the missing language")
+				}
 				return nil
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
-			source := workerBusinessSourceHash(&before)
 			if err := os.Remove(filepath.Join(store.root, "artifacts", input.Hash)); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := a.QueueMessage(created.Run.ID, "follow_up", "QUEUED-BUSINESS: do additional work"); err != nil {
 				t.Fatal(err)
 			}
-			after, err := a.Run(context.Background(), created.Run.ID)
-			if err != nil || after.Run.Status != StatusCompleted || after.Result.Status != "success" || reportDeliveryPending(&after) || calls != 2 || len(after.Actions) != 1 || workerBusinessSourceHash(&after) != source {
-				t.Fatalf("root report resume changed business: run=%+v result=%+v calls=%d err=%v", after.Run, after.Result, calls, err)
+			saved, err := store.Load(created.Run.ID)
+			if err != nil {
+				t.Fatal(err)
 			}
-			if len(after.Mailbox) != 1 || !after.Mailbox[0].Pending() {
-				t.Fatal("root report repair consumed business queue")
+			messages, _, _, err := projectReportDeliveryContext(&saved)
+			if err != nil {
+				t.Fatal(err)
+			}
+			masked := false
+			for _, message := range messages {
+				if strings.Contains(message.Content, "QUEUED-BUSINESS") || strings.Contains(message.Content, "Unrelated old user input") || strings.Contains(message.Content, input.Hash) || strings.Contains(message.Content, secret) || len(message.Attachments) != 0 {
+					t.Fatal("report projection leaked queued input, unrelated attachment or retired secret")
+				}
+				masked = masked || strings.Contains(message.Content, "[redacted]")
+			}
+			if !masked {
+				t.Fatal("report projection lost the masked source prose")
+			}
+			after, err := store.Load(created.Run.ID)
+			if err != nil || valueHash(saved) != valueHash(after) || workerBusinessSourceHash(&after) != workerBusinessSourceHash(&before) || after.Result.Status != "success" || after.Result.CleanupStatus != "unknown" || len(after.Mailbox) != 1 || !after.Mailbox[0].Pending() || valueHash(before.Actions) != valueHash(after.Actions) {
+				t.Fatalf("explicit projection mutated business or consumed queued work: %+v %v", after.Result, err)
 			}
 		})
 	}

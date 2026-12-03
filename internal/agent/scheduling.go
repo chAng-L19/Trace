@@ -89,16 +89,10 @@ func (a *Agent) claimResourcesLocked(s *Snapshot, candidate PlanTask, local bool
 	if err != nil {
 		return err
 	}
-	// A root action can already be in flight when this claim or resume wins
-	// the Store lock. Control-plane reservations are not target effects.
+	// Retained effects in this executor need reconciliation before its next claim.
 	for _, action := range s.Actions {
 		if a.registry.unresolvedExecution(action) {
 			return &ExecutionIsolationError{Owner: s.Run.ID}
-		}
-	}
-	for _, action := range root.Actions {
-		if a.registry.unresolvedExecution(action) {
-			return &ExecutionIsolationError{Owner: root.Run.ID}
 		}
 	}
 	if len(candidate.ResourceKeys) == 0 {

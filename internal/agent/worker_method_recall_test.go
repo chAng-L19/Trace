@@ -178,9 +178,27 @@ func TestWorkerMethodRecallCapsAndMissingOrStaleSources(t *testing.T) {
 		t.Fatal("missing source recommendation survived")
 	}
 	stale := a.recallWorkerMethods("recall")
+	if len(stale) == 0 {
+		t.Fatal("source candidate missing")
+	}
 	stale[0].ChainHash = "outdated-hash"
-	if got := store.currentWorkerMethodCandidates(stale[:1]); len(got) != 0 {
-		t.Fatal("changed pinned hash recommendation survived")
+	stale[0].Name, stale[0].Summary = "old name", "old summary"
+	if _, err := store.Update(stale[0].SourceRunID, func(s *Snapshot) error {
+		for i := range s.EvidenceChains {
+			if s.EvidenceChains[i].ID == stale[0].ChainID {
+				s.EvidenceChains[i].Summary = "current source summary"
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entry, err = store.GetEvidenceChain(stale[0].SourceRunID, stale[0].ChainID)
+	if err != nil || entry.Verification != "verified" || entry.Chain.Summary != "current source summary" {
+		t.Fatalf("current source unavailable: %+v %v", entry, err)
+	}
+	if got := store.currentWorkerMethodCandidates(stale[:1]); len(got) != 1 || got[0] != chainSearchHit(entry) {
+		t.Fatalf("old candidate hash blocked current source hash/content: %+v", got)
 	}
 }
 

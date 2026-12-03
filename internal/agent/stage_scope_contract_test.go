@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 func TestLateModelResponsePreservesPauseAndDynamicPlan(t *testing.T) {
 	a, store := newTestAgent(t, MockProvider{})
 	id := createTestRun(t, a)
-	request := ModelRequest{ID: "old-request"}
+	request := ModelRequest{ID: "old-request", CreatedAt: time.Now().UTC()}
 	if _, err := store.Update(id, func(s *Snapshot) error {
 		s.Run.Status = StatusPaused
 		s.Run.PauseReason = "operator"
@@ -52,6 +53,15 @@ func TestLateModelResponsePreservesPauseAndDynamicPlan(t *testing.T) {
 	}
 	if s.Run.Status == StatusCompleted || s.Result.Status == "success" || !hasString(s.Plan.Frontier, "new") {
 		t.Fatal("old final response discarded new plan")
+	}
+	request.PlannerThrough = s.Run.EventSeq
+	ended, err := a.finishPiTurn(context.Background(), id, request, response)
+	if err != nil || !ended {
+		t.Fatalf("observed plan update still forced a continuation: ended=%v err=%v", ended, err)
+	}
+	s, err = store.Load(id)
+	if err != nil || s.Run.Status != StatusCompleted || s.Result.Status == "success" || !hasString(s.Plan.Frontier, "new") {
+		t.Fatalf("observed plan completion lost unfinished work diagnostics: run=%+v result=%+v err=%v", s.Run, s.Result, err)
 	}
 }
 

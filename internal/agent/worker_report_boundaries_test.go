@@ -34,11 +34,11 @@ func TestWorkerReportSkipsMCPCloneAndPreservesCleanupReceipt(t *testing.T) {
 			}
 			parent, err := waitAllTestWorkers(a, context.Background(), id, 10)
 			child, loadErr := store.Load(w.RunID)
-			if err != nil || loadErr != nil || calls.Load() != 4 || len(child.Actions) != 1 || parent.Plan.Tasks[0].Status != "verified" || parent.Plan.Tasks[1].Status != "running" || parent.Workers[0].Status != "completed" || parent.Workers[0].Visit != w.Visit || parent.Workers[0].CleanupStatus != "completed" {
-				t.Fatalf("report-only delivery reopened tools or revoked the dependent claim: %+v %+v err=%v/%v", parent.Plan, parent.Workers, err, loadErr)
+			if err != nil || loadErr != nil || calls.Load() != 2 || len(child.Actions) != 1 || parent.Plan.Tasks[0].Status != "verified" || parent.Plan.Tasks[1].Status != "running" || parent.Workers[0].Status != "completed" || parent.Workers[0].Visit != w.Visit || parent.Workers[0].CleanupStatus != "completed" {
+				t.Fatalf("completed report debt reopened tools or revoked the dependent claim: %+v %+v err=%v/%v", parent.Plan, parent.Workers, err, loadErr)
 			}
-			if valueHash(before.WorkerSettlement) != valueHash(child.WorkerSettlement) || reportDeliveryPending(&child) || !a.reportFilesComplete(&child) {
-				t.Fatalf("report delivery changed the fixed cleanup receipt or left files missing: %+v", child.WorkerSettlement)
+			if valueHash(before.WorkerSettlement) != valueHash(child.WorkerSettlement) || reportDeliveryPending(&child) || a.reportFilesComplete(&child) {
+				t.Fatalf("report diagnostics changed the fixed cleanup receipt or fabricated files: %+v", child.WorkerSettlement)
 			}
 		})
 	}
@@ -46,20 +46,14 @@ func TestWorkerReportSkipsMCPCloneAndPreservesCleanupReceipt(t *testing.T) {
 
 func TestWorkerNestedReportDeliveryKeepsBusinessUntilSourceRevoked(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
-		for _, tc := range []struct{ reason, revoke string }{
-			{"child_report_delivery_pending", "leaf_evidence"},
-			{"child_report_delivery_pending", "leaf_cleanup"},
-			{"report_translation_missing", "leaf_cleanup"},
-		} {
-			t.Run(backend+"/"+tc.reason+"/"+tc.revoke, func(t *testing.T) {
+		for _, revoke := range []string{"leaf_evidence", "leaf_cleanup"} {
+			t.Run(backend+"/"+revoke, func(t *testing.T) {
 				a, store, id, middle, midCalls := reportWorkerFixture(t, backend, nil)
 				_, _, otherID, leaf, leafCalls := reportWorkerFixtureInStore(t, store, nil)
 				other, err := store.Load(otherID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				// Reuse two independent file-read ledgers. Bind the leaf to its new
-				// parent before pinning the receipt, never after the revocation below.
 				grandchild, err := store.Update(leaf.RunID, func(s *Snapshot) error {
 					s.Run.ParentRunID, s.WorkerContext.ParentRunID = middle.RunID, middle.RunID
 					s.WorkerSettlement.ParentRunID = middle.RunID
@@ -73,47 +67,39 @@ func TestWorkerNestedReportDeliveryKeepsBusinessUntilSourceRevoked(t *testing.T)
 					s.Plan.Tasks = append([]PlanTask(nil), other.Plan.Tasks[:1]...)
 					s.Workers = []AgentWorker{leaf}
 					s.ChildReports = []ChildReport{a.storedChildReport(s.Run.ID, leaf, &grandchild, "completed")}
-					if tc.reason == "child_report_delivery_pending" {
-						// Actual finish order: stop for the leaf before opening our own report request.
-						s.ReportDelivery = nil
-						s.Run.Status, s.Run.PauseReason = StatusCompleted, ""
-						_, err := a.deferForChildReportDelivery(s)
-						return err
-					}
-					return nil // Historical case: both the middle and the leaf owe reports.
+					return nil
 				})
-				if err != nil || child.Run.PauseReason != tc.reason || child.Result.Status != "success" || !child.delegatedDescendantsRetired {
-					t.Fatalf("invalid three-level fixture: %+v %+v %v", child.Run, child.Result, err)
+				if err != nil || child.Run.Status != StatusCompleted || child.Result.Status != "success" || !child.delegatedDescendantsRetired {
+					t.Fatalf("invalid nested completed fixture: %+v %+v %v", child.Run, child.Result, err)
 				}
 				before := valueHash(child.WorkerSettlement)
 				unlock, err := store.AcquireRunLock(middle.RunID)
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer unlock()
-				parent, err := store.Update(id, func(s *Snapshot) error {
-					// The child receipt is durable; its parent projection has not committed yet.
+				parent, settleErr := store.Update(id, func(s *Snapshot) error {
 					s.Plan.Tasks[0].Status = "running"
 					s.Workers[0].Status, s.Workers[0].CleanupStatus = "running", "pending"
 					s.Workers[0].SettledVisit = nil
 					return a.applyWorkerSettlementLocked(s, middle)
 				})
-				if err != nil || !taskDone(parent.Plan.Tasks[0]) || !hasString(parent.Plan.Frontier, "next") || parent.Workers[0].Status != "paused" || parent.Workers[0].CleanupStatus != "completed" || parent.Workers[0].Visit != middle.Visit {
-					t.Fatalf("report debt revoked settled business: %+v %+v %v", parent.Plan, parent.Workers, err)
+				ctx, release, resumed, resumeErr := a.prepareWorkerResume(context.Background(), child)
+				if release != nil {
+					release()
+				}
+				unlock()
+				if settleErr != nil || resumeErr != nil || release != nil || workerReportOnly(ctx) || resumed.Visit != middle.Visit || !taskDone(parent.Plan.Tasks[0]) || parent.Workers[0].Status != "completed" || parent.Workers[0].CleanupStatus != "completed" || !hasString(parent.Plan.Frontier, "next") {
+					t.Fatalf("nested missing files gated completion: %+v %+v err=%v/%v", parent.Plan, parent.Workers, settleErr, resumeErr)
 				}
 				if len(parent.ChildReports) == 0 || !parent.ChildReports[len(parent.ChildReports)-1].DeliveryPending {
-					t.Fatal("parent published full delivery before the leaf supplied its file")
-				}
-				if _, release, _, err := a.prepareWorkerResume(context.Background(), child); err == nil {
-					release()
-					t.Fatal("middle report passed its descendant delivery gate")
+					t.Fatal("missing nested report diagnostic lost")
 				}
 				if _, err := a.ClaimTask(id, "next", "consumer", 30); err != nil {
-					t.Fatalf("verified dependency could not be consumed before leaf repair: %v", err)
+					t.Fatal(err)
 				}
 				if _, err := store.Update(leaf.RunID, func(s *Snapshot) error {
-					if tc.revoke == "leaf_cleanup" {
-						s.WorkerSettlement.CleanupStatus = "unknown"
+					if revoke == "leaf_cleanup" {
+						s.WorkerSettlement.CleanupStatus, s.WorkerSettlement.CleanupVersion = "unknown", 0
 					} else {
 						s.Evidence[0].Content += " changed"
 					}
@@ -121,13 +107,26 @@ func TestWorkerNestedReportDeliveryKeepsBusinessUntilSourceRevoked(t *testing.T)
 				}); err != nil {
 					t.Fatal(err)
 				}
-				parent, err = store.Load(id)
-				if err != nil || taskDone(parent.Plan.Tasks[0]) || parent.Plan.Tasks[1].Status != "uncertain" || hasString(parent.Plan.Frontier, "next") {
-					t.Fatalf("root retained a revoked nested dependency: %+v %v", parent.Plan, err)
-				}
 				child, err = store.Load(middle.RunID)
-				if err != nil || valueHash(child.WorkerSettlement) != before || midCalls.Load() != 3 || leafCalls.Load() != 3 {
-					t.Fatalf("report wait rewrote the original receipt or replayed work: %v", err)
+				if err != nil || valueHash(child.WorkerSettlement) != before || child.Run.Status != StatusCompleted || midCalls.Load() != 2 || leafCalls.Load() != 2 {
+					t.Fatalf("nested diagnostics replayed or rewrote receipt: %v", err)
+				}
+				if revoke == "leaf_evidence" {
+					if child.Plan.Tasks[0].Status == "verified" || !taskDone(child.Plan.Tasks[0]) {
+						t.Fatal("revoked proof remained verified or revived execution")
+					}
+				} else {
+					if child.delegatedDescendantsRetired {
+						t.Fatal("unknown leaf cleanup was treated as retired")
+					}
+					current, err := store.Load(leaf.RunID)
+					if err != nil || workerReportCleanupSettled(middle.RunID, leaf, &current) {
+						t.Fatalf("unknown current cleanup used the original receipt: %v", err)
+					}
+				}
+				parent, err = store.Load(id)
+				if err != nil || !taskDone(parent.Plan.Tasks[0]) || parent.Plan.Tasks[1].Status != "running" {
+					t.Fatalf("nested diagnostic revived root execution: %+v %v", parent.Plan, err)
 				}
 			})
 		}
@@ -136,22 +135,25 @@ func TestWorkerNestedReportDeliveryKeepsBusinessUntilSourceRevoked(t *testing.T)
 
 func TestRootReportResumeDoesNotWakePausedBusinessWorker(t *testing.T) {
 	a, store, id, w := settlementFixture(t)
-	if err := settlementOperation(t, a, store, id, w, func(s *Snapshot) {
-		s.Run.Status, s.Run.PauseReason = StatusPaused, "parent_pause"
-	}); err != nil {
+	if err := settlementOperation(t, a, store, id, w, func(s *Snapshot) { s.Run.Status, s.Run.PauseReason = StatusPaused, "parent_pause" }); err != nil {
 		t.Fatal(err)
 	}
 	before, err := store.Load(w.RunID)
 	if err != nil || before.Run.PauseReason != "parent_pause" || before.WorkerSettlement == nil {
-		t.Fatalf("missing auto-resumable business worker: %+v %v", before.Run, err)
+		t.Fatalf("missing business pause: %+v %v", before.Run, err)
 	}
-	ctx := context.WithValue(context.Background(), reportResumeKey{}, "root-report-source")
-	if err := a.resumePausedWorkers(ctx, id); err != nil {
+	if _, err := store.Update(id, func(s *Snapshot) error {
+		s.Run.Status, s.Run.PauseReason = StatusPaused, "child_report_delivery_pending"
+		s.ReportDelivery = &ReportDeliveryState{Pending: true, Error: "missing report documents"}
+		retireAutomaticReportWait(s)
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	parent, err := store.Load(id)
-	if err != nil || parent.Workers[0].Visit != w.Visit || parent.Workers[0].Status != "paused" || !parent.Plan.Tasks[0].LeaseUntil.IsZero() || a.HasActiveWorkers() {
-		t.Fatalf("root report woke a business worker: %+v %v", parent.Workers, err)
+	after, loadErr := store.Load(w.RunID)
+	if err != nil || loadErr != nil || reportDeliveryPending(&parent) || reportPause(parent.Run) || parent.ReportDelivery.Error != "missing report documents" || parent.Workers[0].Visit != w.Visit || parent.Workers[0].Status != "paused" || !parent.Plan.Tasks[0].LeaseUntil.IsZero() || a.HasActiveWorkers() || valueHash(before.WorkerSettlement) != valueHash(after.WorkerSettlement) || after.Run.PauseReason != "parent_pause" {
+		t.Fatalf("retiring report wait woke business execution: %+v err=%v/%v", parent.Workers, err, loadErr)
 	}
 }
 

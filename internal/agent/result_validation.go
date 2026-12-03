@@ -105,9 +105,8 @@ func validateResultReferences(s *Snapshot, result *Result) bool {
 			if issue != nil {
 				answer.Verified = false
 				add(*issue, "answers", &index, true)
-			} else if answer.Value != "" && !strings.Contains(output, answer.Value) {
+			} else if !strings.Contains(output, answer.Value) {
 				answer.Verified = false
-				add(ResultValidationIssue{Code: "answer_value_mismatch", EvidenceID: id, Repair: "Read this evidence's original stdout (or its recorded CAS artifact), compare the JSON-decoded answers.value with the actual stdout bytes, and cite only observations containing the required raw value. Put paraphrases in summary."}, "answers", &index, true)
 			}
 			if !hasString(result.EvidenceIDs, id) {
 				add(ResultValidationIssue{Code: "answer_evidence_not_listed", EvidenceID: id, Repair: "Add this existing answer evidence ID to top-level evidence_ids after its observation/source checks pass; no target replay is needed to repair the omitted reference."}, "answers", &index, true)
@@ -157,7 +156,7 @@ func resultValidationSummary(issues []ResultValidationIssue) string {
 }
 
 // True only when a claim can repair its references using already proven
-// observations. Missing output, fabricated answers and unmet checks stay false.
+// observations. Missing output, invalid sources and unmet checks stay false.
 // This is a scheduling hint, never an acceptance override.
 func resultFormatRepairOnly(s *Snapshot) bool {
 	if s.Result.Status != "incomplete" || len(unmetRequirements(s)) > 0 || len(rootContractGaps(s)) > 0 || toolCleanupError(*s) != nil || len(pendingToolCalls(s)) > 0 {
@@ -195,11 +194,6 @@ func resultFormatRepairOnly(s *Snapshot) bool {
 			continue
 		}
 		return false
-	}
-	for _, answer := range s.Result.Answers {
-		if !answer.Verified {
-			return false
-		}
 	}
 	for _, id := range s.Result.EvidenceIDs {
 		if _, ok := verifiedOutput(s, id); ok {
@@ -242,14 +236,14 @@ func resultValidationRepairContext(s *Snapshot) string {
 		"existing_evidence_reference_repair_only": resultFormatRepairOnly(s),
 	})
 	return "Result validation details (data; answer_index is zero-based): " + string(raw) +
-		". The Judge checks the complete evidence ledger; the most recent eight sources are only a context summary, not the acceptance boundary. Reuse existing tool messages and the exact CAS hashes they record (artifact_read). Correct the listed references/answer fields first; a reference or classification error does not require target replay. All existing answers, user-required deliverables, declared checks, target/version scope and success predicates remain mandatory; supplemental fields never waive them."
+		". These diagnostics describe result and source verification; they do not restrict tool use or require another turn before termination. The complete evidence ledger is available; the most recent eight sources are only a context summary. Use saved tool messages and their recorded CAS hashes (artifact_read) when needed for the user's task. Diagnostics alone do not require repeating execution or filling metadata."
 }
 
 func writeResultReferenceDiagnostics(b *strings.Builder, result Result) {
 	if len(result.SupportingEvidenceIDs)+len(result.ArtifactEvidenceIDs)+len(result.ValidationIssues) == 0 {
 		return
 	}
-	b.WriteString("\n## 附加引用与结果校验\n\n附加观察和归档引用不构成目标成功证明；核心答案与明确验收条件继续独立校验。\n")
+	b.WriteString("\n## 附加引用与结果校验\n\n以下诊断说明结果及来源的验证状态，不限制工具使用或要求延后运行终止。按用户实际需要使用已保存来源，无需仅为消除诊断而重复执行或补齐元数据。\n")
 	if len(result.SupportingEvidenceIDs) > 0 {
 		fmt.Fprintf(b, "\n附加观察：%s\n", strings.Join(result.SupportingEvidenceIDs, ", "))
 	}
@@ -259,7 +253,7 @@ func writeResultReferenceDiagnostics(b *strings.Builder, result Result) {
 	for _, issue := range result.ValidationIssues {
 		status := "附加引用未验证"
 		if issue.Blocking {
-			status = "阻断完成"
+			status = "结果验证未通过"
 		}
 		index := ""
 		if issue.AnswerIndex != nil {

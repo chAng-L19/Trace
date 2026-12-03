@@ -71,7 +71,7 @@ func TestPlannerIncompleteChildDoesNotUnlockDependency(t *testing.T) {
 	id := createTestRun(t, a)
 	parent, err := a.SetPlan(id, []PlanTask{
 		{ID: "work", Goal: "perform the planned work"},
-		{ID: "dependent", Goal: "must wait for verified completion", Dependencies: []string{"work"}},
+		{ID: "dependent", Goal: "must wait for execution completion", Dependencies: []string{"work"}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -125,8 +125,15 @@ func TestPlannerIncompleteChildDoesNotUnlockDependency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if parent.Plan.Tasks[0].Status != "uncertain" || len(parent.Plan.Frontier) != 0 {
-		t.Fatalf("incomplete Judge result advanced the plan: task=%+v frontier=%v", parent.Plan.Tasks[0], parent.Plan.Frontier)
+	if parent.Plan.Tasks[0].Status != "completed" || !hasString(parent.Plan.Frontier, "dependent") {
+		t.Fatalf("settled execution did not advance dependencies: task=%+v frontier=%v", parent.Plan.Tasks[0], parent.Plan.Frontier)
+	}
+	child, err = store.Load(child.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Run.Status != StatusCompleted || child.Result.Status != "incomplete" || len(child.Requests) != 0 || len(child.Actions) != 0 || parent.Workers[0].Status != "completed" || parent.Workers[0].CleanupStatus != "completed" {
+		t.Fatalf("business diagnostic changed settled execution: child=%+v worker=%+v", child.Result, parent.Workers[0])
 	}
 }
 
@@ -162,10 +169,6 @@ func TestPlannerHTTPChildPredicateRegression(t *testing.T) {
 			}))
 			defer server.Close()
 			a, store := newTestAgent(t, &OpenAIProvider{BaseURL: server.URL, Model: "fixture"})
-			// A deliberately uncorrectable provider must remain incomplete until
-			// an explicit operator budget pauses it; model stop is not completion.
-			limit := 3
-			a.ConfigureBudget(BudgetOverride{MaxModelRequests: &limit})
 			if err := a.AddLocalTools([]localtool.Manifest{manifest}); err != nil {
 				t.Fatal(err)
 			}
@@ -183,7 +186,7 @@ func TestPlannerHTTPChildPredicateRegression(t *testing.T) {
 			defer a.StopWorkers(context.Background())
 			want := "verified"
 			if predicate == "different-proof" {
-				want = "paused"
+				want = "completed"
 			}
 			if s.Plan.Tasks[0].Status != want {
 				t.Fatalf("task status=%s want %s", s.Plan.Tasks[0].Status, want)
@@ -192,11 +195,17 @@ func TestPlannerHTTPChildPredicateRegression(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if child.Actions[0].Result.WorkerPID == 0 {
-				t.Fatal("no real process")
+			if len(child.Actions) != 1 || child.Actions[0].Result.WorkerPID == 0 {
+				t.Fatal("expected one real child process")
 			}
-			if want == "paused" && (child.Result.Status == "success" || child.Run.Status != StatusPaused || len(child.Requests) != limit || len(s.Plan.Frontier) != 0) {
-				t.Fatal("wrong predicate promoted")
+			if child.Run.Status != StatusCompleted || len(child.Requests) != 2 || !hasString(s.Plan.Frontier, "later") || s.Workers[0].Status != "completed" || s.Workers[0].CleanupStatus != "completed" {
+				t.Fatalf("business predicate changed execution settlement or added turns: child=%+v worker=%+v frontier=%v", child.Run, s.Workers[0], s.Plan.Frontier)
+			}
+			if want == "completed" && (child.Result.Status != "incomplete" || taskSatisfiedForRoot(&s, s.Plan.Tasks[0])) {
+				t.Fatalf("wrong predicate promoted business success: task=%+v result=%+v", s.Plan.Tasks[0], child.Result)
+			}
+			if want == "verified" && child.Result.Status != "success" {
+				t.Fatalf("matching predicate lost business success: %+v", child.Result)
 			}
 			if want == "verified" {
 				_, err = a.UpsertAsset(id, Asset{ID: "child-asset", Kind: "file", Value: "proof", Coverage: "verified", Predicate: predicate, EvidenceIDs: s.Plan.Tasks[0].EvidenceIDs, SourceRunID: child.Run.ID})
@@ -495,7 +504,7 @@ func TestPlannerFilePaginationAndAtomicEdits(t *testing.T) {
 	if err == nil || string(data) != original {
 		t.Fatal("partial multi-edit committed")
 	}
-	value, err = fileOperation("edit", FileRequest{Path: path, ExpectedHash: promptHash(original), Edits: []FileEdit{{"first", "one"}, {"third", "three"}}})
+	value, err = fileOperation("edit", FileRequest{Path: path, Edits: []FileEdit{{"first", "one"}, {"third", "three"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

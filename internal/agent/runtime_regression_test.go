@@ -242,12 +242,12 @@ func TestPreparedPromptResourceAndReceiptLimits(t *testing.T) {
 		t.Fatal("missing system prompt in prepared request")
 	}
 	for _, rule := range []string{
-		"Handle simple work directly", "never duplicate an active owner",
-		"concurrency ceiling, not a dispatch target", "first nonempty root plan, specify `capacity`",
+		"Handle simple work directly", "Do not take over an active owner",
+		"concurrency ceiling, not a dispatch target", "work_items are optional",
 		"external acceptance when the original goal requires it", "Local results need no external receipt",
 		"cleanup proves neither delivery nor acceptance", "estimates and per-call timeouts are not deadlines",
 		"Uncertain stays unknown", "no Astra for simple work",
-		"every successful stdout it cites", "zero tools", "source_digest",
+		"may contain decoded or derived values", "zero tools", "source_digest",
 		"<child_run_id>/<evidence_id>", "registered, settled Worker observations listed by verification_status",
 	} {
 		if !strings.Contains(req.Messages[0].Content, rule) {

@@ -39,14 +39,14 @@ func TestDelegatedAcceptanceKeepsOriginalProbeAndPredicateJSONSQLite(t *testing.
 
 func TestDelegatedAcceptanceAnswersAndRefsUseOriginalStdoutJSONSQLite(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
-		for _, invalid := range []string{"literal", "unqualified", "unknown_run", "nested_run"} {
-			t.Run(backend+"/"+invalid, func(t *testing.T) {
+		for _, scenario := range []string{"observed", "derived", "unqualified", "unknown_run", "nested_run"} {
+			t.Run(backend+"/"+scenario, func(t *testing.T) {
 				f := delegatedFixtureRun(t, backend, false)
 				delegatedRootCheck(t, f)
 				ref, answer := f.qualified(0), delegatedProof
-				switch invalid {
-				case "literal":
-					answer = "fabricated-answer"
+				switch scenario {
+				case "derived":
+					answer = "the original goal probe succeeded"
 				case "unqualified":
 					ref = f.ids[0]
 				case "unknown_run":
@@ -58,8 +58,20 @@ func TestDelegatedAcceptanceAnswersAndRefsUseOriginalStdoutJSONSQLite(t *testing
 					resultValidationClaim(t, s, Result{Status: "success", EvidenceIDs: []string{ref}, Answers: []Answer{{Value: answer, EvidenceIDs: []string{ref}, Verified: true}}})
 					return nil
 				})
-				if err != nil || s.Result.Status == "success" || len(s.Result.Answers) == 0 || s.Result.Answers[0].Verified {
-					t.Fatalf("fabricated answer/reference accepted: %+v %v", s.Result, err)
+				if err != nil || len(s.Result.Answers) == 0 {
+					t.Fatalf("delegated answer missing: %+v %v", s.Result, err)
+				}
+				wantSuccess := scenario == "observed" || scenario == "derived"
+				if (s.Result.Status == "success") != wantSuccess || s.Result.Answers[0].Verified != (scenario == "observed") {
+					t.Fatalf("answer annotation changed source acceptance: %+v", s.Result)
+				}
+				if s.Result.Answers[0].Value != answer || len(s.Result.Answers[0].EvidenceIDs) != 1 || s.Result.Answers[0].EvidenceIDs[0] != ref {
+					t.Fatalf("original answer or source reference changed: %+v", s.Result)
+				}
+				if wantSuccess {
+					if output, ok := verifiedOutput(&s, ref); !ok || output != delegatedProof || len(s.Result.ValidationIssues) != 0 {
+						t.Fatalf("delegated answer lost original execution proof: %q %+v", output, s.Result)
+					}
 				}
 			})
 		}

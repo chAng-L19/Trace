@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -158,6 +159,15 @@ func TestP0FixedReportExternalChangesDoNotRewriteBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	turns := 0
+	a.provider = settlementProviderFunc(func(context.Context, ModelRequest) (ModelResponse, error) {
+		turns++
+		return ModelResponse{Content: "The external reference is retained; no local observation was made."}, nil
+	})
+	target, err = a.Run(context.Background(), target.Run.ID)
+	if err != nil || target.Run.Status != StatusCompleted || target.Run.PauseReason != "" || target.Result.Status != "incomplete" || turns != 1 || len(target.Actions) != 0 || reportDeliveryPending(&target) {
+		t.Fatalf("external reference forced report work or became local proof: run=%+v result=%+v turns=%d err=%v", target.Run, target.Result, turns, err)
+	}
 	hash := childReportHash(&target)
 	before, err := store.ReportVersion(target.Run.ID, hash)
 	if err != nil {
@@ -177,13 +187,17 @@ func TestP0FixedReportExternalChangesDoNotRewriteBody(t *testing.T) {
 	if err != nil || before != after {
 		t.Fatalf("external mutation rewrote fixed body: %v", err)
 	}
+	entry, err := store.GetEvidenceChain(source.Run.ID, chain.Chain.ID)
+	if err != nil || entry.Verification != "invalid" || entry.Chain.Summary != "new live summary" || entry.Chain.ContentHash == ref.ChainHash {
+		t.Fatalf("changed external source remained valid: %+v %v", entry, err)
+	}
 	live, err := store.Report(target.Run.ID)
-	if err != nil || !strings.Contains(live, "new live summary") || !strings.Contains(live, "invalid") {
-		t.Fatalf("ordinary report skipped source revocation: %v", err)
+	if err != nil || !strings.Contains(live, source.Run.ID+"/"+chain.Chain.ID) || !strings.Contains(live, "来源缺失或引用已过期") || strings.Contains(live, "new live summary") {
+		t.Fatalf("ordinary report lost the stale reference or substituted its new body: %s %v", live, err)
 	}
 	current, err := store.Load(target.Run.ID)
-	if err != nil || len(current.Evidence) != 0 || current.Result.Status == "success" {
-		t.Fatal("external summary became local execution proof")
+	if err != nil || current.Run.Status != StatusCompleted || current.Run.PauseReason != "" || len(current.Evidence) != 0 || len(current.Actions) != 0 || current.Result.Status != "incomplete" || turns != 1 || reportDeliveryPending(&current) {
+		t.Fatalf("external summary became local proof or forced another turn: run=%+v result=%+v err=%v", current.Run, current.Result, err)
 	}
 }
 
@@ -243,8 +257,8 @@ func TestP0FixedReportSourceRevocationStillGatesSuccess(t *testing.T) {
 		t.Fatal("revoked source still exported old verified result")
 	}
 	parent, err = store.Load(id)
-	if err != nil || parent.Result.Status == "success" || parent.Plan.Tasks[0].Status != "uncertain" {
-		t.Fatalf("source revocation bypassed: %+v %v", parent.Result, err)
+	if err != nil || parent.Run.Status != StatusCompleted || parent.Run.PauseReason != "" || parent.Result.Status != "incomplete" || taskSatisfiedForRoot(&parent, parent.Plan.Tasks[0]) || parent.Plan.Tasks[0].Error == "" || reportDeliveryPending(&parent) {
+		t.Fatalf("source revocation bypassed or paused completed execution: run=%+v result=%+v plan=%+v err=%v", parent.Run, parent.Result, parent.Plan, err)
 	}
 }
 

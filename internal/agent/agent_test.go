@@ -220,28 +220,6 @@ func TestEmptyReplyFailsAndUnavailableToolContinues(t *testing.T) {
 	}
 }
 
-func TestPromptCorruptionFailsRun(t *testing.T) {
-	root := t.TempDir()
-	promptPath := filepath.Join(root, "prompt.md")
-	if err := os.WriteFile(promptPath, []byte("prompt"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	store, _ := NewStore(filepath.Join(root, "state"))
-	runner, _ := New(store, successProvider{}, promptPath)
-	snap, _ := runner.Create("corrupt")
-	_, err := store.Update(snap.Run.ID, func(s *Snapshot) error { s.Prompt = "changed"; return nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := runner.Run(context.Background(), snap.Run.ID); err == nil {
-		t.Fatal("expected prompt mismatch")
-	}
-	failed, _ := store.Load(snap.Run.ID)
-	if failed.Run.Status != StatusFailed {
-		t.Fatalf("prompt corruption status: %+v", failed.Run)
-	}
-}
-
 func TestConcurrentStoreUpdatesPreserveEvents(t *testing.T) {
 	root := t.TempDir()
 	store, err := NewStore(filepath.Join(root, "state"))
@@ -268,5 +246,38 @@ func TestConcurrentStoreUpdatesPreserveEvents(t *testing.T) {
 	}
 	if len(final.Events) != 3 || final.Run.EventSeq != 3 {
 		t.Fatalf("lost concurrent event: events=%d seq=%d", len(final.Events), final.Run.EventSeq)
+	}
+}
+
+func TestSavedPromptMetadataDoesNotBlockExecution(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			var request ModelRequest
+			provider := settlementProviderFunc(func(_ context.Context, req ModelRequest) (ModelResponse, error) {
+				request = req
+				return ModelResponse{Content: "completed"}, nil
+			})
+			a, store := responsibilityAgent(t, backend, provider)
+			id := createTestRun(t, a)
+			const saved = "persisted runtime instructions"
+			before, err := store.Update(id, func(s *Snapshot) error {
+				s.Prompt = saved
+				s.Run.PromptHash, s.Run.PromptBytes = "stale-metadata", 1
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := a.Run(context.Background(), id)
+			if err != nil || after.Run.Status != StatusCompleted {
+				t.Fatalf("stale prompt metadata blocked execution: %+v %v", after.Run, err)
+			}
+			if before.Run.PromptHash == after.Run.PromptHash || after.Prompt != saved || after.Run.PromptHash != promptHash(saved) || after.Run.PromptBytes != len(saved) {
+				t.Fatalf("saved prompt body or current metadata changed incorrectly: %+v", after.Run)
+			}
+			if request.PromptHash != promptHash(saved) || len(request.Messages) == 0 || !strings.HasPrefix(request.Messages[0].Content, saved) {
+				t.Fatalf("request did not use the saved prompt body: %+v", request)
+			}
+		})
 	}
 }

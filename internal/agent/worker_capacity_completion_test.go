@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"testing"
 )
 
@@ -167,8 +166,15 @@ func TestTreeWorkerCapacityDisposedUncertainRootCompletion(t *testing.T) {
 							t.Fatalf("%s admitted retired stage", negative)
 						}
 					}
-					if !continueForEvidence(&bad) {
-						t.Fatalf("%s silently ended root", negative)
+					if bad.Run.Status != StatusCompleted || bad.Result.Status != "incomplete" {
+						t.Fatalf("%s changed completed execution or promoted business success: run=%s result=%+v", negative, bad.Run.Status, bad.Result)
+					}
+					wantWait, wantRun := negative == "running", StatusCompleted
+					if wantWait {
+						wantRun = StatusRunning
+					}
+					if continueForEvidence(&bad) != wantWait || bad.Run.Status != wantRun || len(bad.Requests) != len(finished.Requests) || len(bad.Actions) != len(finished.Actions) {
+						t.Fatalf("%s changed live-worker waiting or requested diagnostic replay: run=%s result=%+v", negative, bad.Run.Status, bad.Result)
 					}
 				}
 			})
@@ -176,7 +182,7 @@ func TestTreeWorkerCapacityDisposedUncertainRootCompletion(t *testing.T) {
 	}
 }
 
-func TestTreeWorkerCapacityDisposedUncertainDoesNotYieldAcceptedWork(t *testing.T) {
+func TestTreeWorkerCapacityDisposedUncertainAllowsExplicitYield(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			a, store := treeCapacityAgent(t, backend, MockProvider{})
@@ -190,8 +196,8 @@ func TestTreeWorkerCapacityDisposedUncertainDoesNotYieldAcceptedWork(t *testing.
 			if _, err := store.Update(id, func(dst *Snapshot) error { *dst = s; return nil }); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := a.YieldWorker(id, "done", "accepted work complete"); err == nil || !strings.Contains(err.Error(), "acceptance already passed") {
-				t.Fatalf("retired uncertain worker allowed yielding accepted work: %v", err)
+			if yielded, err := a.YieldWorker(id, "review", "continue independent review"); err != nil || yielded.Run.Status != StatusPaused || yielded.WorkerCheckpoint == nil {
+				t.Fatalf("passing acceptance blocked an explicit yield: %+v %v", yielded.Run, err)
 			}
 		})
 	}

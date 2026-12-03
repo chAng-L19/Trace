@@ -46,9 +46,21 @@ func contextFixture(t *testing.T, body string) (*Agent, *Store, string) {
 
 func contextChild(t *testing.T, a *Agent, store *Store, id string) Snapshot {
 	t.Helper()
-	// These providers only inspect inherited context and produce no execution
-	// evidence. Bound this negative fixture explicitly instead of declaring its
-	// unmet child predicate completed on model stop.
+	// Pause the fixture explicitly so resume tests do not depend on acceptance audits.
+	provider := a.provider
+	a.provider = settlementProviderFunc(func(ctx context.Context, request ModelRequest) (ModelResponse, error) {
+		response, err := provider.Complete(ctx, request)
+		if err != nil {
+			return response, err
+		}
+		workerContext := contextFromRequest(t, request)
+		_, err = store.Update(workerContext.RunID, func(s *Snapshot) error {
+			s.Run.Status, s.Run.PauseReason = StatusPaused, "fixture_pause"
+			return nil
+		})
+		return response, err
+	})
+	defer func() { a.provider = provider }()
 	limit := 1
 	a.ConfigureBudget(BudgetOverride{MaxModelRequests: &limit})
 	w, err := a.DispatchTask(context.Background(), id, "work")
@@ -126,7 +138,7 @@ func TestWorkerContextActualRequestScopeResumeAndNoEvidencePromotion(t *testing.
 	if strings.Contains(first.Messages[0].Content, "chosen-asset-value") || len(child.Evidence) != 0 || len(child.Actions) != 0 || child.Result.Status == "success" {
 		t.Fatal("source data became instructions or child execution")
 	}
-	if child.WorkerContext == nil || len(child.Messages) != 3 || child.Messages[2].Role != "user" || !strings.HasPrefix(child.Messages[2].Content, "Runtime completion audit:") {
+	if child.WorkerContext == nil || child.Run.Status != StatusPaused || child.Run.PauseReason != "fixture_pause" {
 		t.Fatal("manifest not persisted independently of message history")
 	}
 	// Corrupt only the source content, preserving the historical request.
@@ -196,11 +208,17 @@ func TestWorkerContextMissingChangedAndCASProvenance(t *testing.T) {
 			text := a.workerContextProjection(&child)
 			c := contextFromRequest(t, ModelRequest{Messages: []Message{{Role: "user", Content: text}}})
 			if mode == "asset_changed" {
-				if c.Assets[0].Status != "changed" || c.Assets[0].Asset != nil {
+				if c.Assets[0].Status != "changed" || c.Assets[0].Asset == nil || c.Assets[0].Asset.Value != "different" {
 					t.Fatalf("asset change %v", c.Assets)
 				}
-			} else if c.Evidence[0].Status == "source_verified" || c.Evidence[0].Output != "" || len(c.Evidence[0].Artifacts) != 0 {
-				t.Fatalf("invalid source still delivered: %+v", c)
+			} else if mode == "evidence_changed" {
+				if c.Evidence[0].Status != "changed" || len(c.Evidence[0].Artifacts) == 0 || c.Evidence[0].Applicability != "unavailable" {
+					t.Fatalf("changed source body or diagnostic lost: %+v", c.Evidence[0])
+				}
+			} else if c.Evidence[0].Status == "source_verified" {
+				t.Fatalf("invalid source promoted: %+v", c)
+			} else if (mode == "evidence_missing" || mode == "parent_missing") && (c.Evidence[0].Output != "" || len(c.Evidence[0].Artifacts) != 0) {
+				t.Fatalf("missing source retained live content: %+v", c)
 			}
 		})
 	}
@@ -217,6 +235,11 @@ func TestWorkerContextNestedChildAndOldRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := a.SetPlan(child.Run.ID, []PlanTask{{ID: "work", Goal: "nested-leaf"}}); err != nil {
+		t.Fatal(err)
+	}
+	// The outer helper intentionally paused this run; explicitly resume its lifecycle
+	// before dispatching a nested child, without admitting a second outer owner.
+	if _, err := store.Update(child.Run.ID, func(s *Snapshot) error { s.Run.Status, s.Run.PauseReason = StatusRunning, ""; return nil }); err != nil {
 		t.Fatal(err)
 	}
 	nested := contextChild(t, a, store, child.Run.ID)

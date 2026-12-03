@@ -126,12 +126,11 @@ func chainOperation(s *Snapshot, step EvidenceChainStep) EvidenceChainOperation 
 				op.Action = a
 			}
 		}
-		if e.ContentHash != step.ContentHash {
-			op.Error = "来源证据内容已变化"
-			return op
-		}
 		op.Verification = verifyEvidence(s, e)
 		op.Error = ""
+		if e.ContentHash != step.ContentHash {
+			op.Error = "来源证据 hash 与历史记录不同；返回当前实际来源"
+		}
 		if op.Verification == "invalid" {
 			op.Error = "来源账本或产物已失效"
 		}
@@ -145,9 +144,12 @@ func chainOperation(s *Snapshot, step EvidenceChainStep) EvidenceChainOperation 
 func (s *Store) chainEntryLocked(owner Snapshot, chain EvidenceChain, detail bool) EvidenceChainEntry {
 	entry := EvidenceChainEntry{RunID: owner.Run.ID, RunGoal: owner.Run.Goal, RunDeleted: owner.Run.Deleted, Chain: chain, Verification: "verified", SourceStatus: "current", HistoryReadable: true}
 	sources := map[string]*Snapshot{owner.Run.ID: &owner}
-	if len(chain.Steps) == 0 || chainHash(chain) != chain.ContentHash {
-		entry.Verification = "invalid"
-		entry.SourceReason = "链内容与固定 hash 不一致或无来源操作"
+	if currentHash := chainHash(chain); currentHash != chain.ContentHash {
+		entry.ExpectedHash, entry.Chain.ContentHash = chain.ContentHash, currentHash
+		entry.SourceStatus, entry.SourceReason = "changed", "链内容 hash 与历史记录不同；返回当前内容"
+	}
+	if len(chain.Steps) == 0 {
+		entry.Verification, entry.SourceReason = "invalid", "链无来源操作"
 	}
 	for _, step := range chain.Steps {
 		source, seen := sources[step.RunID]
@@ -162,28 +164,32 @@ func (s *Store) chainEntryLocked(owner Snapshot, chain EvidenceChain, detail boo
 		if source != nil {
 			op = chainOperation(source, step)
 		}
-		if op.Verification == "invalid" || entry.Verification == "invalid" {
-			entry.Verification = "invalid"
-			if entry.SourceReason == "" {
-				entry.SourceReason = op.Error
+		if op.Verification == "invalid" {
+			entry.Verification, entry.SourceReason = "invalid", op.Error
+		} else if entry.Verification != "invalid" {
+			if op.Verification != "verified" {
+				entry.Verification = "unverified"
 			}
-		} else if op.Verification != "verified" {
-			entry.Verification = "unverified"
+			if op.Error != "" && entry.SourceReason == "" {
+				entry.SourceStatus, entry.SourceReason = "changed", op.Error
+			}
 		}
 		if detail {
 			entry.Operations = append(entry.Operations, op)
 		}
 	}
-	if parentStatus := s.chainParentStatusLocked(chain.DerivedFrom); parentStatus == "invalid" || (parentStatus == "unverified" && entry.Verification == "verified") {
+	parentStatus := s.chainParentStatusLocked(chain.DerivedFrom)
+	if parentStatus == "invalid" || (parentStatus == "unverified" && entry.Verification == "verified") {
 		entry.Verification = parentStatus
-		if entry.SourceReason == "" {
-			entry.SourceReason = "固定父链版本或其来源已变化"
-		}
+		entry.SourceReason = "父链实际来源缺失、失效或尚未验证成功"
+	}
+	if parentStatus == "changed" && entry.Verification != "invalid" && entry.SourceReason == "" {
+		entry.SourceStatus, entry.SourceReason = "changed", "父链 hash 与历史记录不同；保留当前实际来源状态"
 	}
 	if entry.Verification != "verified" {
 		entry.SourceStatus = entry.Verification
 	}
-	if entry.Verification != "invalid" && strings.HasPrefix(chain.MethodID, "auto-") {
+	if entry.SourceStatus == "current" && strings.HasPrefix(chain.MethodID, "auto-") {
 		for _, newer := range owner.EvidenceChains {
 			if newer.MethodID == chain.MethodID && newer.CreatedAt.After(chain.CreatedAt) {
 				entry.SourceStatus, entry.SourceReason = "superseded", "同一结论已有新的事实或引用版本；此历史链保留原始固定来源"
@@ -210,13 +216,13 @@ func (s *Store) chainParentStatusLocked(refs []EvidenceChainReference) string {
 		}
 		return snap, err
 	}
-	status := "verified"
+	status, changed := "verified", false
 	queue := append([]EvidenceChainReference(nil), refs...)
 	seen := map[string]bool{}
 	for len(queue) > 0 {
 		ref := queue[0]
 		queue = queue[1:]
-		key := ref.SourceRunID + "/" + ref.ChainID + "/" + ref.ChainHash
+		key := ref.SourceRunID + "/" + ref.ChainID
 		if seen[key] {
 			continue
 		}
@@ -231,7 +237,11 @@ func (s *Store) chainParentStatusLocked(refs []EvidenceChainReference) string {
 				continue
 			}
 			found = true
-			if parent.ContentHash != ref.ChainHash || chainHash(parent) != ref.ChainHash {
+			currentHash := chainHash(parent)
+			if parent.ContentHash != currentHash || ref.ChainHash != "" && ref.ChainHash != currentHash {
+				changed = true
+			}
+			if len(parent.Steps) == 0 {
 				return "invalid"
 			}
 			for _, step := range parent.Steps {
@@ -243,6 +253,9 @@ func (s *Store) chainParentStatusLocked(refs []EvidenceChainReference) string {
 				if op.Verification == "invalid" {
 					return "invalid"
 				}
+				if op.Error != "" {
+					changed = true
+				}
 				if op.Verification != "verified" {
 					status = "unverified"
 				}
@@ -252,6 +265,9 @@ func (s *Store) chainParentStatusLocked(refs []EvidenceChainReference) string {
 		if !found {
 			return "invalid"
 		}
+	}
+	if changed && status == "verified" {
+		return "changed"
 	}
 	return status
 }
@@ -352,14 +368,16 @@ func (s *Store) CreateEvidenceChain(runID string, chain EvidenceChain) (Evidence
 	if chain.Name == "" || chain.Summary == "" || len(chain.Steps) == 0 {
 		return EvidenceChainEntry{}, fmt.Errorf("证据链需要名称、用途摘要和至少一个操作")
 	}
-	for _, parent := range chain.DerivedFrom {
+	for i := range chain.DerivedFrom {
+		parent := &chain.DerivedFrom[i]
 		entry, err := s.chainLocked(parent.SourceRunID, parent.ChainID, false)
 		if err != nil {
 			return EvidenceChainEntry{}, err
 		}
-		if parent.ChainHash != entry.Chain.ContentHash || entry.Verification == "invalid" {
-			return EvidenceChainEntry{}, fmt.Errorf("经验来源链路已失效或版本变化")
+		if entry.Verification == "invalid" {
+			return EvidenceChainEntry{}, fmt.Errorf("经验来源链路已失效")
 		}
+		parent.ChainHash = entry.Chain.ContentHash
 		if chain.MethodID == "" {
 			chain.MethodID = entry.Chain.MethodID
 		}
@@ -388,9 +406,6 @@ func (s *Store) CreateEvidenceChain(runID string, chain EvidenceChain) (Evidence
 		found := false
 		for _, e := range source.Evidence {
 			if e.ID == step.EvidenceID {
-				if step.ContentHash != "" && step.ContentHash != e.ContentHash {
-					return EvidenceChainEntry{}, fmt.Errorf("操作 %s 已变化，请刷新", key)
-				}
 				step.ContentHash = e.ContentHash
 				found = true
 				break
@@ -434,15 +449,16 @@ func (s *Store) ReferenceEvidenceChain(runID string, ref EvidenceChainReference)
 	if err != nil {
 		return Snapshot{}, err
 	}
-	if ref.ChainHash == "" || ref.ChainHash != entry.Chain.ContentHash || entry.Verification == "invalid" {
-		return Snapshot{}, fmt.Errorf("证据链已变化或来源失效，请核对后重新引用")
+	if entry.Verification == "invalid" {
+		return Snapshot{}, fmt.Errorf("证据链来源失效")
 	}
+	ref.ChainHash = entry.Chain.ContentHash
 	return s.updateLocked(runID, func(snap *Snapshot) error {
 		for i, r := range snap.EvidenceChainRefs {
-			if r.SourceRunID == ref.SourceRunID && r.ChainID == ref.ChainID && r.ChainHash == ref.ChainHash {
-				if r.Purpose != ref.Purpose {
+			if r.SourceRunID == ref.SourceRunID && r.ChainID == ref.ChainID {
+				if r != ref {
 					snap.EvidenceChainRefs[i] = ref
-					addEvent(snap, "evidence_chain_reference_updated", "已更新整链引用用途", ref)
+					addEvent(snap, "evidence_chain_reference_updated", "已更新整链引用来源与用途", ref)
 				}
 				return nil
 			}

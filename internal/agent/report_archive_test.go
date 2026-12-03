@@ -367,69 +367,33 @@ func u7TranslationResponse(request ModelRequest) (ModelResponse, error) {
 	return ModelResponse{}, fmt.Errorf("missing delivery request")
 }
 
-func TestU7PiGoalOnlyBilingualDeliveryAndToolGate(t *testing.T) {
-	for _, mode := range []string{"translate", "missing", "tool", "provider_error"} {
-		t.Run(mode, func(t *testing.T) {
-			calls := 0
-			p := settlementProviderFunc(func(_ context.Context, r ModelRequest) (ModelResponse, error) {
-				calls++
-				switch calls {
-				case 1:
-					return ModelResponse{ToolCalls: []ToolCall{{ID: "proof", Name: "exec", Arguments: `{"command":"printf u7-proof"}`}}}, nil
-				case 2:
-					return ModelResponse{Content: "观察已经返回预期结果，清理状态尚未获得独立确认。"}, nil
-				default:
-					if len(r.Tools) != 0 {
-						t.Error("delivery exposed tools")
-					}
-					if mode == "provider_error" {
-						return ModelResponse{}, errors.New("invalid report provider credentials")
-					}
-					if mode == "missing" && calls == 3 {
-						return ModelResponse{Content: "translation still pending"}, nil
-					}
-					if mode == "tool" && calls == 3 {
-						return ModelResponse{ToolCalls: []ToolCall{{ID: "forbidden", Name: "exec", Arguments: `{"command":"printf should-not-run"}`}}}, nil
-					}
-					return u7TranslationResponse(r)
-				}
-			})
-			a, store := newTestAgent(t, p)
-			a.SetSuccessContains("u7-proof")
-			id := createTestRun(t, a)
-			s, err := a.Run(context.Background(), id)
-			if err != nil || calls != 3 || len(s.Actions) != 1 || len(pendingToolCalls(&s)) != 0 || s.Result.Status != "success" || s.Result.CleanupStatus != "unknown" {
-				t.Fatalf("delivery changed execution/business: calls=%d actions=%d result=%+v err=%v", calls, len(s.Actions), s.Result, err)
-			}
-			if mode != "translate" {
-				reason := "report_delivery_no_progress"
-				if mode == "provider_error" {
-					reason = "report_delivery_error"
-				}
-				if s.Run.Status != StatusPaused || s.Run.PauseReason != reason || !reportDeliveryPending(&s) || s.ReportDelivery.Error == "" || store.ReportFilesComplete(&s) {
-					t.Fatalf("expected a durable %s pause, got %+v / %+v", reason, s.Run, s.ReportDelivery)
-				}
-				actions := valueHash(s.Actions)
-				a.provider = settlementProviderFunc(func(_ context.Context, r ModelRequest) (ModelResponse, error) {
-					calls++
-					if len(r.Tools) != 0 || r.Purpose != "report_delivery" {
-						return ModelResponse{}, fmt.Errorf("explicit resume left report-only delivery")
-					}
-					return u7TranslationResponse(r)
-				})
-				s, err = a.Run(context.Background(), id)
-				if err != nil || calls != 4 || valueHash(s.Actions) != actions {
-					t.Fatalf("explicit report resume replayed work: calls=%d err=%v", calls, err)
-				}
-			}
-			if s.Run.Status != StatusCompleted || reportDeliveryPending(&s) || !store.ReportFilesComplete(&s) || s.Result.Status != "success" || s.Result.CleanupStatus != "unknown" {
-				t.Fatalf("goal-only bilingual delivery: %+v / %+v", s.Run, s.Result)
-			}
-			s, err = store.Update(id, func(s *Snapshot) error { s.Evidence[0].Content += "tampered"; return nil })
-			if err != nil || s.Result.Status == "success" || s.Evidence[0].Verification == "verified" || s.Reports[len(s.Reports)-1].TranslationStatus == "complete" {
-				t.Fatal("translation hid a changed execution source", err)
-			}
-		})
+func TestU7PiCompletionDoesNotRequireBilingualDelivery(t *testing.T) {
+	calls := 0
+	p := settlementProviderFunc(func(_ context.Context, request ModelRequest) (ModelResponse, error) {
+		calls++
+		switch calls {
+		case 1:
+			return ModelResponse{ToolCalls: []ToolCall{{ID: "proof", Name: "exec", Arguments: `{"command":"printf u7-proof"}`}}}, nil
+		case 2:
+			return ModelResponse{Content: "观察已经返回预期结果，清理状态尚未获得独立确认。"}, nil
+		default:
+			t.Fatal("missing translations scheduled another model request", request.Purpose)
+			return ModelResponse{}, nil
+		}
+	})
+	a, store := newTestAgent(t, p)
+	a.SetSuccessContains("u7-proof")
+	id := createTestRun(t, a)
+	s, err := a.Run(context.Background(), id)
+	if err != nil || calls != 2 || s.Run.Status != StatusCompleted || s.Run.PauseReason != "" || len(s.Actions) != 1 || len(pendingToolCalls(&s)) != 0 || reportDeliveryPending(&s) || s.Result.Status != "success" || s.Result.CleanupStatus != "unknown" {
+		t.Fatalf("completion scheduled report verification: calls=%d run=%+v result=%+v err=%v", calls, s.Run, s.Result, err)
+	}
+	if len(s.Reports) == 0 || len(s.Reports[len(s.Reports)-1].MissingLanguages) == 0 || store.ReportFilesComplete(&s) {
+		t.Fatal("missing translations were marked as delivered")
+	}
+	s, err = store.Update(id, func(s *Snapshot) error { s.Evidence[0].Content += "tampered"; return nil })
+	if err != nil || s.Result.Status == "success" || s.Evidence[0].Verification == "verified" || s.Run.Status != StatusCompleted {
+		t.Fatal("source diagnostic restarted completion or hid changed execution bytes", err)
 	}
 }
 

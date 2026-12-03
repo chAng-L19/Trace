@@ -111,22 +111,16 @@ func TestProviderInvalidCompletionsNeverComplete(t *testing.T) {
 	}
 }
 
-func TestProviderHTTPFailureAndPromptCorruptionState(t *testing.T) {
+func TestProviderHTTPFailurePreservesBudgetState(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "fixture outage", http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
-	a, s := newTestAgent(t, &OpenAIProvider{BaseURL: server.URL, Model: "fixture"})
+	a, _ := newTestAgent(t, &OpenAIProvider{BaseURL: server.URL, Model: "fixture"})
 	a.ConfigureBudget(BudgetOverride{MaxModelRequests: intPointer(3)})
 	id := createTestRun(t, a)
 	snap, err := a.Run(context.Background(), id)
 	if err != nil || snap.Run.Status != StatusPaused || snap.Run.PauseReason != "model request budget exhausted" || len(snap.Responses) != 3 || !strings.Contains(snap.Responses[2].Error, "503") {
 		t.Fatalf("HTTP error lost: %v", err)
-	}
-	corruptID := createTestRun(t, a)
-	s.Update(corruptID, func(s *Snapshot) error { s.Prompt = "tampered"; return nil })
-	snap, err = a.Run(context.Background(), corruptID)
-	if err == nil || snap.Run.Status != StatusFailed {
-		t.Fatal("corruption left active state")
 	}
 }

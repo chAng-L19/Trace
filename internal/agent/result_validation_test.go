@@ -116,8 +116,8 @@ func TestResultValidationA05RepairsReferencesWithoutTargetReplay(t *testing.T) {
 
 func TestResultValidationA09MissingTopReferenceAndOldJSONOutput(t *testing.T) {
 	s := Snapshot{Run: Run{ID: "a09"}}
-	value := `{"private":"report","path":"a\\b"}`
-	resultValidationSource(t, &s, "ev-332", "exec", "exec", "response: "+value)
+	value := `a\b`
+	resultValidationSource(t, &s, "ev-332", "exec", "exec", `response: {"private":"report","path":"a\\b"}`)
 	resultValidationSource(t, &s, "ev-423", "artifact_register", "builtin", "registered")
 	for i := 0; i < 9; i++ {
 		resultValidationSource(t, &s, fmt.Sprintf("ev-padding-%d", i), "worker_status", "builtin", "status")
@@ -127,7 +127,7 @@ func TestResultValidationA09MissingTopReferenceAndOldJSONOutput(t *testing.T) {
 	resultValidationClaim(t, &s, claim)
 	resultValidationIssue(t, &s, "evidence_not_observation", "evidence_ids", "ev-423", -1, true)
 	issue := resultValidationIssue(t, &s, "answer_evidence_not_listed", "answers", "ev-638", 1, true)
-	if !s.Result.Answers[0].Verified || !s.Result.Answers[1].Verified || issue.ToolID != "exec" || !resultFormatRepairOnly(&s) {
+	if s.Result.Answers[0].Verified || !s.Result.Answers[1].Verified || issue.ToolID != "exec" || !resultFormatRepairOnly(&s) {
 		t.Fatalf("JSON or old ledger was misdiagnosed: %+v", s.Result)
 	}
 	context := resultValidationRepairContext(&s)
@@ -136,14 +136,79 @@ func TestResultValidationA09MissingTopReferenceAndOldJSONOutput(t *testing.T) {
 	}
 	s.Run.Status, s.Run.PauseReason = StatusPaused, "completion_blocked"
 	refreshResult(&s)
-	if len(s.Result.ValidationIssues) != 2 || !s.Result.Answers[0].Verified || s.Result.Status != "incomplete" {
+	if len(s.Result.ValidationIssues) != 2 || s.Result.Answers[0].Verified || s.Result.Status != "incomplete" {
 		t.Fatal("blocked state discarded partial result or issues")
 	}
 	before := valueHash([]any{s.Actions, s.Evidence})
 	claim.EvidenceIDs = []string{"ev-332", "ev-638"}
 	resultValidationClaim(t, &s, claim)
-	if s.Result.Status != "success" || len(s.Result.ValidationIssues) != 0 || before != valueHash([]any{s.Actions, s.Evidence}) {
+	if s.Result.Status != "success" || len(s.Result.ValidationIssues) != 0 || s.Result.Answers[0].Value != value || s.Result.Answers[0].Verified || !reflect.DeepEqual(s.Result.Answers[0].EvidenceIDs, []string{"ev-332"}) || before != valueHash([]any{s.Actions, s.Evidence}) {
 		t.Fatalf("existing A09 output did not repair without replay: %+v", s.Result)
+	}
+}
+
+func TestResultValidationAnswerMatchIsNonBlockingAndKeepsProvenance(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		outputs  []string
+		value    string
+		verified bool
+	}{
+		{"literal", []string{"observed: 42"}, "42", true},
+		{"decoded", []string{`{"path":"a\\b"}`}, `a\b`, false},
+		{"derived", []string{`{"samples":[19,23]}`}, "42", false},
+		{"partial_match", []string{"observed: 42", "samples: 19, 23"}, "42", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := Snapshot{Run: Run{ID: test.name}}
+			ids := make([]string, len(test.outputs))
+			for i, output := range test.outputs {
+				ids[i] = fmt.Sprintf("ev-proof-%d", i)
+				resultValidationSource(t, &s, ids[i], "exec", "exec", output)
+			}
+			refreshResult(&s)
+			before := valueHash([]any{s.Actions, s.Evidence, s.Requests, s.Responses, s.Events})
+			claim := Result{Status: "success", EvidenceIDs: ids, Answers: []Answer{{Value: test.value, EvidenceIDs: ids, Verified: !test.verified}}}
+			resultValidationClaim(t, &s, claim)
+			if s.Result.Status != "success" || len(s.Result.ValidationIssues) != 0 || len(s.Result.Answers) != 1 {
+				t.Fatalf("answer annotation blocked valid references: %+v", s.Result)
+			}
+			answer := s.Result.Answers[0]
+			if answer.Value != test.value || answer.Verified != test.verified || !reflect.DeepEqual(answer.EvidenceIDs, ids) || !reflect.DeepEqual(s.Result.EvidenceIDs, ids) {
+				t.Fatalf("answer value, annotation or provenance changed: %+v", s.Result)
+			}
+			if before != valueHash([]any{s.Actions, s.Evidence, s.Requests, s.Responses, s.Events}) {
+				t.Fatal("answer validation changed archived execution evidence")
+			}
+			for i, id := range ids {
+				if output, ok := verifiedOutput(&s, id); !ok || output != test.outputs[i] {
+					t.Fatalf("original output lost for %s: %q, verified=%t", id, output, ok)
+				}
+			}
+			raw, err := json.Marshal(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var loaded Snapshot
+			if err := json.Unmarshal(raw, &loaded); err != nil {
+				t.Fatal(err)
+			}
+			refreshResult(&loaded)
+			if !reflect.DeepEqual(s.Result, loaded.Result) || before != valueHash([]any{loaded.Actions, loaded.Evidence, loaded.Requests, loaded.Responses, loaded.Events}) {
+				t.Fatal("reload changed answer annotations or original evidence")
+			}
+		})
+	}
+}
+
+func TestResultValidationUnknownOutcomeCannotClaimSuccess(t *testing.T) {
+	s := Snapshot{Run: Run{ID: "unknown", SuccessContains: "observed"}}
+	resultValidationSource(t, &s, "ev-proof", "exec", "exec", "observed")
+	claim := Result{Status: "unknown", EvidenceIDs: []string{"ev-proof"}, Answers: []Answer{{Value: "observed", EvidenceIDs: []string{"ev-proof"}, Verified: true}}}
+	resultValidationClaim(t, &s, claim)
+	resultValidationIssue(t, &s, "invalid_result_status", "trace_result.status", "", -1, true)
+	if s.Result.Status == "success" {
+		t.Fatalf("unknown outcome became success: %+v", s.Result)
 	}
 }
 
@@ -157,6 +222,8 @@ func TestResultValidationPreservesRequiredProofAndSourceBoundaries(t *testing.T)
 		{"event", "evidence_source_invalid", func(s *Snapshot, r *Result) { s.Events = nil }},
 		{"response_arguments", "evidence_source_invalid", func(s *Snapshot, r *Result) { s.Responses[0].Response.ToolCalls[0].Arguments = "changed" }},
 		{"uncertain", "evidence_source_unverified", func(s *Snapshot, r *Result) { s.Actions[0].Status = "uncertain" }},
+		{"unknown", "evidence_source_unverified", func(s *Snapshot, r *Result) { s.Actions[0].Status = "unknown" }},
+		{"failed_execution", "evidence_source_unverified", func(s *Snapshot, r *Result) { s.Actions[0].Result.ExitCode = 1 }},
 		{"manual", "evidence_source_unverified", func(s *Snapshot, r *Result) { s.Evidence[0].Type = "manual_observation" }},
 		{"target", "evidence_scope_mismatch", func(s *Snapshot, r *Result) {
 			s.WorkerContext = &WorkerContext{EvidenceScope: &EvidenceScope{ObjectID: "other", Version: "v1"}}
@@ -164,7 +231,6 @@ func TestResultValidationPreservesRequiredProofAndSourceBoundaries(t *testing.T)
 		{"version", "evidence_scope_mismatch", func(s *Snapshot, r *Result) {
 			s.WorkerContext = &WorkerContext{EvidenceScope: &EvidenceScope{ObjectID: "target", Version: "v2"}}
 		}},
-		{"false_answer", "answer_value_mismatch", func(s *Snapshot, r *Result) { r.Answers[0].Value = "not-observed" }},
 		{"empty_answer", "answer_empty", func(s *Snapshot, r *Result) { r.Answers[0].Value = "" }},
 		{"unsupported_answer", "answer_evidence_missing", func(s *Snapshot, r *Result) { r.Answers[0].EvidenceIDs = nil }},
 		{"only_supplemental", "outcome_evidence_missing", func(s *Snapshot, r *Result) {
@@ -174,14 +240,14 @@ func TestResultValidationPreservesRequiredProofAndSourceBoundaries(t *testing.T)
 		t.Run(test.name, func(t *testing.T) {
 			s := Snapshot{Run: Run{ID: "negative"}, WorkerContext: &WorkerContext{EvidenceScope: &EvidenceScope{ObjectID: "target", Version: "v1"}}}
 			resultValidationSource(t, &s, "ev-proof", "exec", "exec", "real-observation")
-			claim := Result{Status: "success", EvidenceIDs: []string{"ev-proof"}, Answers: []Answer{{Value: "real-observation", EvidenceIDs: []string{"ev-proof"}, Verified: true}}}
+			claim := Result{Status: "success", EvidenceIDs: []string{"ev-proof"}, Answers: []Answer{{Value: "interpreted observation", EvidenceIDs: []string{"ev-proof"}, Verified: true}}}
 			test.edit(&s, &claim)
 			resultValidationClaim(t, &s, claim)
 			found := false
 			for _, issue := range s.Result.ValidationIssues {
 				found = found || issue.Blocking && issue.Code == test.code
 			}
-			if s.Result.Status == "success" || !found || resultFormatRepairOnly(&s) {
+			if s.Result.Status == "success" || !found || resultFormatRepairOnly(&s) || len(s.Result.Answers) > 0 && s.Result.Answers[0].Verified {
 				t.Fatalf("negative control bypassed: %+v", s.Result)
 			}
 		})

@@ -68,7 +68,6 @@ func TestWorkerReportPrepareOverflowKeepsParentDependency(t *testing.T) {
 			s.Run.Context = ContextConfig{WindowTokens: 500, OutputReserve: 100, CompactionMode: "semantic"}
 			resultValidationSource(t, s, "proof", "read", "builtin", marker)
 			resultValidationClaim(t, s, Result{Status: "success", Summary: "Saved result", EvidenceIDs: []string{"proof"}})
-			continueForReport(s)
 			return nil
 		})
 		if err != nil {
@@ -76,23 +75,23 @@ func TestWorkerReportPrepareOverflowKeepsParentDependency(t *testing.T) {
 		}
 		business = workerBusinessSourceHash(&before)
 		if _, err := local.preparePiRequest(ctx, runID); !errors.Is(err, errPiHalt) {
-			t.Fatalf("oversized report didn't stop before the provider: %v", err)
+			t.Fatalf("completed worker prepared an unnecessary report request: %v", err)
 		}
 		return store.Load(runID)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reportDeliveryBlocked(&child) || child.Run.PauseReason != "report_delivery_error" || !strings.Contains(child.ReportDelivery.Error, "report delivery facts exceed") || len(child.Requests) != 1 {
-		t.Fatalf("unexpected report prepare result: %+v %+v requests=%d", child.Run, child.ReportDelivery, len(child.Requests))
+	if child.Run.Status != StatusCompleted || child.Run.PauseReason != "" || reportDeliveryPending(&child) || len(pendingReportDocuments(&child)) == 0 || store.ReportFilesComplete(&child) || len(child.Requests) != 1 {
+		t.Fatalf("missing report forced preparation or lost diagnostics: %+v %+v requests=%d", child.Run, child.ReportDelivery, len(child.Requests))
 	}
 	parent, err := store.Load(id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	settled := parent.Workers[0]
-	if child.Result.Status != "success" || workerBusinessSourceHash(&child) != business || settled.Visit != w.Visit || !reportBusinessSettled(id, settled, &child) || parent.Plan.Tasks[0].Status != "verified" || !hasString(parent.Plan.Frontier, "next") {
-		t.Fatalf("report overflow revoked verified work or its dependent: %+v %+v", settled, parent.Plan)
+	if child.Result.Status != "success" || workerBusinessSourceHash(&child) != business || settled.Visit != w.Visit || settled.Status != "completed" || settled.CleanupStatus != "completed" || settled.SettledVisit == nil || *settled.SettledVisit != w.Visit || !child.WorkerSettlement.matches(id, settled) || parent.Plan.Tasks[0].Status != "verified" || !hasString(parent.Plan.Frontier, "next") {
+		t.Fatalf("missing report revoked verified work or its dependent: %+v %+v", settled, parent.Plan)
 	}
 	if _, err := a.ClaimTask(id, "next", "consumer", 30); err != nil {
 		t.Fatalf("verified dependency wasn't claimable: %v", err)
