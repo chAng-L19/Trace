@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"trace/internal/textutil"
 	"trace/internal/worker"
 )
 
@@ -288,4 +290,94 @@ func (a *Agent) compactWorkerActivity(s Snapshot) map[string]any {
 	}
 	state["worker_activity"] = activity
 	return state
+}
+
+// A wait receipt describes current scheduling and unread observations. The full
+// plan, inbox and child ledgers stay available through their existing readers.
+type workerWaitWorker struct {
+	ID            string `json:"id"`
+	TaskID        string `json:"task_id"`
+	RunID         string `json:"run_id"`
+	Visit         uint64 `json:"visit,omitempty"`
+	Status        string `json:"status"`
+	CleanupStatus string `json:"cleanup_status"`
+	Error         string `json:"error,omitempty"`
+}
+
+type workerWaitMessage struct {
+	ID        string `json:"id"`
+	From      string `json:"from"`
+	Kind      string `json:"kind,omitempty"`
+	ReplyTo   string `json:"reply_to,omitempty"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+func (a *Agent) compactWorkerWait(ctx context.Context, s Snapshot, reason string) (map[string]any, error) {
+	baseline, hasBaseline := ctx.Value(workerObservationBaselineKey{}).(workerObservationBaseline)
+	shortText := func(text string) string {
+		return textutil.TruncateUTF8(a.redactConfiguredSecrets(text), 160)
+	}
+	messages := []workerWaitMessage{}
+	pendingTotal := 0
+	changed := map[string]bool{}
+	for _, message := range s.WorkerMessages {
+		if message.Delivered {
+			continue
+		}
+		pendingTotal++
+		if message.To != "parent" {
+			continue
+		}
+		changed[message.From] = true
+		if len(messages) < workerViewLimit {
+			content := shortText(message.Content)
+			messages = append(messages, workerWaitMessage{ID: message.ID, From: message.From, Kind: message.Kind, ReplyTo: message.ReplyTo, Content: content, Truncated: content != message.Content})
+		}
+	}
+	workers := []workerWaitWorker{}
+	for _, w := range s.Workers {
+		_, wasRunning := baseline.observations[w.ID]
+		if w.Status != "running" && w.Status != "uncertain" && w.CleanupStatus == "completed" && !wasRunning && !changed[w.ID] {
+			continue
+		}
+		workers = append(workers, workerWaitWorker{ID: w.ID, TaskID: w.TaskID, RunID: w.RunID, Visit: w.Visit, Status: w.Status, CleanupStatus: w.CleanupStatus, Error: shortText(w.Error)})
+	}
+	observations, err := a.runningWorkerObservations(ctx, s.Run.ID)
+	if err != nil {
+		return nil, err
+	}
+	unread := []WorkerObservation{}
+	for _, row := range observations {
+		if previous, ok := baseline.observations[row.WorkerID]; hasBaseline && ok && previous == workerObservationFingerprint(row) {
+			continue
+		}
+		row.MilestoneHash = ""
+		row.Error = shortText(row.Error)
+		if row.LatestEvidence != nil {
+			preview := *row.LatestEvidence
+			preview.Summary = shortText(preview.Summary)
+			preview.Truncated = preview.Truncated || preview.Summary != row.LatestEvidence.Summary
+			row.LatestEvidence = &preview
+		}
+		if row.LatestAction != nil {
+			if row.LatestEvidence != nil && row.LatestAction.RequestID == row.LatestEvidence.RequestID && row.LatestAction.CallID == row.LatestEvidence.CallID && !row.LatestAction.OutcomeUncertain {
+				row.LatestAction = nil
+			} else {
+				preview := *row.LatestAction
+				preview.Summary = shortText(preview.Summary)
+				preview.Truncated = preview.Truncated || preview.Summary != row.LatestAction.Summary
+				row.LatestAction = &preview
+			}
+		}
+		if row.Checkpoint != nil {
+			preview := *row.Checkpoint
+			preview.Summary, preview.Progress, preview.NextAction = shortText(preview.Summary), shortText(preview.Progress), shortText(preview.NextAction)
+			preview.EvidenceIDs = preview.EvidenceIDs[:min(3, len(preview.EvidenceIDs))]
+			preview.Truncated = preview.Truncated || preview.Summary != row.Checkpoint.Summary || preview.Progress != row.Checkpoint.Progress || preview.NextAction != row.Checkpoint.NextAction || len(preview.EvidenceIDs) != len(row.Checkpoint.EvidenceIDs)
+			row.Checkpoint = &preview
+		}
+		unread = append(unread, row)
+	}
+	return map[string]any{"wait_reason": reason, "run_id": s.Run.ID, "status": s.Run.Status, "running_children": runningChildCount(s.Workers), "worker_total": len(s.Workers), "workers": workers, "messages": messages, "pending_message_total": pendingTotal, "saved_observations": unread, "history_tool": "worker_history"}, nil
 }

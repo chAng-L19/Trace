@@ -93,7 +93,16 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 	}
 	for _, w := range view.Workers {
 		if w.Status != "running" && w.Status != "uncertain" && w.CleanupStatus == "completed" {
-			continue
+			if w.Status != "paused" && w.Status != "failed" {
+				continue
+			}
+			child, err := a.store.Observe(w.RunID)
+			if err != nil {
+				return err
+			}
+			if child.Run.Status != StatusCancelled {
+				continue
+			}
 		}
 		unlock, lockErr := a.store.AcquireRunLock(w.RunID)
 		if lockErr != nil {
@@ -171,7 +180,8 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	}
 	alreadySettled := current.SettledVisit != nil && *current.SettledVisit == w.Visit
 	completionChanged := child.Run.Status == StatusCompleted && receipt.CleanupStatus == "completed" && toolCleanupError(child) == nil && (current.Status == "paused" || current.Status == "uncertain" || task.Status == "paused" || task.Status == "uncertain")
-	if alreadySettled && !completionChanged && (current.CleanupStatus == "completed" || receipt.CleanupStatus != "completed" || toolCleanupError(child) != nil) {
+	cancellationChanged := (child.Run.Status == StatusCancelled || s.Run.Status == StatusCancelled) && (current.Status != "cancelled" || task.Status != "cancelled")
+	if alreadySettled && !completionChanged && !cancellationChanged && (current.CleanupStatus == "completed" || receipt.CleanupStatus != "completed" || toolCleanupError(child) != nil) {
 		return nil
 	}
 	if receipt.DescendantSettlementPending {

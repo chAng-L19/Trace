@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -133,12 +134,12 @@ func (a *Agent) SetPlan(id string, tasks []PlanTask) (Snapshot, error) {
 
 // UpdatePlan applies append/patch atomically using the same frozen-contract checks.
 func (a *Agent) UpdatePlan(id string, tasks []PlanTask, mode string) (Snapshot, error) {
-	return a.updatePlan(id, tasks, mode, 0, false)
+	return a.updatePlan(id, tasks, mode, 0, false, nil)
 }
 
 // ARTEX e6ec569 server/conversations.go:622 reserves admission under its queue
 // lock before launch. Trace publishes the DAG and ceiling under its Store lock.
-func (a *Agent) updatePlan(id string, tasks []PlanTask, mode string, capacity int, modelCall bool) (Snapshot, error) {
+func (a *Agent) updatePlan(id string, tasks []PlanTask, mode string, capacity int, modelCall bool, taskPatches []map[string]json.RawMessage) (Snapshot, error) {
 	return a.store.Update(id, func(s *Snapshot) error {
 		if modelCall && s.Run.ParentTaskID == "" && len(tasks) > 0 && len(s.Plan.Tasks) == 0 && s.Plan.Capacity == 0 && capacity == 0 {
 			return fmt.Errorf("first task plan requires explicit capacity: use the observed shared resource limit; five is the default ceiling, not a dispatch target")
@@ -157,7 +158,7 @@ func (a *Agent) updatePlan(id string, tasks []PlanTask, mode string, capacity in
 		case "append", "patch":
 			merged := append([]PlanTask(nil), s.Plan.Tasks...)
 			seen := map[string]bool{}
-			for _, t := range tasks {
+			for patchIndex, t := range tasks {
 				if seen[t.ID] {
 					return fmt.Errorf("duplicate task %s", t.ID)
 				}
@@ -167,6 +168,28 @@ func (a *Agent) updatePlan(id string, tasks []PlanTask, mode string, capacity in
 					if merged[i].ID == t.ID {
 						if mode == "append" {
 							return fmt.Errorf("append task already exists: %s", t.ID)
+						}
+						if mode == "patch" && taskPatches != nil {
+							raw, err := json.Marshal(merged[i])
+							if err != nil {
+								return err
+							}
+							var fields map[string]json.RawMessage
+							if err := json.Unmarshal(raw, &fields); err != nil {
+								return err
+							}
+							for key, value := range taskPatches[patchIndex] {
+								fields[key] = value
+							}
+							raw, err = json.Marshal(fields)
+							if err != nil {
+								return err
+							}
+							var patched PlanTask
+							if err := json.Unmarshal(raw, &patched); err != nil {
+								return err
+							}
+							t = patched
 						}
 						merged[i] = t
 						found = true
@@ -524,7 +547,7 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 			if err := a.claimResourcesLocked(s, *t, local && childID == ""); err != nil {
 				return err
 			}
-			if err := a.checkTaskDispatchWindowLocked(s, *t); err != nil {
+			if err := a.checkDispatchWindowLocked(s); err != nil {
 				return err
 			}
 			admission := "worker"

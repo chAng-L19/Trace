@@ -111,7 +111,10 @@ export function explorationData(snap){
     ...[...currentReports.values()].filter(r=>r.delivery_pending||r.settlement_pending).map(r=>r.task_id)
   ]);
   const add=(id,kind,title,state,record,summary='')=>{
-    const t=evidenceText(title,kinds[kind],80),s=evidenceText(summary,'此处保留'+kinds[kind]+'的原始记录；展开详情阅读原文。',180);
+    // Cairn summarizeFactLabel: compact titles without filtering their language.
+    const rawTitle=String(title??''),chars=Array.from(rawTitle.replace(/\s+/g,' ').trim()||kinds[kind]);
+    const value=chars.slice(0,80).join('')+(chars.length>80?'…':'');
+    const t={value,original:value!==rawTitle?rawTitle:''},s=evidenceText(summary,'此处保留'+kinds[kind]+'的原始记录；展开详情阅读原文。',180);
     const node={id,kind,title:t.value,summary:s.value,original:{title:t.original,summary:s.original},state,record,search:[id,title,summary,t.value,s.value,state,record.call_id,record.request_id,record.child_run_id,record.hint,record.next_action,record.reason].filter(Boolean).join(' ').toLowerCase()};nodes.push(node);return node;
   };
   const edge=(from,to,relation)=>{const key=[from,to,relation].join('\0');if(from!==to&&!seenEdges.has(key)){seenEdges.add(key);edges.push({from,to,relation})}};

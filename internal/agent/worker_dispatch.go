@@ -140,7 +140,7 @@ func (a *Agent) registerPreparedWorker(ctx context.Context, id string, w AgentWo
 		if err := a.checkWorkerCapacityLocked(s, 0); err != nil {
 			return err
 		}
-		if err := a.checkTaskDispatchWindowLocked(s, *t); err != nil {
+		if err := a.checkDispatchWindowLocked(s); err != nil {
 			return err
 		}
 		if err := a.validateHandoffManifestLocked(s, *t, workerContext.Handoffs); err != nil {

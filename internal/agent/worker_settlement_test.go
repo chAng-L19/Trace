@@ -523,3 +523,82 @@ func TestWorkerSettlementCompletionSurvivesReopenJSONSQLite(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerSettlementCancelledVisitRecoversAfterParentWriteFailure(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, control := range []string{"worker", "child"} {
+			t.Run(backend+"/"+control, func(t *testing.T) {
+				a, store, id, w := settlementFixture(t)
+				if err := settlementOperation(t, a, store, id, w, func(s *Snapshot) {
+					s.Run.Status = StatusWaitingTool
+					s.Actions = append(s.Actions, Action{RequestID: "historical", CallID: "unknown", Name: "external", Adapter: "mcp", Arguments: "{}", Status: "uncertain"})
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if backend == "sqlite" {
+					if err := MigrateStoreToSQLite(store.root); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					store, err = NewStore(store.root)
+					if err != nil {
+						t.Fatal(err)
+					}
+					a.store = store
+				}
+				t.Cleanup(func() { store.Close() })
+				before, err := store.Load(w.RunID)
+				if err != nil || !before.WorkerSettlement.matches(id, w) || before.WorkerSettlement.CleanupStatus != "completed" {
+					t.Fatalf("missing original cleanup receipt: %+v %v", before.WorkerSettlement, err)
+				}
+				var restore func()
+				if backend == "json" {
+					restore, _ = settlementRenameFailure(t, store, id)
+				} else {
+					db, err := store.sqliteDB()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := db.Exec(fmt.Sprintf("CREATE TRIGGER reject_cancel_settlement BEFORE INSERT ON events WHEN NEW.run_id = '%s' BEGIN SELECT RAISE(ABORT, 'cancel settlement fixture failure'); END", id)); err != nil {
+						t.Fatal(err)
+					}
+					restore = func() {
+						if _, err := db.Exec("DROP TRIGGER reject_cancel_settlement"); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if control == "worker" {
+					_, err = a.CancelWorkerVisit(id, w.ID, &w.Visit)
+				} else {
+					_, err = a.Cancel(w.RunID)
+				}
+				restore()
+				if err == nil {
+					t.Fatal("parent cancellation write did not fail")
+				}
+				parent, err := store.Load(id)
+				if err != nil || parent.Workers[0].Status != "uncertain" || parent.Plan.Tasks[0].Status != "uncertain" {
+					t.Fatalf("failed write changed parent settlement: %+v %v", parent.Workers, err)
+				}
+				child, err := store.Load(w.RunID)
+				if err != nil || child.Run.Status != StatusCancelled {
+					t.Fatalf("child cancellation was not committed: %+v %v", child.Run, err)
+				}
+				for pass := 0; pass < 2; pass++ {
+					parent, err = a.RecoverWorkers(id)
+					if err != nil || parent.Workers[0].Status != "cancelled" || parent.Plan.Tasks[0].Status != "cancelled" || parent.Workers[0].CleanupStatus != "completed" || parent.Workers[0].Visit != w.Visit || occupiedWorkerSlots(&parent) != 0 || hasString(parent.Plan.Frontier, "next") {
+						t.Fatalf("cancellation did not recover the original visit: %+v %+v %v", parent.Workers, parent.Plan, err)
+					}
+				}
+				if finished, messages := settlementCounts(parent); finished != 1 || messages != 2 {
+					t.Fatalf("recovery duplicated settlement: finished=%d messages=%d", finished, messages)
+				}
+				child, err = store.Load(w.RunID)
+				if err != nil || valueHash(child.WorkerSettlement) != valueHash(before.WorkerSettlement) || valueHash(child.Actions) != valueHash(before.Actions) || len(child.Requests) != len(before.Requests) || len(child.Evidence) != len(before.Evidence) {
+					t.Fatalf("cancellation recovery changed unknown execution or its cleanup proof: %+v %v", child.Actions, err)
+				}
+			})
+		}
+	}
+}

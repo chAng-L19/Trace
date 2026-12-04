@@ -39,7 +39,13 @@ func TestWaitWorkersWakesForAnyWorkerOrDurableInput(t *testing.T) {
 			a, store := newTestAgent(t, successProvider{})
 			id := createTestRun(t, a)
 			fast, slow := createTestRun(t, a), createTestRun(t, a)
-			for _, childID := range []string{fast, slow} {
+			for childTask, childID := range map[string]string{"fast": fast, "slow": slow} {
+				if _, err := store.Update(childID, func(s *Snapshot) error {
+					s.Run.ParentRunID, s.Run.ParentTaskID = id, childTask
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
 				release, err := store.AcquireRunLock(childID)
 				if err != nil {
 					t.Fatal(err)
@@ -116,13 +122,19 @@ func TestWaitWorkersDoesNotSpinOnQueuedFollowUp(t *testing.T) {
 	a, store := newTestAgent(t, successProvider{})
 	id := createTestRun(t, a)
 	childID := createTestRun(t, a)
+	if _, err := store.Update(childID, func(s *Snapshot) error {
+		s.Run.ParentRunID, s.Run.ParentTaskID = id, "slow"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	release, err := store.AcquireRunLock(childID)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer release()
 	if _, err := store.Update(id, func(s *Snapshot) error {
-		s.Workers = []AgentWorker{{ID: "slow", RunID: childID, Status: "running"}}
+		s.Workers = []AgentWorker{{ID: "slow", TaskID: "slow", RunID: childID, Status: "running"}}
 		s.Mailbox = []QueuedMessage{{ID: "next", Kind: "follow_up", Content: "next turn"}}
 		return nil
 	}); err != nil {

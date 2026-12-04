@@ -214,7 +214,7 @@ func collectDispatchBlockers(err error, taskID string, out *[]DispatchBlocker) b
 		kind, wake = "resource_busy", "owner_or_cleanup_change"
 	case *HandoffNotReadyError:
 		kind, wake = "handoff", "source_checkpoint"
-	case *TaskWindowError, *CheckpointWindowError:
+	case *CheckpointWindowError:
 		kind, wake = "budget_window", "explicit_budget_or_plan_change"
 	case *schedulingCandidateChangedError:
 		kind, wake = "candidate_changed", "plan_or_worker_change"

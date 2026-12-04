@@ -523,16 +523,9 @@ func (a *Agent) preparePiRequest(ctx context.Context, id string) (ModelRequest, 
 	}
 	childObservations := ""
 	if len(snap.Workers) > 0 && !reportResumeOnly(ctx) && !reportDeliveryPending(&snap) {
-		observations, err := a.runningWorkerObservations(ctx, id)
+		childObservations, err = a.modelWorkerObservationContext(ctx, id, snap.Requests, snap.Responses)
 		if err != nil {
 			return ModelRequest{}, err
-		}
-		if len(observations) > 0 {
-			raw, err := json.Marshal(observations)
-			if err != nil {
-				return ModelRequest{}, err
-			}
-			childObservations = workerObservationHeader + string(raw)
 		}
 	}
 	archiveStarted := time.Now()

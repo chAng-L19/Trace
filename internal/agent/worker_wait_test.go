@@ -485,10 +485,12 @@ func TestPiNaturalWaitSettledReportLock(t *testing.T) {
 			awaitNaturalWaitSubscription(t, ctx, store, id, done)
 			terminal := signal == "failed" || signal == "completed"
 			if !terminal {
-				unlockLive()
-				if err := settlementOperation(t, a, store, id, live, func(s *Snapshot) { s.Run.Status = StatusCompleted }); err != nil {
+				if _, err := a.runChildOperation(context.Background(), id, live, func(_ *Agent, _ context.Context, runID string) (Snapshot, error) {
+					return store.Update(runID, func(s *Snapshot) error { s.Run.Status = StatusCompleted; return nil })
+				}); err != nil {
 					t.Fatal(err)
 				}
+				unlockLive()
 			}
 			switch signal {
 			case "steer", "follow_up":

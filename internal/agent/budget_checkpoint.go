@@ -38,10 +38,6 @@ func remainingBudget(s *Snapshot) time.Duration {
 	return time.Duration(s.Run.Budget.MaxSeconds*1000-elapsed) * time.Millisecond
 }
 func (a *Agent) checkDispatchWindowLocked(s *Snapshot) error {
-	return a.checkTaskDispatchWindowLocked(s, PlanTask{})
-}
-
-func (a *Agent) checkTaskDispatchWindowLocked(s *Snapshot, task PlanTask) error {
 	seen := map[string]bool{}
 	for {
 		if seen[s.Run.ID] {
@@ -50,12 +46,6 @@ func (a *Agent) checkTaskDispatchWindowLocked(s *Snapshot, task PlanTask) error 
 		seen[s.Run.ID] = true
 		if s.Run.Budget.MaxSeconds > 0 && remainingBudget(s) <= checkpointReserve(s.Run.Budget) {
 			return &CheckpointWindowError{s.Run.ID}
-		}
-		if s.Run.Budget.MaxSeconds > 0 && task.EstimatedSeconds > 0 {
-			available := remainingBudget(s) - checkpointReserve(s.Run.Budget)
-			if time.Duration(task.EstimatedSeconds)*time.Second > available {
-				return &TaskWindowError{TaskID: task.ID, BudgetRunID: s.Run.ID, EstimatedSeconds: task.EstimatedSeconds, AvailableMillis: max(int64(0), available.Milliseconds())}
-			}
 		}
 		if s.Run.ParentTaskID == "" || s.Run.ParentRunID == "" {
 			return nil

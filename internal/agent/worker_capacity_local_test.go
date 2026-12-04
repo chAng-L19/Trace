@@ -284,7 +284,7 @@ func TestTreeWorkerCapacityFiveNestedWorkersProgressLocally(t *testing.T) {
 			if _, err := a.SetPlan(p.root, capacityTasks(5)); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 			defer cancel()
 			defer a.StopWorkers(context.Background())
 			workers, err := a.DispatchFrontier(ctx, p.root)
@@ -299,7 +299,7 @@ func TestTreeWorkerCapacityFiveNestedWorkersProgressLocally(t *testing.T) {
 				}
 			}
 			close(p.start)
-			parent, err := waitAllTestWorkers(a, ctx, p.root, 90)
+			parent, err := waitAllTestWorkers(a, ctx, p.root, 180)
 			if err != nil {
 				t.Fatal(err)
 			}

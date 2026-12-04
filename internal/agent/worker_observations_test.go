@@ -61,6 +61,7 @@ func TestCoordinatorReceivesSavedChildObservationsWithoutQuery(t *testing.T) {
 				if _, err := store.Update(w.RunID, func(s *Snapshot) error {
 					s.Run.Status = StatusRunning
 					appendToolResult(s, fact, fact, "runtime_observation")
+					s.WorkerCheckpoint = &WorkerCheckpoint{WorkerHandoff: WorkerHandoff{Progress: fact, NextAction: "continue existing worker"}}
 					return nil
 				}); err != nil {
 					t.Fatal(err)

@@ -39,6 +39,7 @@ type Agent struct {
 	mcpState                  *mcpLifecycle
 	workerRunID               string // Run whose worker lifecycle this Agent currently owns.
 	workerVisit               uint64 // Current durable child visit; local task ownership cannot cross visits.
+	executorLifecycles        []executorLifecycle
 }
 
 func New(store *Store, provider Provider, promptPath string) (*Agent, error) {

@@ -115,7 +115,13 @@ func resumeWorkerFixture(t *testing.T, p Provider) (*Agent, *Store, string, Agen
 	a, store := newTestAgent(t, p)
 	id := createTestRun(t, a)
 	if isResume {
-		resume.pauseParent = func() error { _, err := a.Pause(id); return err }
+		resume.pauseParent = func() error {
+			if _, err := observeTestWorkers(a, context.Background(), id, 10); err != nil {
+				return err
+			}
+			_, err := a.Pause(id)
+			return err
+		}
 	}
 	if _, err := a.SetPlan(id, []PlanTask{{ID: "work", Goal: "continue original task"}, {ID: "next", Goal: "consume dependency", Dependencies: []string{"work"}}}); err != nil {
 		t.Fatal(err)
@@ -319,7 +325,13 @@ func TestWorkerResumeAncestorBudgetKeepsOwnBudget(t *testing.T) {
 	a, store := newTestAgent(t, p)
 	a.ConfigureBudget(BudgetOverride{MaxSeconds: int64Pointer(60)})
 	id := createTestRun(t, a)
-	p.pauseParent = func() error { _, err := a.Pause(id); return err }
+	p.pauseParent = func() error {
+		if _, err := observeTestWorkers(a, context.Background(), id, 10); err != nil {
+			return err
+		}
+		_, err := a.Pause(id)
+		return err
+	}
 	if _, err := a.SetPlan(id, []PlanTask{{ID: "work", Goal: "continue after ancestor budget"}, {ID: "next", Goal: "dependency", Dependencies: []string{"work"}}}); err != nil {
 		t.Fatal(err)
 	}

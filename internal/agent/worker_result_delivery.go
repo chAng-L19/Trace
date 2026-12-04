@@ -26,7 +26,7 @@ func reportBusinessReady(s *Snapshot) bool {
 }
 
 func taskAwaitingWorkerSettlement(s *Snapshot, task PlanTask) bool {
-	if task.Status == "running" || task.Status == "uncertain" {
+	if task.Status == "running" || task.Status == "uncertain" || task.Status == "paused" || task.Status == "failed" {
 		return true
 	}
 	if taskDone(task) {

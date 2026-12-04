@@ -6,7 +6,9 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"time"
 )
 
@@ -75,6 +77,68 @@ func (a *Agent) WorkerCapacityContext(ctx context.Context, id string) (WorkerCap
 	return state, nil
 }
 
+// A display projection limit must not stop an otherwise valid scheduling wait.
+func (a *Agent) runtimeWorkerCapacityContext(ctx context.Context, id string) (WorkerCapacityState, error) {
+	state, err := a.WorkerCapacityContext(ctx, id)
+	if !errors.Is(err, errActivityTooLarge) {
+		return state, err
+	}
+	unlock, err := a.store.acquireStoreLockContext(ctx)
+	if err != nil {
+		return WorkerCapacityState{}, err
+	}
+	defer unlock()
+	current, err := a.store.loadRawLocked(id)
+	if err != nil {
+		return WorkerCapacityState{}, err
+	}
+	state, err = a.workerCapacityLocked(&current)
+	if err != nil {
+		return state, err
+	}
+	if err := ctx.Err(); err != nil {
+		return WorkerCapacityState{}, err
+	}
+	return state, nil
+}
+
+// Capacity is a supplementary wakeup: contention must not block local events.
+func (a *Agent) tryWorkerWaitCapacity(ctx context.Context, id string) (WorkerCapacityState, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return WorkerCapacityState{}, false, err
+	}
+	unlock, err := acquireFileLock(filepath.Join(a.store.root, ".store.lock"), false)
+	if errors.Is(err, ErrRunLockBusy) {
+		return WorkerCapacityState{}, false, nil
+	}
+	unlock, err = a.store.finishStoreLock(unlock, err)
+	if err != nil {
+		return WorkerCapacityState{}, false, err
+	}
+	defer unlock()
+	root, nodes, err := a.store.capacityTreeLocked(ctx, id)
+	var state WorkerCapacityState
+	if errors.Is(err, errActivityTooLarge) {
+		current, loadErr := a.store.loadRawLocked(id)
+		if loadErr != nil {
+			return state, false, loadErr
+		}
+		state, err = a.workerCapacityLocked(&current)
+	} else if err == nil {
+		state, err = workerCapacityState(root)
+		if err == nil {
+			state = countWorkerCapacity(state, nodes)
+		}
+	}
+	if err != nil {
+		return state, false, err
+	}
+	if err := ctx.Err(); err != nil {
+		return WorkerCapacityState{}, false, err
+	}
+	return state, true, nil
+}
+
 func (a *Agent) workerCapacityLocked(current *Snapshot) (WorkerCapacityState, error) {
 	root, _, err := a.resolveTreeRootLocked(current)
 	if err != nil {
@@ -135,7 +199,7 @@ func countWorkerCapacity(state WorkerCapacityState, nodes []*Snapshot) WorkerCap
 }
 
 func localTaskSharesWorkerSlot(parent, child *Snapshot, task PlanTask) bool {
-	if _, ok := localWorkerOwner(parent, child, task.WorkerID, task.LocalWorkerVisit); ok {
+	if _, ok := localWorkerIdentity(parent, child, task.WorkerID, task.LocalWorkerVisit); ok {
 		return true
 	}
 	owner, err := planTask(parent, child.Run.ParentTaskID)
@@ -153,7 +217,7 @@ func localTaskSharesWorkerSlot(parent, child *Snapshot, task PlanTask) bool {
 		if w.Status == "running" && w.Visit > 1 && task.LocalWorkerVisit == w.Visit-1 {
 			// Parent admitted the new visit; the child has not yet committed its
 			// identity-only handoff. The old cleanup receipt proves this one slot.
-			if _, ok := localWorkerOwner(parent, child, w.ID, w.Visit); !ok {
+			if _, ok := localWorkerIdentity(parent, child, w.ID, w.Visit); !ok {
 				continue
 			}
 			previous.Visit--
@@ -170,7 +234,7 @@ func localTaskSharesWorkerSlot(parent, child *Snapshot, task PlanTask) bool {
 	return false
 }
 
-func (a *Agent) localTaskActiveLocked(s *Snapshot, task PlanTask) (bool, error) {
+func (a *Agent) localTaskActiveLocked(s *Snapshot, task PlanTask, recoveryOwnsRun bool) (bool, error) {
 	if !task.LocalExecution || task.Status != "running" || task.ChildRunID != "" || s.Run.ParentRunID == "" {
 		return false, nil
 	}
@@ -178,8 +242,22 @@ func (a *Agent) localTaskActiveLocked(s *Snapshot, task PlanTask) (bool, error) 
 	if err != nil {
 		return false, err
 	}
-	_, active := localWorkerOwner(&parent, s, task.WorkerID, task.LocalWorkerVisit)
-	return active, nil
+	if _, active := localWorkerOwner(&parent, s, task.WorkerID, task.LocalWorkerVisit); active {
+		return true, nil
+	}
+	if _, matches := localWorkerIdentity(&parent, s, task.WorkerID, task.LocalWorkerVisit); !matches || recoveryOwnsRun {
+		return false, nil
+	}
+	// A delayed heartbeat cannot retire the current executor while it owns the Run.
+	unlock, err := a.store.AcquireRunLock(s.Run.ID)
+	if err == nil {
+		unlock()
+		return false, nil
+	}
+	if errors.Is(err, ErrRunLockBusy) {
+		return true, nil
+	}
+	return false, err
 }
 
 // A paused executor's unfinished local task retains its reservation. After
@@ -224,7 +302,9 @@ func (a *Agent) resumeLocalTaskVisit(id string, w AgentWorker) error {
 		if err != nil {
 			return err
 		}
-		if _, ok := localWorkerOwner(&parent, child, w.ID, w.Visit); !ok {
+		if owned, err := a.localWorkerCurrentLocked(&parent, child, w.ID, w.Visit); err != nil {
+			return err
+		} else if !owned {
 			return fmt.Errorf("local task continuation worker ownership changed")
 		}
 		task.LocalWorkerVisit = w.Visit
@@ -254,11 +334,19 @@ func (a *Agent) checkWorkerCapacityLocked(s *Snapshot, additional int) error {
 }
 
 func localWorkerOwner(parent, child *Snapshot, workerID string, visit uint64) (AgentWorker, bool) {
+	task, err := planTask(parent, child.Run.ParentTaskID)
+	if err != nil || !task.LeaseUntil.After(time.Now()) {
+		return AgentWorker{}, false
+	}
+	return localWorkerIdentity(parent, child, workerID, visit)
+}
+
+func localWorkerIdentity(parent, child *Snapshot, workerID string, visit uint64) (AgentWorker, bool) {
 	if visit == 0 || parent.Run.ID != child.Run.ParentRunID || child.Run.ParentTaskID == "" || isStopped(parent.Run.Status) && !reportPause(parent.Run) {
 		return AgentWorker{}, false
 	}
 	task, err := planTask(parent, child.Run.ParentTaskID)
-	if err != nil || task.Status != "running" || task.WorkerID != workerID || task.ChildRunID != child.Run.ID || !task.LeaseUntil.After(time.Now()) {
+	if err != nil || task.Status != "running" || task.WorkerID != workerID || task.ChildRunID != child.Run.ID {
 		return AgentWorker{}, false
 	}
 	for _, w := range parent.Workers {
@@ -283,7 +371,9 @@ func (a *Agent) localWorkerClaimLocked(s *Snapshot, taskID, workerID string) (bo
 	if err != nil {
 		return false, err
 	}
-	if _, ok := localWorkerOwner(&parent, s, workerID, a.workerVisit); !ok {
+	if owned, err := a.localWorkerCurrentLocked(&parent, s, workerID, a.workerVisit); err != nil {
+		return false, err
+	} else if !owned {
 		return false, fmt.Errorf("local task claim worker visit or ownership changed")
 	}
 	for _, t := range s.Plan.Tasks {
@@ -297,4 +387,23 @@ func (a *Agent) localWorkerClaimLocked(s *Snapshot, taskID, workerID string) (bo
 		}
 	}
 	return true, nil
+}
+
+// A resumed child may still be paused until runLocked takes over its new visit.
+func (a *Agent) localWorkerCurrentLocked(parent, child *Snapshot, workerID string, visit uint64) (bool, error) {
+	if _, ok := localWorkerIdentity(parent, child, workerID, visit); !ok {
+		return false, nil
+	}
+	task, err := planTask(parent, child.Run.ParentTaskID)
+	if err != nil {
+		return false, err
+	}
+	if task.LeaseUntil.After(time.Now()) {
+		return true, nil
+	}
+	if child.Run.Deleted || child.Run.Status == StatusCancelled || child.Run.Status == StatusCompleted {
+		return false, nil
+	}
+	owner := executorOwner{child.Run.ID, parent.Run.ID, child.Run.ParentTaskID, workerID, visit}
+	return a.executorLifecycleLockHeldLocked(owner)
 }

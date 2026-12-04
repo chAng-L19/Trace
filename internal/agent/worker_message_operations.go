@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -17,6 +18,8 @@ func (a *Agent) SendWorkerMessageOperation(id, from, to, content, kind, replyTo,
 	}
 	hash := valueHash(struct{ From, To, Content, Kind, ReplyTo string }{from, to, content, kind, replyTo})
 	var receipt WorkerMessage
+	var replay Snapshot
+	unchangedMessage := errors.New("worker message operation already committed")
 	created := false
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
 		for _, m := range s.WorkerMessages {
@@ -26,8 +29,10 @@ func (a *Agent) SendWorkerMessageOperation(id, from, to, content, kind, replyTo,
 			if m.RequestHash != hash {
 				return fmt.Errorf("operation_id already belongs to different worker input")
 			}
-			receipt = m
-			return nil
+			receipt, replay = m, *s
+			// The receipt is already durable; only verified source revocations
+			// from Load may need a write before this callback.
+			return unchangedMessage
 		}
 		if err := appendRelatedWorkerMessage(s, from, to, content, kind, replyTo); err != nil {
 			return err
@@ -41,7 +46,13 @@ func (a *Agent) SendWorkerMessageOperation(id, from, to, content, kind, replyTo,
 		receipt, created = *m, true
 		return nil
 	})
-	return snap, receipt, created, err
+	if err == unchangedMessage {
+		return replay, receipt, false, nil
+	}
+	if err != nil {
+		return Snapshot{}, WorkerMessage{}, false, err
+	}
+	return snap, receipt, created, nil
 }
 
 func (s *Store) WorkerMessageOperation(id, operationID string) (WorkerMessage, error) {

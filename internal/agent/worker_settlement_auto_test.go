@@ -138,3 +138,63 @@ func TestWorkerSettlementCheckpointDoesNotWriteActiveWorkers(t *testing.T) {
 		t.Fatalf("normal active checkpoint rewrote state: %d", writes)
 	}
 }
+
+func TestWorkerSettlementLocalTaskRecoveryAfterHeartbeatDelay(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, state := range []string{"active", "idle", "old_visit"} {
+			t.Run(backend+"/"+state, func(t *testing.T) {
+				a, store := treeCapacityAgent(t, backend, MockProvider{})
+				id := createTestRun(t, a)
+				if _, err := a.SetPlan(id, []PlanTask{{ID: "work", Goal: "one worker"}}); err != nil {
+					t.Fatal(err)
+				}
+				local, w := capacityFixtureChild(t, a, id, "work")
+				if _, err := a.SetPlan(w.RunID, []PlanTask{{ID: "local", Goal: "continue in the same worker"}}); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := local.ClaimTask(w.RunID, "local", w.ID, 30); err != nil {
+					t.Fatal(err)
+				}
+				if state != "idle" {
+					unlock, err := store.AcquireRunLock(w.RunID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer unlock()
+				}
+				parent, err := store.Update(id, func(s *Snapshot) error {
+					s.Plan.Tasks[0].LeaseUntil = time.Now().UTC().Add(-time.Minute)
+					if state == "old_visit" {
+						s.Workers[0].Visit++
+					}
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				before, err := store.Update(w.RunID, func(s *Snapshot) error {
+					s.Plan.Tasks[0].LeaseUntil = time.Now().UTC().Add(-time.Minute)
+					return nil
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				recovered, err := a.RecoverWorkers(w.RunID)
+				want := "uncertain"
+				if state == "active" {
+					want = "running"
+				}
+				if err != nil || recovered.Plan.Tasks[0].Status != want || recovered.Plan.Tasks[0].WorkerID != w.ID || recovered.Plan.Tasks[0].LocalWorkerVisit != w.Visit {
+					t.Fatalf("heartbeat delay changed current local execution ownership: %+v %v", recovered.Plan, err)
+				}
+				if valueHash(before.Actions) != valueHash(recovered.Actions) || len(before.Requests) != len(recovered.Requests) || len(before.Evidence) != len(recovered.Evidence) {
+					t.Fatal("local recovery replayed execution or fabricated evidence")
+				}
+				afterParent, err := store.Load(id)
+				if err != nil || valueHash(parent.Workers) != valueHash(afterParent.Workers) || valueHash(parent.Plan) != valueHash(afterParent.Plan) {
+					t.Fatalf("local recovery changed the parent visit: %+v %v", afterParent.Workers, err)
+				}
+			})
+		}
+	}
+}

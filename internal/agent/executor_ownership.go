@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"time"
@@ -12,6 +14,54 @@ type executorOwner struct {
 	TaskID      string `json:"task_id"`
 	WorkerID    string `json:"worker_id"`
 	Visit       uint64 `json:"visit"`
+}
+
+type executorLifecycle struct {
+	owner executorOwner
+	done  <-chan struct{}
+}
+
+// Only runChildOperation binds this proof while its caller owns the Run lock.
+func (a *Agent) bindExecutorLifecycle(ctx context.Context, parentID string, w AgentWorker) {
+	a.executorLifecycles = append(slices.Clone(a.executorLifecycles), executorLifecycle{
+		owner: executorOwner{w.RunID, parentID, w.TaskID, w.ID, w.Visit},
+		done:  ctx.Done(),
+	})
+}
+
+func (a *Agent) executorLifecycleOwnsLocked(owner executorOwner, child *Snapshot) (bool, error) {
+	if child.Run.Status != StatusRunning && child.Run.Status != StatusWaitingTool {
+		return false, nil
+	}
+	return a.executorLifecycleLockHeldLocked(owner)
+}
+
+func (a *Agent) executorLifecycleLockHeldLocked(owner executorOwner) (bool, error) {
+	for _, lifecycle := range a.executorLifecycles {
+		if lifecycle.owner != owner || lifecycle.done == nil {
+			continue
+		}
+		select {
+		case <-lifecycle.done:
+			return false, nil
+		default:
+		}
+		unlock, err := a.store.AcquireRunLock(owner.RunID)
+		if err == nil {
+			unlock()
+			return false, nil
+		}
+		if !errors.Is(err, ErrRunLockBusy) {
+			return false, fmt.Errorf("check executor lifecycle lock: %w", err)
+		}
+		select {
+		case <-lifecycle.done:
+			return false, nil
+		default:
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // Called only inside the Action's Store.Update, never around external I/O.
@@ -78,16 +128,25 @@ func (a *Agent) executorOwnershipLocked(s *Snapshot, claimControl bool) ([]execu
 		if child == s {
 			visit = a.workerVisit
 		}
-		_, active := localWorkerOwner(&parent, child, manifest.WorkerID, visit)
-		if !active {
-			task, err := planTask(&parent, child.Run.ParentTaskID)
-			if err != nil || !taskDone(*task) || task.WorkerID != manifest.WorkerID || task.ChildRunID != child.Run.ID || current.Visit != visit || !reportBusinessContinuing(parent.Run.ID, current, child) {
-				return nil, fmt.Errorf("executor worker visit or ownership changed for run %s", child.Run.ID)
-			}
-		}
 		parentTask, err := planTask(&parent, child.Run.ParentTaskID)
 		if err != nil {
 			return nil, err
+		}
+		_, active := localWorkerIdentity(&parent, child, manifest.WorkerID, visit)
+		if !active {
+			if !taskDone(*parentTask) || parentTask.WorkerID != manifest.WorkerID || parentTask.ChildRunID != child.Run.ID || current.Visit != visit || !reportBusinessContinuing(parent.Run.ID, current, child) {
+				return nil, fmt.Errorf("executor worker visit or ownership changed for run %s", child.Run.ID)
+			}
+		} else if !parentTask.LeaseUntil.After(time.Now()) {
+			owner := executorOwner{child.Run.ID, parent.Run.ID, child.Run.ParentTaskID, manifest.WorkerID, visit}
+			// A delayed heartbeat cannot revoke the exact live, locked visit.
+			owned, err := a.executorLifecycleOwnsLocked(owner, child)
+			if err != nil {
+				return nil, err
+			}
+			if !owned {
+				return nil, fmt.Errorf("executor worker lease expired for run %s (worker %s visit %d, lease_until %s); current active lifecycle and run lock are not proven", owner.RunID, owner.WorkerID, owner.Visit, parentTask.LeaseUntil.UTC().Format(time.RFC3339Nano))
+			}
 		}
 		if err := a.executorContinuationSourcesLocked(&parent, *parentTask, s.Run.ID); err != nil {
 			return nil, err
@@ -130,8 +189,8 @@ func (a *Agent) revalidateExecutorOwnershipLocked(s *Snapshot, action *Action, a
 	// A local fence cannot recall a sent request. Keep its raw receipt and
 	// record the ownership hold independently of process cleanup.
 	result.OutcomeUncertain = true
-	action.ExecutorOwnershipError = "executor ownership changed; in-flight external effects require verification: " + err.Error()
-	addEvent(s, "action_executor_changed", "Worker 执行代次已变化；保留外部观察与占用，待核对", map[string]any{
+	action.ExecutorOwnershipError = "executor ownership is unconfirmed; in-flight external effects require verification: " + err.Error()
+	addEvent(s, "action_executor_changed", "Worker 执行归属未确认；保留外部观察与占用，待核对", map[string]any{
 		"call_id": action.CallID, "request_id": action.RequestID, "owners": admitted, "error": err.Error(),
 	})
 }

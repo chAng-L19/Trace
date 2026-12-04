@@ -140,6 +140,7 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 	childAgent := *a
 	childAgent.workerRunID = w.RunID
 	childAgent.workerVisit = w.Visit
+	childAgent.bindExecutorLifecycle(ctx, id, w)
 	childAgent.workers = newWorkerLifecycle()
 	childAgent.mcpState = &mcpLifecycle{}
 	childAgent.mcpClients = nil
@@ -281,6 +282,10 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 	}
 	timer := time.NewTimer(time.Duration(seconds) * time.Second)
 	defer timer.Stop()
+	capacityBefore, err := a.runtimeWorkerCapacityContext(ctx, id)
+	if err != nil {
+		return Snapshot{}, err
+	}
 	changes, unsubscribe := a.store.SubscribeScheduling(id)
 	defer unsubscribe()
 	before, err := a.store.Observe(id)
@@ -296,6 +301,12 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 		parentChanges, stop = a.store.SubscribeScheduling(before.Run.ParentRunID)
 		defer stop()
 	}
+	var rootChanges <-chan struct{}
+	if capacityBefore.RootRunID != id && capacityBefore.RootRunID != before.Run.ParentRunID {
+		var stop func()
+		rootChanges, stop = a.store.SubscribeScheduling(capacityBefore.RootRunID)
+		defer stop()
+	}
 	// Notifications cover committed local changes; this bounded fallback keeps
 	// writes by another CLI process observable without token/lease wakeups.
 	ticker := time.NewTicker(2 * time.Second)
@@ -304,14 +315,17 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 	first := baseline == nil
 	if baseline != nil {
 		for _, w := range before.Workers {
-			initial[w.ID] = w.Status + ":" + w.CleanupStatus
+			initial[w.ID] = fmt.Sprintf("%s:%s:%d", w.Status, w.CleanupStatus, w.Visit)
 		}
 	}
-	frontierBefore := valueHash(before.Plan.Frontier)
+	planBefore := schedulingPlanFingerprint(before.Plan)
 	observationBefore := map[string]string{}
 	firstObservation := true
-	if baseline, ok := ctx.Value(workerObservationBaselineKey{}).(map[string]string); ok {
-		observationBefore, firstObservation = baseline, false
+	if baseline, ok := ctx.Value(workerObservationBaselineKey{}).(workerObservationBaseline); ok {
+		for workerID, fingerprint := range baseline.wakeups {
+			observationBefore[workerID] = fingerprint
+		}
+		firstObservation = false
 	}
 	load := func(why string) (Snapshot, error) {
 		if reason != nil {
@@ -329,13 +343,11 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 		}
 		active := false
 		changed := isStopped(snap.Run.Status)
-		if baseline != nil {
-			changed = changed || snap.Plan.Capacity != before.Plan.Capacity || valueHash(snap.Plan.Frontier) != frontierBefore
-		}
+		changed = changed || schedulingPlanFingerprint(snap.Plan) != planBefore
 		changed = changed || snap.Run.BudgetCheckpoint != nil && (before.Run.BudgetCheckpoint == nil || !snap.Run.BudgetCheckpoint.RequestedAt.Equal(before.Run.BudgetCheckpoint.RequestedAt))
 		for _, w := range snap.Workers {
 			active = active || w.Status == "running"
-			state := w.Status + ":" + w.CleanupStatus
+			state := fmt.Sprintf("%s:%s:%d", w.Status, w.CleanupStatus, w.Visit)
 			if first {
 				initial[w.ID] = state
 			} else if initial[w.ID] != state {
@@ -348,12 +360,20 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 		if err != nil {
 			return Snapshot{}, err
 		}
+		seen := make(map[string]bool, len(observations))
 		for _, row := range observations {
-			fingerprint := workerObservationFingerprint(row)
+			seen[row.WorkerID] = true
+			fingerprint := workerObservationWakeFingerprint(row)
 			if previous, ok := observationBefore[row.WorkerID]; !firstObservation && (!ok || previous != fingerprint) {
 				observationsChanged = true
 			}
 			observationBefore[row.WorkerID] = fingerprint
+		}
+		for workerID := range observationBefore {
+			if !seen[workerID] {
+				observationsChanged = true
+				delete(observationBefore, workerID)
+			}
 		}
 		firstObservation = false
 		changed = changed || observationsChanged
@@ -378,6 +398,13 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 					changed = changed || (m.To == w.ID && workerMessageWakes(m))
 				}
 			}
+		}
+		if !changed {
+			capacity, ready, err := a.tryWorkerWaitCapacity(ctx, id)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			changed = ready && (capacity.RootRunID != capacityBefore.RootRunID || capacity.Capacity != capacityBefore.Capacity || capacity.Active != capacityBefore.Active)
 		}
 		if baseline != nil {
 			if snap.Run.Status != StatusRunning {
@@ -417,7 +444,7 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 			}
 		}
 		switch {
-		case isStopped(snap.Run.Status):
+		case isStopped(snap.Run.Status) || snap.Run.Status == StatusFailed || snap.Run.Status == StatusCompleted:
 			return load("control_changed")
 		case !active:
 			return load("idle")
@@ -435,6 +462,7 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 		case <-ticker.C:
 		case <-changes:
 		case <-parentChanges:
+		case <-rootChanges:
 		}
 	}
 }
@@ -679,7 +707,7 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 			if !taskAwaitingWorkerSettlement(s, *t) {
 				continue
 			}
-			if active, err := a.localTaskActiveLocked(s, *t); err != nil {
+			if active, err := a.localTaskActiveLocked(s, *t, len(visiting) > 1); err != nil {
 				return err
 			} else if active {
 				continue // The same live executor renews its parent lease.
@@ -724,4 +752,14 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 		a.recordWorkerSettlementError(id, w, err)
 	}
 	return snap, err
+}
+
+// Heartbeats and reasoning cursors do not change the dispatch contract.
+func schedulingPlanFingerprint(plan PlanState) string {
+	plan.ReasonedThrough = 0
+	plan.Tasks = append([]PlanTask(nil), plan.Tasks...)
+	for i := range plan.Tasks {
+		plan.Tasks[i].LeaseUntil = time.Time{}
+	}
+	return valueHash(plan)
 }

@@ -9,7 +9,7 @@ import (
 
 func TestTaskWindowAdmissionBoundaryAndUnknown(t *testing.T) {
 	for _, estimate := range []int64{0, 79, 80, 81} {
-		a, store := newTestAgent(t, MockProvider{})
+		a, _ := newTestAgent(t, MockProvider{})
 		id := createTestRun(t, a)
 		if _, err := a.SetRunBudget(id, Budget{MaxSeconds: 100, CheckpointSeconds: 20}); err != nil {
 			t.Fatal(err)
@@ -17,19 +17,8 @@ func TestTaskWindowAdmissionBoundaryAndUnknown(t *testing.T) {
 		if _, err := a.SetPlan(id, []PlanTask{{ID: "work", Goal: "observable stage", EstimatedSeconds: estimate}}); err != nil {
 			t.Fatal(err)
 		}
-		before, _ := store.Load(id)
-		_, err := a.ClaimTask(id, "work", "w", 30)
-		var window *TaskWindowError
-		if estimate > 80 {
-			if !errors.As(err, &window) || window.AvailableMillis != 80000 {
-				t.Fatalf("estimate %d: %v", estimate, err)
-			}
-			after, _ := store.Load(id)
-			if valueHash(before) != valueHash(after) {
-				t.Fatal("rejected admission mutated plan, events or budget")
-			}
-		} else if err != nil {
-			t.Fatalf("estimate %d: %v", estimate, err)
+		if _, err := a.ClaimTask(id, "work", "w", 30); err != nil {
+			t.Fatalf("estimate %d became a dispatch gate: %v", estimate, err)
 		}
 	}
 }
@@ -50,9 +39,12 @@ func TestTaskWindowChecksTightestAncestorAndBranchBoundary(t *testing.T) {
 	if _, err := a.SetPlan(child, []PlanTask{{ID: "work", Goal: "stage", EstimatedSeconds: 81}}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := store.Update(root, func(s *Snapshot) error { s.Run.ElapsedMillis = 81000; return nil }); err != nil {
+		t.Fatal(err)
+	}
 	_, err := a.ClaimTask(child, "work", "nested", 30)
-	var window *TaskWindowError
-	if !errors.As(err, &window) || window.BudgetRunID != root {
+	var window *CheckpointWindowError
+	if !errors.As(err, &window) || window.RunID != root {
 		t.Fatalf("ancestor deadline bypassed: %v", err)
 	}
 	if _, err := store.Update(child, func(s *Snapshot) error { s.Run.ParentTaskID = ""; return nil }); err != nil {
@@ -63,7 +55,7 @@ func TestTaskWindowChecksTightestAncestorAndBranchBoundary(t *testing.T) {
 	}
 }
 
-func TestTaskWindowFrontierSkipsLongTaskAndKeepsPriority(t *testing.T) {
+func TestTaskWindowFrontierKeepsPriorityRegardlessOfEstimate(t *testing.T) {
 	for _, restored := range []bool{false, true} {
 		a, store := newTestAgent(t, MockProvider{})
 		id := createTestRun(t, a)
@@ -94,7 +86,7 @@ func TestTaskWindowFrontierSkipsLongTaskAndKeepsPriority(t *testing.T) {
 			}
 		}
 		workers, err := a.DispatchFrontier(context.Background(), id)
-		if err != nil || len(workers) != 1 || workers[0].TaskID != "valuable" {
+		if err != nil || len(workers) != 1 || workers[0].TaskID != "long" {
 			t.Fatalf("priority/window selection: %+v %v", workers, err)
 		}
 		if _, err := a.WaitWorkers(context.Background(), id, 5); err != nil {
@@ -105,8 +97,8 @@ func TestTaskWindowFrontierSkipsLongTaskAndKeepsPriority(t *testing.T) {
 			t.Fatal(err)
 		}
 		long, _ := planTask(&s, "long")
-		if long.Status != "pending" || long.Started || long.WorkerID != "" {
-			t.Fatalf("skipped long task mutated: %+v", long)
+		if !long.Started || long.WorkerID == "" {
+			t.Fatalf("highest priority task was not dispatched: %+v", long)
 		}
 	}
 }
@@ -135,7 +127,7 @@ func TestTaskWindowRegistrationRechecksRemainingBudget(t *testing.T) {
 		if err != nil {
 			panic(err)
 		}
-		s.Run.ElapsedMillis = 30000
+		s.Run.ElapsedMillis = 81000
 		if err := store.saveLocked(s); err != nil {
 			panic(err)
 		}
@@ -145,7 +137,7 @@ func TestTaskWindowRegistrationRechecksRemainingBudget(t *testing.T) {
 	store.mu.Lock()
 	store.beforePersist = nil
 	store.mu.Unlock()
-	var window *TaskWindowError
+	var window *CheckpointWindowError
 	if childID == "" || !errors.As(err, &window) {
 		t.Fatalf("registration admitted insufficient window: %v", err)
 	}
