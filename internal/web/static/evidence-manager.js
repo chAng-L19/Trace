@@ -28,8 +28,14 @@ export function catalogDetail(entry){
   const source='<details class="request-details section-gap"><summary>来源会话 · '+esc(entry.run_goal.slice(0,60))+(entry.run_deleted?' · 会话已隐藏，证据保留':'')+'</summary><p>'+esc(entry.run_goal)+'</p><div class="buttons">'+(entry.run_deleted?'':btn('catalog-open-run','打开来源会话','data-id="'+esc(entry.run_id)+'"'))+'</div></details><div class="buttons section-gap">'+btn('catalog-delete','删除此证据','data-run="'+esc(entry.run_id)+'" data-id="'+esc(entry.evidence.id)+'"')+'</div>';
   return back+evidenceDetail(entry.evidence,context(entry))+source;
 }
+globalThis.document?.addEventListener('change',({target})=>{
+  if(target.id!=='run-delete-mode'||target.form?.id!=='run-delete-form')return;
+  const files=target.form.querySelector('#run-delete-files');
+  files.disabled=target.value!=='permanent';
+  if(files.disabled)files.checked=false;
+});
 export function runDeleteForm(run,count){
-  return `<form id="run-delete-form" data-run="${esc(run.id)}" class="field-stack"><p class="delete-target">${esc(run.goal)}</p><label>处理方式<select id="run-delete-mode"><option value="permanent">永久删除会话及其 Worker 子运行</option>${run.deleted?'':'<option value="hide">仅隐藏，保留全部历史和证据</option>'}</select></label><p class="note">永久删除会清除对话、思考、请求响应、事件、证据链和子运行记录，并清理未共享的执行产物，操作后不可恢复。其他任务仍引用这些记录时会列出来源并停止删除。共享上传文件、工作目录和外部备份保留。仅隐藏不清除数据。</p><div class="buttons">${btn('dialog-cancel','取消')}<button type="submit" class="danger">确认所选操作</button></div></form>`;
+  return `<form id="run-delete-form" data-run="${esc(run.id)}" class="field-stack"><p class="delete-target">${esc(run.goal)}</p><label>处理方式<select id="run-delete-mode"><option value="permanent">永久删除会话及其 Worker 子运行</option>${run.deleted?'':'<option value="hide">仅隐藏，保留全部历史和证据</option>'}</select></label><label class="checkbox-label"><input id="run-delete-files" type="checkbox"> 清除该任务生成的文件（仅永久删除时生效，包含 Worker 的独占工作目录）</label><p class="note">永久删除会清除对话、思考、请求响应、事件、证据链和子运行记录，并清理未共享的执行产物，操作后不可恢复。其他任务仍引用这些记录时会列出来源并停止删除。默认保留独占工作目录。共享上传、原始输入、旧公共目录和目录外文件均保留。仅隐藏不清除数据。</p><div class="buttons">${btn('dialog-cancel','取消')}<button type="submit" class="danger">确认所选操作</button></div></form>`;
 }
 export function evidenceDeleteForm(entries){
   return `<form id="catalog-delete-form" class="field-stack" data-keys="${esc(JSON.stringify(entries.map(evidenceKey)))}"><p>删除所选 ${entries.length} 条证据？</p><p class="note">删除证据原始记录及独占产物；共享产物和历史叙述保留。有关联引用或仍在运行的记录会保留并显示原因。</p><ul class="delete-target">${entries.slice(0,8).map(entry=>`<li>${esc(entry.evidence.id)} · ${esc(entry.run_goal.slice(0,100))}</li>`).join('')}${entries.length>8?`<li>另 ${entries.length-8} 条</li>`:''}</ul><div class="buttons">${btn('dialog-cancel','取消')}<button type="submit" class="danger" ${entries.length?'':'disabled'}>确认删除证据</button></div></form>`;

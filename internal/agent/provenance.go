@@ -31,12 +31,17 @@ func (store *Store) verifySourceLocked(id string, visiting map[string]bool, mode
 	if err != nil {
 		return Snapshot{}, err
 	}
+	return store.verifyLoadedSourceLocked(snap, visiting, mode)
+}
+
+// The caller owns the Store fence and has marked the current source as visiting.
+func (store *Store) verifyLoadedSourceLocked(snap Snapshot, visiting map[string]bool, mode sourceReadMode) (Snapshot, error) {
 	if store.verifyDerivedLocked(&snap, visiting, mode) && mode == commitSourceChanges {
 		snap.Run.UpdatedAt = time.Now().UTC()
-		if err = store.archiveReportVersions(&snap, false); err != nil {
+		if err := store.archiveReportVersions(&snap, false); err != nil {
 			return Snapshot{}, err
 		}
-		if err = store.savePreparedLocked(snap); err != nil {
+		if err := store.savePreparedLocked(snap); err != nil {
 			return Snapshot{}, err
 		}
 	}

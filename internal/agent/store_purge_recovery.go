@@ -1,11 +1,12 @@
 package agent
 
 import (
-	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -42,49 +43,58 @@ func (s *Store) recoverRunPurgesLocked() error {
 			continue
 		}
 		stage := filepath.Join(s.root, entry.Name())
-		marker, err := os.ReadFile(filepath.Join(stage, "committed"))
-		committed := err == nil && string(marker) == "committed\n"
-		if s.sqlite {
-			var e error
-			committed, e = s.sqlitePurgeCommitted(stage)
-			if e != nil {
-				return e
-			}
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := checkWorkdirDirectory(stage); err != nil {
 			return err
-		}
-		if err == nil && !committed {
-			return fmt.Errorf("invalid deletion commit marker: %s", stage)
 		}
 		files, err := os.ReadDir(stage)
 		if err != nil {
 			return err
 		}
-		// Validate all entries before changing an interrupted stage.
+		// Validate the complete namespace, including the marker's type, before
+		// reading it or changing any entry. Names never encode arbitrary paths.
 		for _, file := range files {
-			name := file.Name()
-			if file.Type()&os.ModeType != 0 {
-				return fmt.Errorf("unexpected staged file: %s", filepath.Join(stage, name))
-			}
-			if name == "committed" || strings.HasPrefix(name, ".commit-") {
-				continue
-			}
-			value := strings.TrimPrefix(name, "cas-")
-			if value == name {
-				value = strings.TrimSuffix(strings.TrimSuffix(strings.TrimPrefix(name, "run-"), ".json"), ".display")
-			}
-			decoded, e := hex.DecodeString(value)
-			if e != nil || !((strings.HasPrefix(name, "cas-") && len(decoded) == 32) || (strings.HasPrefix(name, "run-") && (strings.HasSuffix(name, ".json") || strings.HasSuffix(name, ".display")) && len(decoded) == 16)) {
-				return fmt.Errorf("unexpected deletion staging entry: %s", filepath.Join(stage, name))
+			if !validPurgeEntry(file) {
+				return fmt.Errorf("unexpected deletion staging entry: %s", filepath.Join(stage, file.Name()))
 			}
 		}
+		committed := false
+		if s.sqlite {
+			committed, err = s.sqlitePurgeCommitted(stage)
+			if err != nil {
+				return err
+			}
+		} else {
+			marker, e := os.ReadFile(filepath.Join(stage, "committed"))
+			switch {
+			case errors.Is(e, os.ErrNotExist):
+			case e != nil:
+				return e
+			case string(marker) == "committed\n":
+				committed = true
+			default:
+				return fmt.Errorf("invalid deletion commit marker: %s", stage)
+			}
+		}
+		pending := false
 		for _, file := range files {
 			name := file.Name()
 			if name == "committed" {
 				continue
 			}
 			path := filepath.Join(stage, name)
+			if file.IsDir() {
+				if !committed {
+					if err = restoreWorkdir(path, filepath.Join(s.root, name)); err != nil {
+						return err
+					}
+				} else if err = walkStagedWorkdir(stage, name, true); err != nil {
+					// A committed closure stays gone. Keep its marker for retry;
+					// do not make unrelated runs unreadable because a mount is busy.
+					slog.Warn("run deletion committed; workdir cleanup pending", "path", path, "error", err)
+					pending = true
+				}
+				continue
+			}
 			if committed || strings.HasPrefix(name, ".commit-") {
 				if err = os.Remove(path); err != nil {
 					return err
@@ -99,26 +109,108 @@ func (s *Store) recoverRunPurgesLocked() error {
 				return err
 			}
 		}
-		if committed && !s.sqlite {
-			if err = os.Remove(filepath.Join(stage, "committed")); err != nil {
-				return err
-			}
+		if pending {
+			continue
 		}
-		if err = os.Remove(stage); err != nil {
+		if err = s.finishRunPurgeStage(stage, committed); err != nil {
 			return err
-		}
-		if s.sqlite {
-			if err = syncStoreDirectory(s.root); err != nil {
-				return err
-			}
-			if _, e := os.Stat(filepath.Join(s.root, "artifacts")); e == nil {
-				if err = syncStoreDirectory(filepath.Join(s.root, "artifacts")); err != nil {
-					return err
-				}
-			} else if !os.IsNotExist(e) {
-				return e
-			}
 		}
 	}
 	return nil
+}
+
+// Names are released only after stage removal is durable. A surviving old
+// SQLite receipt excludes a newly allocated name before the first file move.
+func (s *Store) newRunPurgeStage() (string, error) {
+	for attempts := 0; attempts < 16; attempts++ {
+		stage, err := os.MkdirTemp(s.root, ".run-delete-")
+		if err != nil {
+			return "", err
+		}
+		ok, err := s.admitRunPurgeStage(stage)
+		if err != nil {
+			return "", err
+		}
+		if ok {
+			return stage, nil
+		}
+	}
+	return "", fmt.Errorf("could not allocate an unused purge stage")
+}
+
+func (s *Store) admitRunPurgeStage(stage string) (bool, error) {
+	if !s.sqlite {
+		return true, nil
+	}
+	committed, err := s.sqlitePurgeCommitted(stage)
+	if err != nil {
+		return false, errors.Join(err, os.Remove(stage))
+	}
+	if !committed {
+		return true, nil
+	}
+	// The new directory is still empty. Never move new data into a name whose
+	// authority belongs to an earlier transaction.
+	return false, s.finishRunPurgeStage(stage, false)
+}
+
+func (s *Store) finishRunPurgeStage(stage string, committed bool) error {
+	if runtime.GOOS == "linux" {
+		if err := syncStoreDirectory(stage); err != nil {
+			return err
+		}
+	}
+	if s.sqlite || runtime.GOOS == "linux" {
+		artifacts := filepath.Join(s.root, "artifacts")
+		if _, err := os.Stat(artifacts); err == nil {
+			if err = syncStoreDirectory(artifacts); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	if committed && !s.sqlite {
+		if err := os.Remove(filepath.Join(stage, "committed")); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(stage); err != nil {
+		return err
+	}
+	if s.sqlite || runtime.GOOS == "linux" {
+		if err := syncStoreDirectory(s.root); err != nil {
+			return err
+		}
+	}
+	if s.sqlite {
+		db, err := s.sqliteDB()
+		if err != nil {
+			return err
+		}
+		if _, err = db.Exec("DELETE FROM purge_commits WHERE stage=?", filepath.Base(stage)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validPurgeEntry(file os.DirEntry) bool {
+	name := file.Name()
+	if file.IsDir() {
+		return strings.HasPrefix(name, workdirPrefix) && validPurgeHex(strings.TrimPrefix(name, workdirPrefix), 16)
+	}
+	if !file.Type().IsRegular() {
+		return false
+	}
+	switch {
+	case name == "committed", strings.HasPrefix(name, ".commit-"):
+		return true
+	case strings.HasPrefix(name, "cas-"):
+		return validPurgeHex(name[len("cas-"):], 32)
+	case strings.HasPrefix(name, "run-"):
+		ext := filepath.Ext(name)
+		return (ext == ".json" || ext == ".display") && validPurgeHex(strings.TrimSuffix(name[len("run-"):], ext), 16)
+	}
+	return false
 }

@@ -15,31 +15,33 @@ import (
 )
 
 type Agent struct {
-	searchSources             *searchSourceRuntime
-	modelProviders            map[string]*OpenAIProvider
-	roleModels                RoleModels
-	costConfig                CostConfig
-	store                     *Store
-	provider                  Provider
-	prompt                    string
-	newRunPromptPath          string
-	workerPrompt              string
-	reconPrompt               string
-	promptID                  string
-	budget                    BudgetOverride
-	treeBudget                *TreeBudget
-	requireVerifiedCompletion bool
-	successContains           string
-	registry                  *ToolRegistry
-	mcpClients                []*mcp.Client
-	contextConfig             ContextConfig
-	contextOverride           bool
-	skills                    []Skill
-	workers                   *workerLifecycle
-	mcpState                  *mcpLifecycle
-	workerRunID               string // Run whose worker lifecycle this Agent currently owns.
-	workerVisit               uint64 // Current durable child visit; local task ownership cannot cross visits.
-	executorLifecycles        []executorLifecycle
+	searchSources              *searchSourceRuntime
+	modelProviders             map[string]*OpenAIProvider
+	roleModels                 RoleModels
+	costConfig                 CostConfig
+	store                      *Store
+	provider                   Provider
+	prompt                     string
+	newRunPromptPath           string
+	workerPrompt               string
+	reconPrompt                string
+	promptID                   string
+	budget                     BudgetOverride
+	treeBudget                 *TreeBudget
+	requireVerifiedCompletion  bool
+	successContains            string
+	registry                   *ToolRegistry
+	mcpClients                 []*mcp.Client
+	contextConfig              ContextConfig
+	contextOverride            bool
+	skills                     []Skill
+	workers                    *workerLifecycle
+	mcpState                   *mcpLifecycle
+	workerRunID                string // Run whose worker lifecycle this Agent currently owns.
+	workerVisit                uint64 // Current durable child visit; local task ownership cannot cross visits.
+	executorLifecycles         []executorLifecycle
+	beforeDispatchClaim        func(context.Context, string) // Tests interleave final claim qualification.
+	beforeDispatchRegistration func(context.Context, string) // Tests interleave registration before the Store fence.
 }
 
 func New(store *Store, provider Provider, promptPath string) (*Agent, error) {

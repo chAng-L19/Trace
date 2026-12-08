@@ -212,7 +212,7 @@ func TestOptimisticTelemetryRenameFailurePublishesNothing(t *testing.T) {
 			unlock()
 			t.Fatal("beforePersist outside cross-process lock")
 		}
-		paths, err := filepath.Glob(filepath.Join(store.root, ".trace-*.tmp"))
+		paths, err := filepath.Glob(filepath.Join(store.root, ".trace-[0-9]*.tmp"))
 		if err != nil || len(paths) != 1 {
 			t.Fatalf("candidate not staged before lock: %v %v", paths, err)
 		}
@@ -452,4 +452,33 @@ func TestOptimisticTelemetryConcurrentStoresKeepEveryEvent(t *testing.T) {
 		seen[event.Summary] = true
 	}
 	assertOptimisticTempsClean(t, store)
+}
+
+func TestOptimisticTelemetryPreparesIndexBeforeCommit(t *testing.T) {
+	store, id := optimisticFixture(t)
+	// Force a cold rebuild rather than the cheap span adjustment.
+	if err := os.Remove(filepath.Join(store.root, id+".display")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	checked := false
+	store.beforePersist = func(got string) {
+		if got != id {
+			t.Fatalf("unexpected run %s", got)
+		}
+		paths, err := filepath.Glob(filepath.Join(store.root, ".trace-display-*.tmp"))
+		if err != nil || len(paths) != 1 {
+			t.Fatalf("display index was not prepared before commit: %v %v", paths, err)
+		}
+		checked = true
+	}
+	if err := store.AppendEvents(id, []Event{{Type: "model_stream", Summary: "kept"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !checked {
+		t.Fatal("commit hook did not run")
+	}
+	paths, err := filepath.Glob(filepath.Join(store.root, ".trace-display-*.tmp"))
+	if err != nil || len(paths) != 0 {
+		t.Fatalf("auxiliary staging leaked: %v %v", paths, err)
+	}
 }

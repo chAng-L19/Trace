@@ -12,6 +12,8 @@ export const empty=(title,text='')=>`<div class="empty"><strong>${esc(title)}</s
 export const field=(id,label,value='',required=false)=>`<label>${esc(label)}<input id="${id}" value="${esc(value)}" ${required?'required':''}></label>`;
 export const btn=(action,label,attrs='')=>`<button type="button" class="small" data-action="${action}" ${attrs}>${label}</button>`;
 export const evidenceLinks=(ids=[])=>ids.map(id=>btn('evidence-detail',esc(short(id)),`data-id="${esc(id)}"`)).join(' ');
+// The activity projection retains every running direct worker, unlike settled history.
+export const directRunningWorkers=snap=>(snap.workers||[]).filter(w=>w.status==='running').length;
 // Mirror planner.go occupiedWorkerSlots only when authoritative totals are absent.
 export const occupiedWorkerCount=snap=>{
   if(Number.isInteger(snap.totals?.workers_occupying))return snap.totals.workers_occupying;

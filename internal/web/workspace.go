@@ -307,7 +307,37 @@ func (s *Server) messageHistory(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) getWorkspaceAction(w http.ResponseWriter, r *http.Request) {
-	snap, err := s.store.Load(r.PathValue("id"))
+	id := r.PathValue("id")
+	request, call := r.URL.Query().Get("request"), r.PathValue("call")
+	eventBound := r.URL.Query().Has("event")
+	recorded := r.URL.Query().Get("recorded") == "true"
+	q := r.URL.Query()
+	parent, task := q.Get("parent_run_id"), q.Get("parent_task_id")
+	derived := q.Has("parent_run_id") || q.Has("parent_task_id")
+	if derived && (parent == "" || task == "") {
+		writeError(w, 400, errors.New("derived Action requires both parent Run and task identity"))
+		return
+	}
+	if (recorded || derived) && !eventBound && request == "" {
+		writeError(w, 400, errors.New("recorded Action requires a request or an event locator"))
+		return
+	}
+	sequence := 0
+	if eventBound {
+		var err error
+		sequence, err = strconv.Atoi(r.URL.Query().Get("event"))
+		if err != nil || sequence < 1 {
+			writeError(w, 400, errors.New("invalid event sequence"))
+			return
+		}
+	}
+	var snap agent.Snapshot
+	var err error
+	if recorded || eventBound || derived {
+		snap, err = s.store.RecordedSnapshot(r.Context(), id, sequence)
+	} else {
+		snap, err = s.store.Load(id)
+	}
 	if err != nil {
 		respond(w, nil, err)
 		return
@@ -316,7 +346,18 @@ func (s *Server) getWorkspaceAction(w http.ResponseWriter, r *http.Request) {
 		respond(w, nil, os.ErrNotExist)
 		return
 	}
-	request, call := r.URL.Query().Get("request"), r.PathValue("call")
+	if derived && (snap.Run.ParentRunID != parent || snap.Run.ParentTaskID != task) {
+		writeError(w, 409, errors.New("derived Action source does not match parent Run and task identity"))
+		return
+	}
+	if eventBound {
+		owner := eventActionRequest(snap, sequence, call)
+		if owner == "" || request != "" && request != owner {
+			respond(w, nil, os.ErrNotExist)
+			return
+		}
+		request = owner
+	}
 	var found *agent.Action
 	for i := range snap.Actions {
 		a := &snap.Actions[i]
@@ -329,7 +370,7 @@ func (s *Server) getWorkspaceAction(w http.ResponseWriter, r *http.Request) {
 		}
 		found = a
 	}
-	if found == nil {
+	if found == nil && !eventBound && !recorded && !derived {
 		requests := map[string]agent.ModelRequest{}
 		used := map[string]bool{}
 		for _, record := range snap.Requests {
@@ -386,6 +427,42 @@ func (s *Server) getWorkspaceAction(w http.ResponseWriter, r *http.Request) {
 	respond(w, found, nil)
 }
 
+// Historical tool_result events often omit request_id. Bind through the
+// evidence recorded at that exact sequence, never the latest matching call.
+func eventActionRequest(snap agent.Snapshot, sequence int, call string) string {
+	for _, event := range snap.Events {
+		if event.Sequence != sequence {
+			continue
+		}
+		var source struct {
+			CallID     string `json:"call_id"`
+			RequestID  string `json:"request_id"`
+			EvidenceID string `json:"evidence_id"`
+		}
+		raw, err := json.Marshal(event.Data)
+		if err != nil || json.Unmarshal(raw, &source) != nil || source.CallID != call || call == "" {
+			return ""
+		}
+		if event.Type == "action_started" {
+			return source.RequestID
+		}
+		if event.Type != "tool_result" || source.EvidenceID == "" {
+			return ""
+		}
+		var owner string
+		for _, e := range snap.Evidence {
+			if e.ID == source.EvidenceID && e.SourceEventSequence == sequence && e.CallID == call {
+				if owner != "" || e.RequestID == "" || source.RequestID != "" && source.RequestID != e.RequestID {
+					return ""
+				}
+				owner = e.RequestID
+			}
+		}
+		return owner
+	}
+	return ""
+}
+
 func (s *Server) getModelRequest(w http.ResponseWriter, r *http.Request) {
 	snap, err := s.store.Load(r.PathValue("id"))
 	if err != nil {
@@ -418,15 +495,43 @@ func (s *Server) eventHistory(w http.ResponseWriter, r *http.Request) {
 			*dest = n
 		}
 	}
-	if limit > 500 {
-		limit = 500
-	}
-	_, raw, err := s.store.EventBatch(r.PathValue("id"), 0)
-	if err != nil {
-		respond(w, nil, err)
+	if r.URL.Query().Get("view") == "timeline" {
+		s.timelineHistory(w, r, min(limit, 25))
 		return
 	}
-	defer s.store.ReleaseEventView(r.PathValue("id"))
+	limit = min(limit, 500)
+	id := r.PathValue("id")
+	var raw []json.RawMessage
+	var err error
+	if r.URL.Query().Has("event") {
+		sequence, parseErr := strconv.Atoi(r.URL.Query().Get("event"))
+		if parseErr != nil || sequence < 1 || r.URL.Query().Has("before") {
+			writeError(w, 400, errors.New("selected event requires a positive sequence and no before cursor"))
+			return
+		}
+		snap, readErr := s.store.RecordedSnapshot(r.Context(), id, sequence)
+		if readErr != nil {
+			respond(w, nil, readErr)
+			return
+		}
+		if snap.Run.Deleted || len(snap.Events) != 1 || snap.Events[0].Sequence != sequence || sequence > snap.Run.EventSeq {
+			respond(w, nil, os.ErrNotExist)
+			return
+		}
+		frame, encodeErr := json.Marshal(snap.Events[0])
+		if encodeErr != nil {
+			respond(w, nil, encodeErr)
+			return
+		}
+		raw = []json.RawMessage{frame}
+	} else {
+		defer s.store.ReleaseEventView(id)
+		_, raw, err = s.store.EventBatch(id, 0)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+	}
 	typ := r.URL.Query().Get("type")
 	query := strings.ToLower(r.URL.Query().Get("query"))
 	summary := r.URL.Query().Get("summary") == "true"
@@ -456,4 +561,75 @@ func (s *Server) eventHistory(w http.ResponseWriter, r *http.Request) {
 		next = event.Sequence
 	}
 	respond(w, map[string]any{"events": events, "next_before": next, "has_more": hasMore}, nil)
+}
+
+func (s *Server) timelineHistory(w http.ResponseWriter, r *http.Request, limit int) {
+	q := r.URL.Query()
+	if q.Has("before") {
+		writeError(w, 400, errors.New("timeline is a recent window; page the source run for older events"))
+		return
+	}
+	parent, task := q.Get("parent_run_id"), q.Get("parent_task_id")
+	derived := q.Has("parent_run_id") || q.Has("parent_task_id")
+	if derived && (parent == "" || task == "") {
+		writeError(w, 400, errors.New("Worker timeline requires both parent Run and task identity"))
+		return
+	}
+	const window = 500
+	run, raw, err := s.store.TimelineEvents(r.Context(), r.PathValue("id"), window)
+	if err != nil {
+		respond(w, nil, err)
+		return
+	}
+	if derived && (run.ParentRunID != parent || run.ParentTaskID != task) {
+		writeError(w, 409, errors.New("Worker timeline source does not match parent Run and task identity"))
+		return
+	}
+	after := max(0, run.EventSeq-window)
+	typ, query := q.Get("type"), strings.ToLower(q.Get("query"))
+	events := []agent.Event{}
+	hasMore := false
+	for i := len(raw) - 1; i >= 0; i-- {
+		if err := r.Context().Err(); err != nil {
+			respond(w, nil, err)
+			return
+		}
+		event := raw[i]
+		if event.Sequence <= after || event.Sequence > run.EventSeq || typ != "" && event.Type != typ {
+			continue
+		}
+		if event.Type == "model_stream" || event.Type == "tool_output" || event.Type == "task_claimed" {
+			continue
+		}
+		if query != "" {
+			encoded, err := json.Marshal(event)
+			if err != nil {
+				respond(w, nil, err)
+				return
+			}
+			if !strings.Contains(strings.ToLower(string(encoded)), query) {
+				continue
+			}
+		}
+		if len(events) == limit {
+			hasMore = true
+			break
+		}
+		source, _ := event.Data.(map[string]any)
+		keys := map[string]any{}
+		for _, key := range []string{"call_id", "request_id", "evidence_id", "visit", "worker_id", "task_id", "run_id", "run_status", "result_status", "cleanup_status"} {
+			switch v := source[key].(type) {
+			case string:
+				keys[key] = v
+			case float64:
+				if key == "visit" {
+					keys[key] = v
+				}
+			}
+		}
+		event.Data = keys
+		event.Summary = textutil.TruncateUTF8(event.Summary, 512)
+		events = append(events, event)
+	}
+	respond(w, map[string]any{"run_id": run.ID, "parent_run_id": run.ParentRunID, "parent_task_id": run.ParentTaskID, "events": events, "after": after, "through": run.EventSeq, "has_more": hasMore || after > 0}, nil)
 }

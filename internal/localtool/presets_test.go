@@ -618,3 +618,64 @@ func TestPresetFormattedJSONInput(t *testing.T) {
 		t.Fatalf("formatted JSON request: %+v %v", result, err)
 	}
 }
+
+func TestPythonPresetKeepsInstalledImportsAndDataCWD(t *testing.T) {
+	python, _, _, detail := discoverPython(context.Background())
+	if python == "" {
+		t.Fatal("Python runtime required for entrypoint regression: " + detail)
+	}
+	install := t.TempDir()
+	if err := os.Mkdir(filepath.Join(install, "deps"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, source := range map[string]string{
+		"installed_dependency.py": "VALUE='installed'\n",
+		"droidasc.py":             "import installed_dependency, json, pathlib\npathlib.Path('same-output').write_text(installed_dependency.VALUE)\nprint(json.dumps({'loaded':installed_dependency.VALUE,'cwd':str(pathlib.Path.cwd())}))\n",
+	} {
+		if err := os.WriteFile(filepath.Join(install, "deps", name), []byte(source), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, module := range []bool{false, true} {
+		t.Run(fmt.Sprint(module), func(t *testing.T) {
+			m := Manifest{Name: "strings", Command: python, InstallDir: install, Args: []string{"-c", helperSource, "strings"}, Mode: ModeStdio, Env: map[string]string{"PYTHONPATH": "deps", "PYTHONIOENCODING": "utf-8"}}
+			if module {
+				m.Name = "droidasc"
+				m.Args = []string{"-m", "droidasc"}
+				m.Mode = ModeArgv
+			}
+			prepared, err := m.Prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, label := range []string{"A", "B"} {
+				dir := t.TempDir()
+				for _, name := range []string{"droidasc.py", "installed_dependency.py", "json.py", "sitecustomize.py", "pathlib.py"} {
+					if err = os.WriteFile(filepath.Join(dir, name), []byte("raise RuntimeError('run module loaded')\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err = os.WriteFile(filepath.Join(dir, "same-input"), []byte("fixture-"+label), 0600); err != nil {
+					t.Fatal(err)
+				}
+				request, err := prepared.Request(label, "test", json.RawMessage(`{"path":"same-input"}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				request.Dir = dir
+				result, err := worker.Run(context.Background(), request)
+				if err != nil || result.ExitCode == nil || *result.ExitCode != 0 {
+					t.Fatalf("module=%t: %+v %v", module, result, err)
+				}
+				if module {
+					got, err := os.ReadFile(filepath.Join(dir, "same-output"))
+					if err != nil || string(got) != "installed" {
+						t.Fatal(string(got), err)
+					}
+				} else if !strings.Contains(result.Stdout, "fixture-"+label) {
+					t.Fatalf("relative data read drifted: %s", result.Stdout)
+				}
+			}
+		})
+	}
+}

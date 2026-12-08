@@ -33,7 +33,7 @@ func TestRuntimeAuditProviderRecoveryKeepsReportVisit(t *testing.T) {
 				var response ModelResponse
 				var failure error = &ProviderHTTPError{StatusCode: 400, Body: "context_length_exceeded"}
 				if kind == "length" {
-					response = ModelResponse{StopReason: "length", ToolCalls: []ToolCall{{ID: "truncated", Name: "write", Arguments: "{"}}}
+					response = ModelResponse{StopReason: "length", Usage: &TokenUsage{OutputTokens: int64Pointer(1)}, ToolCalls: []ToolCall{{ID: "truncated", Name: "write", Arguments: "{"}}}
 					failure = nil
 				}
 				retries := 0

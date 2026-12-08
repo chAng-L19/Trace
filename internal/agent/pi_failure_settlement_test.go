@@ -310,7 +310,7 @@ func TestPiRecoveryAdmissionBudgetIgnoresNotificationOrder(t *testing.T) {
 							store.mu.Unlock()
 						}
 						if failure == "length" {
-							return ModelResponse{Content: "truncated observation", StopReason: "length"}, nil
+							return ModelResponse{Content: "truncated observation", StopReason: "length", Usage: &TokenUsage{OutputTokens: int64Pointer(1)}}, nil
 						}
 						return ModelResponse{}, &ProviderHTTPError{StatusCode: 400, Body: "context_length_exceeded"}
 					})

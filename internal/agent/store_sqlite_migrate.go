@@ -1,9 +1,14 @@
 package agent
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,32 +37,16 @@ func migrateStoreToSQLite(root string, beforePublish func() error) error {
 		return err
 	}
 	defer unlock()
-	ids, err := s.snapshotIDsLocked()
+	// acquireStoreLock has recovered JSON purges. A committed stage may remain
+	// when workdir cleanup is pending; SQLite has no receipt for that deletion.
+	entries, err := os.ReadDir(root)
 	if err != nil {
 		return err
 	}
-	var snapshots []Snapshot
-	for _, id := range ids {
-		snap, e := s.loadRawLocked(id)
-		if os.IsNotExist(e) {
-			continue
+	for _, entry := range entries {
+		if entry.IsDir() && strings.HasPrefix(entry.Name(), ".run-delete-") {
+			return fmt.Errorf("SQLite migration deferred: JSON purge cleanup pending in %s; JSON remains authoritative", entry.Name())
 		}
-		if e != nil {
-			return e
-		}
-		previous := 0
-		for _, event := range snap.Events {
-			if event.Sequence <= previous || event.Sequence > snap.Run.EventSeq {
-				return fmt.Errorf("SQLite migration rejected run %s: events must have strictly increasing positive sequences within cursor %d (previous=%d, sequence=%d); JSON unchanged", id, snap.Run.EventSeq, previous, event.Sequence)
-			}
-			previous = event.Sequence
-		}
-		release, e := s.AcquireRunLock(id)
-		if e != nil {
-			return e
-		}
-		defer release()
-		snapshots = append(snapshots, snap)
 	}
 	f, err := os.CreateTemp(root, ".sqlite-migration-*.tmp")
 	if err != nil {
@@ -83,6 +72,7 @@ func migrateStoreToSQLite(root string, beforePublish func() error) error {
  CREATE TABLE runs(id TEXT PRIMARY KEY,run BLOB NOT NULL,state BLOB NOT NULL,observation BLOB NOT NULL,result_override BLOB);
  CREATE TABLE events(run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,sequence INTEGER NOT NULL CHECK(sequence>0),body BLOB NOT NULL,PRIMARY KEY(run_id,sequence)) WITHOUT ROWID;
  CREATE TABLE purge_commits(stage TEXT PRIMARY KEY);
+ CREATE TABLE migration_json_pending(id TEXT PRIMARY KEY, digest BLOB NOT NULL);
  PRAGMA user_version=2;`); err != nil {
 		return err
 	}
@@ -97,10 +87,40 @@ func migrateStoreToSQLite(root string, beforePublish func() error) error {
 		return err
 	}
 	defer tx.Rollback()
-	for _, snap := range snapshots {
+	var imported []string
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) != ".json" {
+			continue
+		}
+		id := strings.TrimSuffix(entry.Name(), ".json")
+		snap, digest, e := readMigrationJSON(root, id)
+		if os.IsNotExist(e) {
+			continue
+		}
+		if e != nil {
+			return e
+		}
+		// Non-Run JSON shares this directory. Lock only an imported identity,
+		// retaining all such execution locks until the authority switch finishes.
+		release, e := s.AcquireRunLock(id)
+		if e != nil {
+			return e
+		}
+		defer release()
+		previous := 0
+		for _, event := range snap.Events {
+			if event.Sequence <= previous || event.Sequence > snap.Run.EventSeq {
+				return fmt.Errorf("SQLite migration rejected run %s: events must have strictly increasing positive sequences within cursor %d (previous=%d, sequence=%d); JSON unchanged", id, snap.Run.EventSeq, previous, event.Sequence)
+			}
+			previous = event.Sequence
+		}
 		if err = sqliteWriteSnapshot(tx, snap); err != nil {
 			return err
 		}
+		if _, err = tx.Exec("INSERT INTO migration_json_pending(id,digest) VALUES(?,?)", id, digest); err != nil {
+			return err
+		}
+		imported = append(imported, id)
 	}
 	if err = tx.Commit(); err != nil {
 		return err
@@ -128,8 +148,16 @@ func migrateStoreToSQLite(root string, beforePublish func() error) error {
 		return closeErr
 	}
 	backup := filepath.Join(root, "sqlite-migration-json-backup")
-	if err = os.MkdirAll(backup, 0700); err != nil {
+	if err = prepareMigrationBackupDir(backup); err != nil {
 		return err
+	}
+	for _, id := range imported {
+		target := filepath.Join(backup, id+".json")
+		if _, e := os.Lstat(target); e == nil {
+			return fmt.Errorf("migration backup already exists: %s: %w", target, os.ErrExist)
+		} else if !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
 	}
 	marker, err := os.CreateTemp(root, ".sqlite-marker-*.tmp")
 	if err != nil {
@@ -167,22 +195,10 @@ func migrateStoreToSQLite(root string, beforePublish func() error) error {
 	if err = syncStoreDirectory(root); err != nil {
 		return err
 	}
-	for _, snap := range snapshots {
-		target := filepath.Join(backup, snap.Run.ID+".json")
-		if err = os.Rename(filepath.Join(root, snap.Run.ID+".json"), target); err != nil {
-			return err
-		}
-		if err = os.Chmod(target, 0400); err != nil {
-			return err
-		}
-		if err = os.Remove(filepath.Join(root, snap.Run.ID+".display")); err != nil && !os.IsNotExist(err) {
-			return err
-		}
+	if err = finishSQLiteMigrationArchive(root); err != nil {
+		return fmt.Errorf("SQLite authoritative; JSON archive pending: %w", err)
 	}
-	if err = syncStoreDirectory(backup); err != nil {
-		return err
-	}
-	return syncStoreDirectory(root)
+	return nil
 }
 
 // A durable marker names the fully synced candidate. Recovery completes the
@@ -201,81 +217,194 @@ func recoverSQLiteMigration(root string) error {
 		if _, err = os.Stat(filepath.Join(root, sqliteStoreName)); err != nil {
 			return fmt.Errorf("legacy SQLite authority missing database: %w", err)
 		}
-		return finishSQLiteMigrationArchive(root)
+	} else {
+		if filepath.Base(name) != name || !strings.HasPrefix(name, ".sqlite-migration-") || !strings.HasSuffix(name, ".tmp") {
+			return fmt.Errorf("invalid SQLite authority marker")
+		}
+		if _, err = os.Stat(filepath.Join(root, sqliteStoreName)); os.IsNotExist(err) {
+			if err = os.Rename(filepath.Join(root, name), filepath.Join(root, sqliteStoreName)); err != nil {
+				return fmt.Errorf("recover SQLite authority from candidate: %w", err)
+			}
+			if err = syncStoreDirectory(root); err != nil {
+				return err
+			}
+		} else if err != nil {
+			return err
+		}
 	}
-	if filepath.Base(name) != name || !strings.HasPrefix(name, ".sqlite-migration-") || !strings.HasSuffix(name, ".tmp") {
-		return fmt.Errorf("invalid SQLite authority marker")
+	// The DB is authoritative. An archive collision must remain visible and
+	// retryable, not turn an otherwise readable SQLite store into an outage.
+	if err = finishSQLiteMigrationArchive(root); err != nil {
+		slog.Warn("SQLite authoritative; JSON archive pending", "error", err)
 	}
-	if _, err = os.Stat(filepath.Join(root, sqliteStoreName)); err == nil {
-		return finishSQLiteMigrationArchive(root)
-	} else if !os.IsNotExist(err) {
-		return err
-	}
-	candidate := filepath.Join(root, name)
-	if _, err = os.Stat(candidate); err != nil {
-		return fmt.Errorf("SQLite authority missing database/candidate: %w", err)
-	}
-	if err = os.Rename(candidate, filepath.Join(root, sqliteStoreName)); err != nil {
-		return err
-	}
-	if err = syncStoreDirectory(root); err != nil {
-		return err
-	}
-	return finishSQLiteMigrationArchive(root)
+	return nil
 }
 
-func finishSQLiteMigrationArchive(root string) error {
-	backup := filepath.Join(root, "sqlite-migration-json-backup")
-	if err := os.MkdirAll(backup, 0700); err != nil {
+func prepareMigrationBackupDir(backup string) error {
+	if err := os.Mkdir(backup, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
-	entries, err := os.ReadDir(root)
+	info, err := os.Lstat(backup)
 	if err != nil {
 		return err
 	}
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
-			continue
-		}
-		path := filepath.Join(root, entry.Name())
-		raw, e := os.ReadFile(path)
-		if e != nil {
-			return e
-		}
-		var header struct{ Run Run }
-		if json.Unmarshal(raw, &header) != nil || header.Run.ID == "" || header.Run.ID != strings.TrimSuffix(entry.Name(), ".json") {
-			continue
-		}
-		target := filepath.Join(backup, entry.Name())
-		if _, e = os.Stat(target); e == nil {
-			return fmt.Errorf("migration backup already exists: %s", entry.Name())
-		} else if !os.IsNotExist(e) {
-			return e
-		}
-		if e = os.Rename(path, target); e != nil {
-			return e
-		}
-		if e = os.Chmod(target, 0400); e != nil {
-			return e
+	if !info.IsDir() {
+		return fmt.Errorf("migration backup is not a directory: %s", backup)
+	}
+	return nil
+}
+
+// Check the opened descriptor, not the earlier ReadDir entry. On Unix the
+// open itself cannot block on a FIFO or follow a substituted symlink.
+func openRegularMigrationJSON(path string, archive bool) (*os.File, os.FileInfo, error) {
+	f, err := openMigrationFile(path, archive)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("migration requires a regular snapshot: %s", path)
+	}
+	if err != nil {
+		f.Close()
+		return nil, nil, err
+	}
+	return f, info, nil
+}
+
+func readMigrationJSON(root, id string) (Snapshot, []byte, error) {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) {
+		return Snapshot{}, nil, os.ErrNotExist
+	}
+	f, _, err := openRegularMigrationJSON(filepath.Join(root, id+".json"), false)
+	if err != nil {
+		return Snapshot{}, nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	var snap Snapshot
+	if err = decodeSnapshot(io.TeeReader(f, h), &snap); err != nil {
+		return Snapshot{}, nil, err
+	}
+	if snap.Run.ID == "" {
+		return Snapshot{}, nil, os.ErrNotExist
+	}
+	if snap.Run.ID != id {
+		return Snapshot{}, nil, fmt.Errorf("snapshot identity mismatch: %s", id)
+	}
+	return snap, h.Sum(nil), nil
+}
+
+// Both paths may exist after a crash; the backup must then be the same inode.
+// Only retire the SQL receipt after both directory changes are durable.
+func archiveMigrationJSON(root, backup, id string, digest []byte) error {
+	if id == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\`) || filepath.VolumeName(id) != "" {
+		return fmt.Errorf("invalid migration archive member %q", id)
+	}
+	source, target := filepath.Join(root, id+".json"), filepath.Join(backup, id+".json")
+	f, original, err := openRegularMigrationJSON(source, true)
+	moved := errors.Is(err, os.ErrNotExist)
+	if moved {
+		f, original, err = openRegularMigrationJSON(target, true)
+	}
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err = io.Copy(h, f); err != nil {
+		return err
+	}
+	if !bytes.Equal(h.Sum(nil), digest) {
+		return fmt.Errorf("migration archive content differs from imported JSON: %s", f.Name())
+	}
+	if !moved {
+		if err = os.Link(source, target); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
 		}
 	}
-	// Derived JSON spans do not migrate or become an alternate authority.
-	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".display" {
-			continue
-		}
-		id := strings.TrimSuffix(entry.Name(), ".display")
-		if _, e := os.Stat(filepath.Join(backup, id+".json")); e != nil {
-			continue
-		}
-		if e := os.Remove(filepath.Join(root, entry.Name())); e != nil && !os.IsNotExist(e) {
-			return e
-		}
+	linked, err := os.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if !sameGeneration(original, linked) {
+		return fmt.Errorf("migration backup already exists or changed: %s: %w", target, os.ErrExist)
+	}
+	if err = f.Chmod(0400); err != nil {
+		return err
 	}
 	if err = syncStoreDirectory(backup); err != nil {
 		return err
 	}
+	if !moved {
+		current, e := os.Lstat(source)
+		if e != nil {
+			return e
+		}
+		if !sameGeneration(original, current) {
+			return fmt.Errorf("migration source changed: %s", source)
+		}
+		if err = os.Remove(source); err != nil {
+			return err
+		}
+	}
+	if err = os.Remove(filepath.Join(root, id+".display")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	return syncStoreDirectory(root)
+}
+
+func finishSQLiteMigrationArchive(root string) error {
+	db, err := openSQLite(filepath.Join(root, sqliteStoreName), false)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var manifest bool
+	if err = db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='migration_json_pending')").Scan(&manifest); err != nil {
+		return err
+	}
+	if !manifest {
+		return errors.New("no original JSON archive manifest; leaving legacy sources untouched")
+	}
+	rows, err := db.Query("SELECT id,digest FROM migration_json_pending ORDER BY id")
+	if err != nil {
+		return err
+	}
+	type member struct {
+		id     string
+		digest []byte
+	}
+	var pending []member
+	for rows.Next() {
+		var row member
+		if err = rows.Scan(&row.id, &row.digest); err != nil {
+			rows.Close()
+			return err
+		}
+		pending = append(pending, row)
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err = rows.Close(); err != nil || len(pending) == 0 {
+		return err
+	}
+	backup := filepath.Join(root, "sqlite-migration-json-backup")
+	if err = prepareMigrationBackupDir(backup); err != nil {
+		return err
+	}
+	var failures error
+	for _, row := range pending {
+		if err = archiveMigrationJSON(root, backup, row.id, row.digest); err == nil {
+			_, err = db.Exec("DELETE FROM migration_json_pending WHERE id=?", row.id)
+		}
+		if err != nil {
+			failures = errors.Join(failures, err)
+		}
+	}
+	return failures
 }
 
 func syncStoreDirectory(path string) error {

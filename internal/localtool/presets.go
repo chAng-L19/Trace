@@ -4,8 +4,12 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
+	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 //go:embed helper.py
@@ -140,6 +144,84 @@ print(json.dumps({"version":sys.version.split()[0],"modules":modules,"paths":pat
 		failures = append(failures, "python, python3 and py not found on PATH")
 	}
 	return "", nil, nil, strings.Join(failures, "; ")
+}
+
+// Only built-in interpreter entrypoints are rewritten. Model argv and custom
+// manifests keep their native contracts. -I prevents Run/sitecustomize imports;
+// restore the installed runtime's frozen search path, including operator paths.
+func (m *Manifest) preparePythonPreset(base string) error {
+	if m.Script != "" {
+		return nil
+	}
+	module := len(m.Args) >= 2 && m.Args[0] == "-m" && m.Args[1] == "droidasc" && m.Name == "droidasc"
+	source := ""
+	if len(m.Args) >= 2 && m.Args[0] == "-c" {
+		switch m.Args[1] {
+		case helperSource, lightpandaSource, cloakBrowserSource:
+			source = m.Args[1]
+		default:
+			if publishedPythonPreset(*m) {
+				source = m.Args[1]
+			}
+		}
+	}
+	if source == "" && !module {
+		return nil
+	}
+	pythonPath, ok := m.Env["PYTHONPATH"]
+	if !ok {
+		pythonPath = os.Getenv("PYTHONPATH")
+	}
+	var trusted []string
+	if pythonPath != "" {
+		for _, path := range filepath.SplitList(pythonPath) {
+			if !filepath.IsAbs(path) {
+				path = filepath.Join(base, path)
+			}
+			trusted = append(trusted, path)
+		}
+	}
+	// Freeze relative PYTHONPATH components before discovery can import them.
+	m.Env["PYTHONPATH"] = strings.Join(trusted, string(os.PathListSeparator))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, m.Command, "-c", `import sys; del sys.path[0]
+import json
+print(json.dumps(sys.path))`)
+	cmd.Dir = base
+	cmd.Env = append(os.Environ(), envList(m.Env)...)
+	out, err := cmd.Output()
+	if err != nil {
+		return fmt.Errorf("freeze installed Python search path for %s: %w", m.Name, err)
+	}
+	var paths []string
+	if err = json.Unmarshal(out, &paths); err != nil {
+		return fmt.Errorf("decode installed Python search path: %w", err)
+	}
+	for i, path := range paths {
+		if !filepath.IsAbs(path) {
+			paths[i] = filepath.Join(base, path)
+		}
+	}
+	encoded, err := json.Marshal(paths)
+	if err != nil {
+		return err
+	}
+	bootstrap := "import sys; sys.path[:]=" + string(encoded) + "\n"
+	if m.Env["PYTHONIOENCODING"] == "utf-8" {
+		bootstrap += "sys.stdin.reconfigure(encoding='utf-8'); sys.stdout.reconfigure(encoding='utf-8'); sys.stderr.reconfigure(encoding='utf-8')\n"
+	}
+	if module {
+		bootstrap += "import runpy; runpy.run_module('droidasc',run_name='__main__',alter_sys=True)"
+	} else {
+		text, err := json.Marshal(source)
+		if err != nil {
+			return err
+		}
+		bootstrap += "exec(" + string(text) + ")"
+	}
+	m.Args = append([]string{"-I", "-c", bootstrap}, m.Args[2:]...)
+	return nil
 }
 
 // Keep HTTP schemas inline for the release migration's preset extraction.

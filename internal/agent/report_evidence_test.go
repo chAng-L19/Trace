@@ -55,7 +55,7 @@ func TestReportEvidenceLinksOnlyExplicitCurrentCitations(t *testing.T) {
 	if !reflect.DeepEqual(got, want) || entry.Evidence != e {
 		t.Fatalf("citation or integrity status changed: %+v", entry)
 	}
-	if entry.ReportLinks[0].OriginalSummary != "English conclusion" || entry.ReportLinks[2].OriginalTitle != "English finding" {
+	if entry.ReportLinks[0].Summary != "English conclusion" || entry.ReportLinks[2].Title != "English finding" {
 		t.Fatal("original report text was lost")
 	}
 	if links := reportEvidenceLinks(&s, "retest-only"); len(links) != 1 || links[0].Kind != "retest" || links[0].Status != "unknown" {
@@ -131,7 +131,7 @@ func TestReportEvidenceTextPreservesChineseAndOriginal(t *testing.T) {
 		t.Fatal("summary truncation lost original content")
 	}
 	text, original = reportEvidenceText("English finding title", "发现", 80)
-	if text != "发现" || original != "English finding title" {
+	if text != "English finding title" || original != "" {
 		t.Fatal("English source replaced instead of retained")
 	}
 }
@@ -226,10 +226,50 @@ func TestReportEvidenceAnswerMetadataPreservesOldContract(t *testing.T) {
 	}
 }
 
-func TestReportEvidenceLegacyAnswerUsesReportContext(t *testing.T) {
+func TestReportEvidenceLegacyAnswerUsesNeutralSummary(t *testing.T) {
 	s := Snapshot{Result: Result{Summary: "观察到本地响应中的目标标记。", Answers: []Answer{{Kind: "flag", Value: "raw-marker", EvidenceIDs: []string{"ev"}}}}}
 	links := reportEvidenceLinks(&s, "ev")
-	if len(links) != 1 || links[0].Title != "目标结果标记" || links[0].Summary != s.Result.Summary || links[0].OriginalSummary != "raw-marker" {
+	if len(links) != 1 || links[0].Title != "目标结果标记" || !strings.Contains(links[0].Summary, "未登记单项摘要") || links[0].OriginalSummary != "" || links[0].AnswerValue == nil || *links[0].AnswerValue != "raw-marker" {
 		t.Fatalf("legacy context missing: %+v", links)
+	}
+}
+
+func TestReportEvidenceAnswersDoNotBorrowSummary(t *testing.T) {
+	for _, summary := range []string{"", " \t\n ", "B remains unconfirmed"} {
+		t.Run(summary, func(t *testing.T) {
+			s := Snapshot{Run: Run{ID: "run"}, Result: Result{
+				Summary: "A accepted",
+				Answers: []Answer{
+					{Title: "A", Value: "accepted", Summary: "A accepted", Verified: true, EvidenceIDs: []string{"a"}},
+					{Title: "B", Value: "<B> & still unknown", Summary: summary, EvidenceIDs: []string{"b"}},
+					{Title: "C", Value: "", EvidenceIDs: []string{"c"}},
+				},
+			}}
+			before, err := json.Marshal(s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := catalogEntry(s, Evidence{ID: "b"})
+			if len(entry.ReportLinks) != 1 {
+				t.Fatalf("cross-answer citation: %+v", entry.ReportLinks)
+			}
+			link := entry.ReportLinks[0]
+			want := summary
+			if strings.TrimSpace(summary) == "" {
+				want = "此证据被结论条目 2 引用；未登记单项摘要。"
+			}
+			if link.Summary != want || strings.Contains(link.OriginalSummary, "A accepted") || link.Status != "unverified" || link.AnswerValue == nil || *link.AnswerValue != s.Result.Answers[1].Value {
+				t.Fatalf("answer borrowed report conclusion or lost its value: %+v", link)
+			}
+			empty := reportEvidenceLinks(&s, "c")[0]
+			encoded, err := json.Marshal(empty)
+			if err != nil || !strings.Contains(string(encoded), `"answer_value":""`) {
+				t.Fatalf("empty value missing: %s %v", encoded, err)
+			}
+			after, err := json.Marshal(s)
+			if err != nil || string(before) != string(after) {
+				t.Fatal("projection changed source")
+			}
+		})
 	}
 }

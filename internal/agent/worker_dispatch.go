@@ -30,6 +30,9 @@ func (a *Agent) dispatchTask(ctx, lifetime context.Context, id, taskID string) (
 			release()
 		}
 	}()
+	if err := workerCtx.Err(); err != nil {
+		return AgentWorker{}, err
+	}
 	wid, err := newID()
 	if err != nil {
 		return AgentWorker{}, err
@@ -70,7 +73,7 @@ func (a *Agent) dispatchTask(ctx, lifetime context.Context, id, taskID string) (
 		return abort(err)
 	}
 	w := AgentWorker{ID: wid, TaskID: taskID, RunID: childID, Status: "running", CleanupStatus: "pending", StartedAt: time.Now().UTC(), Visit: 1}
-	err = a.registerPreparedWorker(ctx, id, w, workerContext)
+	err = a.registerPreparedWorker(ctx, workerCtx, id, w, workerContext)
 	if err != nil {
 		return abort(err)
 	}
@@ -106,13 +109,16 @@ func (a *Agent) reserveDispatchTask(ctx context.Context, id, taskID, wid, childI
 }
 
 // Registration rechecks the child under the same Store fence as publication.
-func (a *Agent) registerPreparedWorker(ctx context.Context, id string, w AgentWorker, workerContext *WorkerContext) error {
+func (a *Agent) registerPreparedWorker(ctx, lifetime context.Context, id string, w AgentWorker, workerContext *WorkerContext) error {
+	if a.beforeDispatchRegistration != nil {
+		a.beforeDispatchRegistration(ctx, id)
+	}
 	_, err := a.store.Update(id, func(s *Snapshot) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if ctx.Value(continuedDispatchKey{}) == true && !hasString(s.Plan.ContinuousDispatch, w.TaskID) {
+			return &schedulingCandidateChangedError{TaskID: w.TaskID}
 		}
 		if err := a.checkTaskAdmissionLocked(s); err != nil {
 			return err
@@ -134,7 +140,17 @@ func (a *Agent) registerPreparedWorker(ctx context.Context, id string, w AgentWo
 		if child.Run.Status != StatusCreated {
 			return fmt.Errorf("dispatch child is no longer ready: %s", child.Run.Status)
 		}
+		blocked, err := a.taskPrerequisitesLocked(s, *t)
+		if err != nil {
+			return err
+		}
+		if blocked != nil {
+			return blocked
+		}
 		if err := a.checkContinuationsLocked(s, *t); err != nil {
+			return err
+		}
+		if err := a.claimResourcesLocked(ctx, s, *t, false, true); err != nil {
 			return err
 		}
 		if err := a.checkWorkerCapacityLocked(s, 0); err != nil {
@@ -144,6 +160,10 @@ func (a *Agent) registerPreparedWorker(ctx context.Context, id string, w AgentWo
 			return err
 		}
 		if err := a.validateHandoffManifestLocked(s, *t, workerContext.Handoffs); err != nil {
+			return err
+		}
+		// StopWorkers cancels the worker lifetime, not necessarily the caller.
+		if err := errors.Join(ctx.Err(), lifetime.Err()); err != nil {
 			return err
 		}
 		t.DispatchPhase = ""

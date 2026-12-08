@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 )
 
 // Adapted from pi coding-agent/core/tools/file-mutation-queue.ts: register
@@ -34,25 +35,42 @@ func mutationPathDepth(path string, depth int) (string, error) {
 	if !os.IsNotExist(err) {
 		return "", err
 	}
-	if info, lstatErr := os.Lstat(path); lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
+	info, lstatErr := os.Lstat(path)
+	if lstatErr != nil && !os.IsNotExist(lstatErr) {
+		return "", lstatErr
+	}
+	if lstatErr == nil && info.Mode()&os.ModeSymlink != 0 {
 		target, err := os.Readlink(path)
 		if err != nil {
 			return "", err
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
+			dir, _ := filepath.Split(path)
+			target = dir + target
 		}
-		return mutationPathDepth(filepath.Clean(target), depth+1)
+		return mutationPathDepth(target, depth+1)
 	}
-	parent := filepath.Dir(path)
-	if parent == path {
+	parent, base := filepath.Split(path)
+	if parent == path || base == "" {
 		return "", err
 	}
-	resolved, err = mutationPathDepth(parent, depth+1)
+	if parent == "" {
+		parent = "."
+	}
+	// Only the final leaf may be absent. Resolving every parent component via
+	// the OS prevents missing/../file from being collapsed onto a real file.
+	resolved, err = filepath.EvalSymlinks(parent)
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(resolved, filepath.Base(path)), nil
+	info, err = os.Stat(resolved)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", &os.PathError{Op: "resolve mutation parent", Path: parent, Err: syscall.ENOTDIR}
+	}
+	return filepath.Join(resolved, base), nil
 }
 
 func lockFileMutation(path string) (string, func(), error) {

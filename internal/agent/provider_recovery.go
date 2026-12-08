@@ -140,6 +140,8 @@ func classifyProviderFailure(err error) providerFailure {
 	return providerPermanent
 }
 
+// Route provider signals only. A length stop is not itself evidence of input
+// pressure: admission below compares the archived response to its own request.
 func providerRecoveryReason(response ModelResponse, err error) string {
 	if err == nil && response.StopReason == "length" {
 		return "length"
@@ -150,12 +152,104 @@ func providerRecoveryReason(response ModelResponse, err error) string {
 	return ""
 }
 
+// Adapted from pi 00ba0b04d, ai/src/utils/overflow.ts isRecoverableLength
+// (MIT). Do not infer output usage from totals or from a missing field.
+const lengthBelowLimit = "length_below_output_limit"
+
+func classifyLengthStop(maxOutput int, usage *TokenUsage) string {
+	if maxOutput <= 0 {
+		return "length_limit_unknown"
+	}
+	if usage == nil || usage.OutputTokens == nil {
+		return "length_usage_unknown"
+	}
+	counts := []*int64{usage.InputTokens, usage.OutputTokens, usage.TotalTokens, usage.PromptCacheHitTokens, usage.PromptCacheMissTokens, usage.CachedTokens}
+	if details := usage.PromptTokensDetails; details != nil {
+		counts = append(counts, details.CachedTokens, details.CacheWriteTokens)
+	}
+	for _, count := range counts {
+		if count != nil && (*count < 0 || usage.TotalTokens != nil && *count > *usage.TotalTokens) {
+			return "length_usage_unknown"
+		}
+	}
+	if input := usage.InputTokens; input != nil {
+		if total := usage.TotalTokens; total != nil && *usage.OutputTokens > *total-*input {
+			return "length_usage_unknown"
+		}
+		for _, cached := range counts[3:] {
+			if cached != nil && *cached > *input {
+				return "length_usage_unknown"
+			}
+		}
+		if hit, miss := usage.PromptCacheHitTokens, usage.PromptCacheMissTokens; hit != nil && miss != nil && *miss > *input-*hit {
+			return "length_usage_unknown"
+		}
+	}
+	if *usage.OutputTokens >= int64(maxOutput) {
+		return "length_output_limit"
+	}
+	return lengthBelowLimit
+}
+
+// The same record annotation is used for new settlement and persisted legacy
+// attempts. It does not infer usage from the rendered answer or total tokens.
+func recordLengthStop(failed ModelRequest, record *ResponseRecord) string {
+	reason := classifyLengthStop(failed.MaxOutputTokens, record.Response.Usage)
+	if record.Response.Diagnostics == nil {
+		record.Response.Diagnostics = &ModelDiagnostics{}
+	}
+	record.Response.Diagnostics.FailureReason = reason
+	if !strings.Contains(record.Error, reason) {
+		record.Error += "; " + reason
+	}
+	if len(record.Response.ToolCalls) > 0 && !strings.Contains(record.Error, "truncated tool calls discarded") {
+		record.Error += "; truncated tool calls discarded"
+	}
+	return reason
+}
+
+func recoveryLengthOriginError(s *Snapshot, requestID string) error {
+	for _, request := range s.Requests {
+		if request.ID != requestID {
+			continue
+		}
+		for i := len(s.Responses) - 1; i >= 0; i-- {
+			r := &s.Responses[i]
+			if r.RequestID != requestID {
+				continue
+			}
+			if r.Response.StopReason != "length" || r.Response.Diagnostics != nil && r.Response.Diagnostics.FailureReason == string(providerOverflow) {
+				return nil
+			}
+			if reason := recordLengthStop(request, r); reason != lengthBelowLimit {
+				return fmt.Errorf("%w: %s; original length response does not admit compaction", errProviderRecoveryLedger, reason)
+			}
+			return nil
+		}
+		break
+	}
+	return fmt.Errorf("%w: missing original request/response for recovery", errProviderRecoveryLedger)
+}
+
 // Admit compaction in the same commit as the failed provider attempt. Like pi's
 // AgentSession overflow compaction, this continues the turn, not a failed Run.
 func (a *Agent) prepareProviderRecoveryLocked(s *Snapshot, failed ModelRequest, reason string) bool {
 	fail := func(detail string) {
 		s.Run.Status, s.Run.Error = StatusFailed, "context recovery: "+detail
 		addEvent(s, "context_recovery_failed", "上下文恢复已停止，原始响应与历史保留", map[string]string{"request_id": failed.ID, "reason": reason, "error": detail})
+	}
+	if reason == "length" {
+		// settlePiResponse already archived this exact failure in this transaction.
+		if len(s.Responses) == 0 || s.Responses[len(s.Responses)-1].RequestID != failed.ID {
+			fail("missing archived length response")
+			return false
+		}
+		r := &s.Responses[len(s.Responses)-1]
+		reason = recordLengthStop(failed, r)
+		if reason != lengthBelowLimit {
+			s.Run.Status, s.Run.Error = StatusFailed, r.Error
+			return false
+		}
 	}
 	for _, event := range s.Events {
 		if event.Type == "context_recovery_started" && recoveryEvent(event).RequestID != "" && recoveryOriginMatches(s, recoveryEvent(event)) {
@@ -209,6 +303,7 @@ func (a *Agent) recoverProviderContext(ctx context.Context, id string, failed Mo
 	if ctx.Err() != nil {
 		return snap, false, context.Cause(ctx)
 	}
+
 	var summaryID string
 	for i := len(snap.Events) - 1; i >= 0; i-- {
 		if snap.Events[i].Type == "context_recovery_started" {
@@ -231,6 +326,30 @@ func (a *Agent) recoverProviderContext(ctx context.Context, id string, failed Mo
 	}
 	if c := snap.Compactions[len(snap.Compactions)-1]; c.RequestID != request.ID || c.ID != request.CompactionID || c.Status != "pending" {
 		return snap, false, fmt.Errorf("%w: summary is not pending for this request", errProviderRecoveryLedger)
+	}
+	// Reopened old releases may have already admitted an ineligible length
+	// summary. Reclassify its paired origin without consuming another request.
+	var originErr error
+	snap, err = a.store.Update(id, func(s *Snapshot) error {
+		if s.Run.Status != StatusRunning {
+			return nil
+		}
+		originErr = recoveryLengthOriginError(s, failed.ID)
+		if originErr == nil {
+			return nil
+		}
+		for i := range s.Compactions {
+			c := &s.Compactions[i]
+			if c.RequestID == request.ID && c.Status == "pending" {
+				c.Status = "failed"
+			}
+		}
+		s.Run.Status, s.Run.Error = StatusFailed, originErr.Error()
+		addEvent(s, "context_recovery_failed", "保留旧恢复账本与原始响应", map[string]string{"request_id": failed.ID, "error": originErr.Error()})
+		return nil
+	})
+	if err != nil || originErr != nil || snap.Run.Status != StatusRunning {
+		return snap, false, errors.Join(err, originErr)
 	}
 	// Only transient transport failures return to the existing cancellable retry
 	// path. Deterministic failures commit their terminal state before returning.
@@ -391,6 +510,11 @@ func providerRecoveryProjectionError(s *Snapshot) error {
 		}
 		if compaction != nil && compaction.Status == "completed" && ready {
 			return nil
+		}
+		if origin.RequestID != "" {
+			if err := recoveryLengthOriginError(s, origin.RequestID); err != nil {
+				return err
+			}
 		}
 		if compaction != nil && compaction.Status == "failed" {
 			for _, response := range s.Responses {

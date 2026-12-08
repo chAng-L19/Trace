@@ -4,6 +4,7 @@ package agent
 // (AGPL-3.0). Trace keeps its own Store transaction and explicit resource keys;
 // missing prerequisites never create a child, and storage failures are not gaps.
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -79,19 +80,29 @@ func (r *ToolRegistry) unresolvedExecution(action Action) bool {
 }
 
 func (a *Agent) taskResourcesLocked(s *Snapshot, candidate PlanTask) error {
-	return a.claimResourcesLocked(s, candidate, false)
+	return a.claimResourcesLocked(context.Background(), s, candidate, false, false)
 }
 
 // local is set only by localWorkerClaimLocked in this Store transaction. It
 // reuses the current executor, not an ancestor's permission to start a child.
-func (a *Agent) claimResourcesLocked(s *Snapshot, candidate PlanTask, local bool) error {
+func (a *Agent) claimResourcesLocked(ctx context.Context, s *Snapshot, candidate PlanTask, local, child bool) error {
 	root, _, err := a.resolveTreeRootLocked(s)
 	if err != nil {
 		return err
 	}
-	// Retained effects in this executor need reconciliation before its next claim.
+	// Retained effects need reconciliation. An independent child may start
+	// alongside the exact Action currently owned by this tool invocation.
 	for _, action := range s.Actions {
 		if a.registry.unresolvedExecution(action) {
+			if child {
+				live, err := a.liveContinuedTool(ctx, s, action)
+				if err != nil {
+					return err
+				}
+				if live {
+					continue
+				}
+			}
 			return &ExecutionIsolationError{Owner: s.Run.ID}
 		}
 	}

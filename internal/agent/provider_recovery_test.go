@@ -108,15 +108,18 @@ func recoveryHistory(t *testing.T, a *Agent, store *Store) (string, []Message) {
 }
 
 func TestProviderOverflowAndLengthCompactOnceWithoutTools(t *testing.T) {
-	for _, kind := range []string{"overflow", "length"} {
+	for _, kind := range []string{"overflow", "length", "length-with-tool"} {
 		t.Run(kind, func(t *testing.T) {
 			failure := &ProviderHTTPError{StatusCode: 400, Status: "400 Bad Request", Body: "context_length_exceeded"}
 			first := ModelResponse{Content: "failed partial", Usage: &TokenUsage{TotalTokens: int64Pointer(5)}}
 			var callErr error = failure
-			if kind == "length" {
+			if kind != "overflow" {
 				callErr = nil
 				first.StopReason = "length"
-				first.ToolCalls = []ToolCall{{ID: "partial-write", Name: "write", Arguments: "{}"}}
+				first.Usage.OutputTokens = int64Pointer(2)
+				if kind == "length-with-tool" {
+					first.ToolCalls = []ToolCall{{ID: "partial-write", Name: "write", Arguments: "{"}}
+				}
 			}
 			p := &modelRetryProvider{errors: []error{callErr, nil, nil}, responses: []ModelResponse{first,
 				{Content: "Preserved historical observations.", StopReason: "stop", Usage: &TokenUsage{TotalTokens: int64Pointer(7)}},
@@ -133,10 +136,74 @@ func TestProviderOverflowAndLengthCompactOnceWithoutTools(t *testing.T) {
 			if snap.Requests[1].Purpose != "context_summary" || snap.Requests[2].CompactionID == "" || snap.Responses[0].Error == "" || *snap.Run.Usage.KnownTotalTokens != 15 {
 				t.Fatal("summary/failed attempt escaped archive or budget")
 			}
+			if kind != "overflow" && (snap.Responses[0].Response.Diagnostics == nil || snap.Responses[0].Response.Diagnostics.FailureReason != lengthBelowLimit) {
+				t.Fatal("archived length was not distinguished from explicit overflow")
+			}
 			if EstimateContextTokens(snap.Requests[2].Messages, nil) >= EstimateContextTokens(snap.Requests[0].Messages, nil) {
 				t.Fatal("recovery retried unchanged context")
 			}
 		})
+	}
+}
+
+func TestProviderLengthAdmissionUsesOriginalRequestLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		maxOutput int
+		usage     *TokenUsage
+		want      string
+	}{
+		{"at-limit", 5, &TokenUsage{OutputTokens: int64Pointer(5)}, "length_output_limit"},
+		{"above-limit", 5, &TokenUsage{OutputTokens: int64Pointer(6)}, "length_output_limit"},
+		{"no-limit", 0, &TokenUsage{OutputTokens: int64Pointer(1)}, "length_limit_unknown"},
+		{"no-usage", 5, nil, "length_usage_unknown"},
+		{"total-only", 5, &TokenUsage{TotalTokens: int64Pointer(4)}, "length_usage_unknown"},
+		{"negative", 5, &TokenUsage{OutputTokens: int64Pointer(-1)}, "length_usage_unknown"},
+		{"inconsistent", 5, &TokenUsage{OutputTokens: int64Pointer(2), TotalTokens: int64Pointer(1)}, "length_usage_unknown"},
+		{"total-below-input", 20, &TokenUsage{InputTokens: int64Pointer(100), OutputTokens: int64Pointer(3), TotalTokens: int64Pointer(8)}, "length_usage_unknown"},
+		{"total-below-sum", 20, &TokenUsage{InputTokens: int64Pointer(100), OutputTokens: int64Pointer(3), TotalTokens: int64Pointer(102)}, "length_usage_unknown"},
+		{"negative-input", 20, &TokenUsage{InputTokens: int64Pointer(-1), OutputTokens: int64Pointer(3)}, "length_usage_unknown"},
+		{"negative-cache", 20, &TokenUsage{OutputTokens: int64Pointer(3), CachedTokens: int64Pointer(-1)}, "length_usage_unknown"},
+		{"cache-exceeds-input", 20, &TokenUsage{InputTokens: int64Pointer(100), OutputTokens: int64Pointer(3), PromptTokensDetails: &PromptTokenDetails{CachedTokens: int64Pointer(101)}}, "length_usage_unknown"},
+		{"cache-sum-exceeds-input", 20, &TokenUsage{InputTokens: int64Pointer(100), OutputTokens: int64Pointer(3), PromptCacheHitTokens: int64Pointer(60), PromptCacheMissTokens: int64Pointer(60)}, "length_usage_unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, store := newTestAgent(t, successProvider{})
+			id, original := recoveryHistory(t, a, store)
+			ctx := context.Background()
+			request, err := a.preparePiRequest(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate a per-request cap different from the current run's reserve.
+			request.MaxOutputTokens = tc.maxOutput
+			_, err = store.Update(id, func(s *Snapshot) error {
+				s.Requests[len(s.Requests)-1].MaxOutputTokens = request.MaxOutputTokens
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			partial := ModelResponse{StopReason: "length", Usage: tc.usage, Content: "partial answer"}
+			if tc.name == "no-usage" || tc.name == "above-limit" {
+				partial.ToolCalls = []ToolCall{{ID: "partial", Name: "read", Arguments: "{"}}
+			}
+			retries := 0
+			s, _, err := a.settlePiResponse(ctx, id, request, partial, nil, &retries)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.Run.Status != StatusFailed || len(s.Requests) != 1 || len(s.Responses) != 1 || len(s.Compactions) != 0 || len(s.Actions)+len(pendingToolCalls(&s)) != 0 || messageHash(s.Messages) != messageHash(original) {
+				t.Fatalf("terminal length spent recovery budget or changed history: status=%s requests=%d", s.Run.Status, len(s.Requests))
+			}
+			r := s.Responses[0]
+			if r.Response.Diagnostics == nil || r.Response.Diagnostics.FailureReason != tc.want || strings.Contains(r.Error, "truncated tool calls discarded") != (len(partial.ToolCalls) > 0) || len(r.Response.ToolCalls) != len(partial.ToolCalls) {
+				t.Fatalf("wrong archived failure: %+v", r)
+			}
+		})
+	}
+	if classifyLengthStop(5, &TokenUsage{OutputTokens: int64Pointer(0)}) != lengthBelowLimit {
+		t.Fatal("reported zero is not missing usage")
 	}
 }
 

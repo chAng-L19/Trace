@@ -147,13 +147,17 @@ const (
 	storeJSONEncodeWriteSync
 	storeSQLiteWriteCommit
 	storeSQLiteCommit
+	storeJSONPrefetch
+	storeJSONIndex
+	storeUpdateAdmission
+	storeJSONIndexReadLocked
 	storeDiagnosticStageCount
 )
 
 var storeDiagnosticNames = [...]string{
 	"mutex_wait", "file_lock_wait", "load_verify", "save",
 	"json_encode", "json_write_fsync", "json_publish", "json_encode_write_fsync",
-	"sqlite_write_commit", "sqlite_commit",
+	"sqlite_write_commit", "sqlite_commit", "json_update_prefetch", "json_display_index", "update_admission_wait", "json_display_index_read_locked",
 }
 
 type storeDiagnosticCounters struct {
@@ -185,7 +189,7 @@ func (s *Store) StoreDiagnostics() StoreDiagnostics {
 	}
 	s.diagnostics.mu.Lock()
 	defer s.diagnostics.mu.Unlock()
-	out := StoreDiagnostics{Backend: backend, Since: s.diagnostics.since, Stages: []StoreStageDiagnostic{}, Basis: "process_local_monotonic_us; completed measurements include failed waits/saves; large JSON encode/write samples require successful staging; stages overlap and are not additive; mutex_wait covers create/update/append; file_lock_wait covers blocking Store fence acquisition, excludes finish/recovery and context-polling reads; load_verify may save revocations; save covers prepared semantic snapshots, excludes report archiving; json_publish includes display-index preparation; bytes cover JSON snapshot encoding/staging only, exclude derived indexes; SQLite snapshot bytes and physical disk/WAL writes are unmeasured; not p95"}
+	out := StoreDiagnostics{Backend: backend, Since: s.diagnostics.since, Stages: []StoreStageDiagnostic{}, Basis: "process_local_monotonic_us; completed measurements include failed waits/saves; large JSON encode/write samples require successful staging; stages overlap and are not additive; mutex_wait covers create/update/append writer mutex; update_admission_wait separately measures bounded Update admission before prefetch; file_lock_wait covers blocking Store fence acquisition, excludes finish/recovery and context-polling reads; load_verify may save revocations; save covers prepared semantic snapshots, excludes report archiving; json_update_prefetch decodes outside the writer fence; json_display_index includes auxiliary read/write index building, moved outside the fence for optimistic appends; json_display_index_read_locked is its overlapping subset for cold read builds under a Store fence; json_publish may include index preparation for semantic or fallback writes; bytes cover JSON snapshot encoding/staging only, exclude derived indexes; SQLite snapshot bytes and physical disk/WAL writes are unmeasured; not p95"}
 	for stage, row := range s.diagnostics.stages {
 		if row.Samples == 0 {
 			continue

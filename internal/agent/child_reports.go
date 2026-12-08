@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -11,34 +12,49 @@ import (
 // Behavior references: Harness fcc0ad462172 continuation-messages.ts and DSH
 // 8c32a9dc5d72 reportRelay (MIT); Trace uses its own Store/visit transaction.
 type ChildReport struct {
-	Timings           *WorkerTimings  `json:"timings,omitempty"`
-	ParentRunID       string          `json:"parent_run_id"`
-	SourceRunID       string          `json:"source_run_id"`
-	TaskID            string          `json:"task_id"`
-	WorkerID          string          `json:"worker_id"`
-	Visit             uint64          `json:"visit"`
-	SourceHash        string          `json:"source_hash"`
-	RunStatus         Status          `json:"run_status"`
-	ResultStatus      string          `json:"result_status"`
-	CleanupStatus     string          `json:"cleanup_status"`
-	DeliveryPending   bool            `json:"delivery_pending"`
-	SettlementPending bool            `json:"settlement_pending,omitempty"`
-	Summary           string          `json:"summary"`
-	Findings          []string        `json:"findings"`
-	Unresolved        []string        `json:"unresolved"`
-	Remaining         []RemainingWork `json:"remaining,omitempty"`
-	AnswerCount       int             `json:"answer_count"`
-	Answers           []Answer        `json:"answers,omitempty"`
-	EvidenceIDs       []string        `json:"evidence_ids,omitempty"`
-	FindingCount      int             `json:"finding_count"`
-	ReportMask        [][2]int        `json:"report_mask,omitempty"` // Pinned display only, never business proof.
-	ReportPath        string          `json:"report_path"`
-	ReportFiles       []ArtifactRef   `json:"report_files,omitempty"`
-	SourceStatus      string          `json:"source_status"`
-	Current           bool            `json:"current"`
-	CreatedAt         time.Time       `json:"created_at"`
+	SourceActionCount     *int             `json:"source_action_count,omitempty"` // nil: the issued receipt never recorded a count.
+	SupportingEvidenceIDs []string         `json:"supporting_evidence_ids,omitempty"`
+	ArtifactEvidenceIDs   []string         `json:"artifact_evidence_ids,omitempty"`
+	RecentActionRefs      []ChildActionRef `json:"recent_action_refs,omitempty"`
+	Timings               *WorkerTimings   `json:"timings,omitempty"`
+	ParentRunID           string           `json:"parent_run_id"`
+	SourceRunID           string           `json:"source_run_id"`
+	TaskID                string           `json:"task_id"`
+	WorkerID              string           `json:"worker_id"`
+	Visit                 uint64           `json:"visit"`
+	SourceHash            string           `json:"source_hash"`
+	RunStatus             Status           `json:"run_status"`
+	ResultStatus          string           `json:"result_status"`
+	CleanupStatus         string           `json:"cleanup_status"`
+	DeliveryPending       bool             `json:"delivery_pending"`
+	SettlementPending     bool             `json:"settlement_pending,omitempty"`
+	Summary               string           `json:"summary"`
+	Findings              []string         `json:"findings"`
+	Unresolved            []string         `json:"unresolved"`
+	Remaining             []RemainingWork  `json:"remaining,omitempty"`
+	AnswerCount           int              `json:"answer_count"`
+	Answers               []Answer         `json:"answers,omitempty"`
+	EvidenceIDs           []string         `json:"evidence_ids,omitempty"`
+	FindingCount          int              `json:"finding_count"`
+	ReportMask            [][2]int         `json:"report_mask,omitempty"` // Pinned display only, never business proof.
+	ReportPath            string           `json:"report_path"`
+	ReportFiles           []ArtifactRef    `json:"report_files,omitempty"`
+	SourceStatus          string           `json:"source_status"`
+	Current               bool             `json:"current"`
+	CreatedAt             time.Time        `json:"created_at"`
 
 	ReportFieldMasks map[string][][2]int `json:"report_field_masks,omitempty"`
+}
+
+// The source run and source hash are on the enclosing receipt. A saved tool
+// result, even with an evidence ID, makes no claim about external acceptance.
+type ChildActionRef struct {
+	RequestID        string `json:"request_id"`
+	CallID           string `json:"call_id"`
+	Status           string `json:"action_status"`
+	HasSavedResult   bool   `json:"has_saved_result"`
+	EvidenceID       string `json:"evidence_id,omitempty"`
+	OutcomeUncertain bool   `json:"outcome_uncertain,omitempty"`
 }
 
 // Hash the fixed body as well as its source ledger. Rendering is pure: every
@@ -75,12 +91,26 @@ func makeChildReport(parent string, w AgentWorker, child *Snapshot, cleanup stri
 	if child.WorkerSettlement.matches(parent, w) && !r.SettlementPending {
 		r.CreatedAt = child.WorkerSettlement.ObservedAt
 	}
+	// Include unsettled calls too. The ledger position is not an acceptance
+	// signal; a missing result must stay missing. No output is copied or hashed.
+	count := len(child.Actions)
+	r.SourceActionCount = &count
+	for i := max(0, len(child.Actions)-workerObservationPageSize); i < len(child.Actions); i++ {
+		action := &child.Actions[i]
+		ref := ChildActionRef{RequestID: action.RequestID, CallID: action.CallID, Status: action.Status, HasSavedResult: action.Result != nil, OutcomeUncertain: savedActionUncertain(action)}
+		if action.Result != nil {
+			ref.EvidenceID = action.Result.EvidenceID
+		}
+		r.RecentActionRefs = append(r.RecentActionRefs, ref)
+	}
 	r.Remaining = cloneRemainingWork(child.Result.Remaining)
 	for _, work := range r.Remaining {
 		r.Unresolved = append(r.Unresolved, work.ID+": "+work.Goal+"; next: "+work.NextAction)
 	}
 	r.Answers = append([]Answer(nil), child.Result.Answers...)
 	r.EvidenceIDs = append([]string(nil), child.Result.EvidenceIDs...)
+	r.SupportingEvidenceIDs = slices.Clone(child.Result.SupportingEvidenceIDs)
+	r.ArtifactEvidenceIDs = slices.Clone(child.Result.ArtifactEvidenceIDs)
 	r.ReportPath = fmt.Sprintf("/api/runs/%s/export?format=report&source_hash=%s", w.RunID, r.SourceHash)
 	if r.SettlementPending {
 		// An early receipt pins the business ledger, so report-only telemetry
@@ -103,7 +133,7 @@ func makeChildReport(parent string, w AgentWorker, child *Snapshot, cleanup stri
 		}
 		r.Findings = append(r.Findings, excerpt(f.Title+" ["+f.Status+"; source="+f.SourceStatus+"]", 240))
 	}
-	if child.Result.Status != "success" {
+	if child.Result.Status != "success" && child.Result.TerminalReason != "" {
 		r.Unresolved = append(r.Unresolved, excerpt(child.Result.TerminalReason, 600))
 	}
 	if cleanup != "completed" {
@@ -118,12 +148,21 @@ func makeChildReport(parent string, w AgentWorker, child *Snapshot, cleanup stri
 	return r
 }
 
+func cloneSourceActionCount(n *int) *int {
+	if n == nil {
+		return nil
+	}
+	count := *n
+	return &count
+}
+
 func appendChildReport(s *Snapshot, r ChildReport) bool {
 	for _, old := range s.ChildReports {
 		if old.SourceRunID == r.SourceRunID && old.WorkerID == r.WorkerID && old.TaskID == r.TaskID && old.Visit == r.Visit && old.SourceHash == r.SourceHash {
 			return false
 		}
 	}
+	r.SourceActionCount = cloneSourceActionCount(r.SourceActionCount)
 	s.ChildReports = append(s.ChildReports, r)
 	return true
 }
@@ -168,6 +207,10 @@ func ChildReportReceipts(parent Snapshot, limit int) []ChildReport {
 		r.SourceStatus = "unavailable"
 		r.Findings = append([]string{}, r.Findings...)
 		r.Unresolved = append([]string{}, r.Unresolved...)
+		r.SupportingEvidenceIDs = slices.Clone(r.SupportingEvidenceIDs)
+		r.ArtifactEvidenceIDs = slices.Clone(r.ArtifactEvidenceIDs)
+		r.SourceActionCount = cloneSourceActionCount(r.SourceActionCount)
+		r.RecentActionRefs = slices.Clone(r.RecentActionRefs)
 		r.Remaining = cloneRemainingWork(r.Remaining)
 		r.Answers = append([]Answer(nil), r.Answers...)
 		for j := range r.Answers {
@@ -250,6 +293,13 @@ func writeChildReports(b *strings.Builder, reports []ChildReport) {
 	b.WriteString("\n## 子任务报告\n\n固定结算摘要仅引用原始子运行，不代表父运行重新执行或已通过验收。\n")
 	for _, r := range reports {
 		fmt.Fprintf(b, "\n### %s / visit %d\n\n%s\n\n来源：%s；Worker：%s；SHA256：%s；来源状态：%s；当前 visit：%t\n\n执行：%s；结果：%s；清理：%s；结论：%d；发现：%d\n\n报告：%s\n", r.TaskID, r.Visit, r.Summary, r.SourceRunID, r.WorkerID, r.SourceHash, r.SourceStatus, r.Current, r.RunStatus, r.ResultStatus, r.CleanupStatus, r.AnswerCount, r.FindingCount, r.ReportPath)
+		if r.SourceActionCount != nil {
+			fmt.Fprintf(b, "\n子运行账本有 %d 条 Action 记录（可跨 visit），以下是最近 %d 条的定位符，不代表外部接受或目标成功。\n\n", *r.SourceActionCount, len(r.RecentActionRefs))
+			for _, ref := range r.RecentActionRefs {
+				raw, _ := json.Marshal(ref)
+				fmt.Fprintf(b, "    %s\n", raw)
+			}
+		}
 		for _, v := range r.Findings {
 			fmt.Fprintf(b, "\n- 发现：%s\n", v)
 		}

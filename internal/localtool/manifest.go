@@ -13,6 +13,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -30,15 +32,18 @@ const (
 // Manifest is operator-owned configuration. It is never copied into a run
 // snapshot; only the model-facing definition and action invocation are saved.
 type Manifest struct {
-	Name               string            `json:"name"`
-	Disabled           bool              `json:"disabled,omitempty"`
-	Description        string            `json:"description,omitempty"`
-	GitHubURL          string            `json:"github_url,omitempty"`
-	LocalPath          string            `json:"local_path,omitempty"`
-	InputSchema        json.RawMessage   `json:"input_schema,omitempty"`
-	Command            string            `json:"command"`
+	Name        string          `json:"name"`
+	Disabled    bool            `json:"disabled,omitempty"`
+	Description string          `json:"description,omitempty"`
+	GitHubURL   string          `json:"github_url,omitempty"`
+	LocalPath   string          `json:"local_path,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Command     string          `json:"command"`
+	// Script is an operator-owned interpreter entry, resolved against InstallDir.
+	Script             string            `json:"script,omitempty"`
 	Args               []string          `json:"args,omitempty"`
 	Mode               Mode              `json:"mode,omitempty"`
+	InstallDir         string            `json:"install_dir,omitempty"`
 	Dir                string            `json:"dir,omitempty"`
 	Env                map[string]string `json:"env,omitempty"`
 	TimeoutSeconds     int               `json:"timeout_seconds,omitempty"`
@@ -86,6 +91,55 @@ func (m Manifest) StableID() string {
 	return "local_" + hex.EncodeToString(hash[:28])
 }
 
+// Prepare binds operator-owned code paths once, before a Run chooses its data
+// cwd. Legacy relative entries are based on the explicit Dir or service cwd.
+func (m Manifest) Prepare() (Manifest, error) {
+	if err := m.Validate(); err != nil {
+		return m, err
+	}
+	base := m.InstallDir
+	if base == "" {
+		base = m.Dir
+	}
+	if base == "" {
+		base = "."
+	}
+	base, err := filepath.Abs(base)
+	if err != nil {
+		return m, err
+	}
+	m.InstallDir = base
+	if m.Dir != "" {
+		m.Dir, err = filepath.Abs(m.Dir)
+		if err != nil {
+			return m, err
+		}
+	}
+	if !filepath.IsAbs(m.Command) {
+		if strings.ContainsAny(m.Command, `/\`) {
+			m.Command = filepath.Join(base, m.Command)
+		} else if found, lookupErr := exec.LookPath(m.Command); lookupErr == nil {
+			m.Command, err = filepath.Abs(found)
+			if err != nil {
+				return m, err
+			}
+		}
+	}
+	if m.Script != "" && !filepath.IsAbs(m.Script) {
+		m.Script = filepath.Join(base, m.Script)
+	}
+	m.Args = append([]string(nil), m.Args...)
+	env := make(map[string]string, len(m.Env))
+	for key, value := range m.Env {
+		env[key] = value
+	}
+	m.Env = env
+	if err = m.preparePythonPreset(base); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
 func (m Manifest) Definition() Definition {
 	schema := m.InputSchema
 	if len(schema) == 0 {
@@ -105,6 +159,9 @@ func (m Manifest) Invocation(arguments json.RawMessage) ([]string, string, error
 		return nil, "", fmt.Errorf("local tool arguments must be a JSON object")
 	}
 	command := []string{m.Command}
+	if m.Script != "" {
+		command = append(command, m.Script)
+	}
 	for _, argument := range m.Args {
 		if !strings.HasPrefix(argument, "{{") || !strings.HasSuffix(argument, "}}") {
 			command = append(command, argument)
@@ -150,6 +207,11 @@ func (m Manifest) Invocation(arguments json.RawMessage) ([]string, string, error
 }
 
 func (m Manifest) Request(runID, callID string, arguments json.RawMessage) (worker.Request, error) {
+	var err error
+	m, err = m.Prepare()
+	if err != nil {
+		return worker.Request{}, err
+	}
 	command, stdin, err := m.Invocation(arguments)
 	if err != nil {
 		return worker.Request{}, err

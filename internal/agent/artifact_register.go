@@ -23,7 +23,7 @@ func (s *Store) RegisterArtifact(in ArtifactRegistration) (ArtifactRef, error) {
 	if strings.TrimSpace(in.Path) == "" {
 		return ArtifactRef{}, fmt.Errorf("path is required")
 	}
-	path, err := filepath.Abs(in.Path)
+	path, err := absoluteFileAccessPath(in.Path)
 	if err != nil {
 		return ArtifactRef{}, err
 	}

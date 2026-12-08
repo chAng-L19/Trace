@@ -106,38 +106,39 @@ assert.match(renderExplorationDetail(hiddenRefs,'finding:ref-finding'),/data-act
 assert.match(renderExplorationDetail(hiddenRefs,'requirement:current'),/data-action="evidence-detail"[^>]*data-id="ref-only"/);
 const english={...snap,run:{...snap.run,goal:'English research goal'},plan:{tasks:[{id:'en-task',goal:'English plan',status:'pending'}]},findings:[{id:'en-finding',title:'English finding',impact:'English impact',status:'invalid',evidence_ids:['original']}],requirements:[{id:'en-check',description:'English check'}],result:{status:'incomplete',summary:'English report',evidence_ids:['result']}};
 const englishGraph=explorationData(english);
-assert.ok(englishGraph.nodes.every(n=>/\p{Script=Han}/u.test(n.summary)));
+assert.equal(englishGraph.nodes.find(n=>n.id==='finding:en-finding').summary,'English impact');
 for(const [id,title] of [['task:en-task','English plan'],['finding:en-finding','English finding'],['requirement:en-check','English check']])assert.equal(englishGraph.nodes.find(n=>n.id===id).title,title);
 assert.match(explorationGraph({snap:english}),/<span class="exploration-node-title">English plan<\/span>/);
 assert.match(explorationPreview(english),/<text x="12" y="21">English plan<\/text>/);
 assert.match(renderExplorationDetail(english,'task:en-task'),/<h3>English plan<\/h3>/);
 {
+  const prefix='Follow the shared instructions before examining ';
   const cases=[
     ['技术方向','核对 HTTP 响应','核对 HTTP 响应'],
-    ['sentence','Inspect the authentication response headers and compare redirect handling across the login and callback endpoints.','Inspect the authentication response headers and compare redirect handling across…',undefined,'Inspect the authenticati…'],
+    ['sentence',prefix+'source A','sentence · …'+(prefix+'source A').slice(-16)],
+    ['other',prefix+'source B','other · …'+(prefix+'source B').slice(-16)],
     ['compact','  Inspect\n HTTP\t headers  ','Inspect HTTP headers'],
-    ['escaped','Probe <img src=x> & HTTP','Probe <img src=x> & HTTP','Probe &lt;img src=x&gt; &amp; HTTP'],
-    ['long','𝒳HTTP'.repeat(17),'𝒳HTTP'.repeat(16)+'…',undefined,'𝒳HTTP'.repeat(4)+'𝒳HTT…'],
-    ['surrogate','a'.repeat(23)+'😀xyz','a'.repeat(23)+'😀xyz',undefined,'a'.repeat(23)+'😀…'],
-    ['blank',' \t\n ','探索方向'],
-    ['missing',undefined,'探索方向']
+    ['escaped','Probe <img src=x> & HTTP','Probe <img src=x> & HTTP'],
+    ['long','𝒳HTTP'.repeat(17),'long · …'+Array.from('𝒳HTTP'.repeat(17)).slice(-16).join('')],
+    ['surrogate','a'.repeat(23)+'😀xyz','a'.repeat(23)+'😀xyz'],
+    ['blank',' \t\n ','blank'], ['missing',undefined,'missing'],
+    ['named',prefix+'source C','Checking the source','Checking the source']
   ];
-  for(const [id,goal,title,escaped=title,short=escaped] of cases){
-    const snapshot={run:{id:'title-'+id,status:'running'},plan:{tasks:[{id,goal}]}};
-    const before=JSON.stringify(snapshot),data=explorationData(snapshot),node=data.nodes.find(n=>n.kind==='intent');
+  for(const [id,goal,title,savedTitle] of cases){
+    const snapshot={run:{id:'title-'+id,status:'running'},plan:{tasks:[{id,goal,title:savedTitle}]}};
+    const before=JSON.stringify(snapshot),node=explorationData(snapshot).nodes.find(n=>n.kind==='intent');
     assert.equal(node.title,title,id);
-    const raw=goal||'探索方向';
-    assert.equal(node.original.title,title===raw?'':raw,id+' preserves changed title originals');
     const full=explorationGraph({snap:snapshot}),preview=explorationPreview(snapshot),detail=renderExplorationDetail(snapshot,node.id);
-    assert.ok(full.includes('<span class="exploration-node-title">'+escaped+'</span>'),id+' visible full title');
-    assert.ok(full.includes('<span class="exploration-node-kind">探索方向</span>'),id+' keeps the category separate from its actual title');
-    assert.ok(preview.includes('data-chain-title="'+escaped+'"'),id+' preview chain title');
-    assert.ok(preview.includes('aria-label="'+escaped+'"'),id+' preview accessible title');
-    assert.ok(preview.includes('<text x="12" y="21">'+short+'</text>'),id+' visible preview title');
-    assert.ok(detail.includes('<h3>'+escaped+'</h3>'),id+' detail heading');
-    if(id==='sentence')assert.ok(detail.includes('<pre>'+goal+'</pre>'),'long English goal remains available in full');
-    for(const html of [full,preview,detail])assert.ok(!html.includes('<img src=x>'),id+' escapes title markup');
-    assert.equal(JSON.stringify(snapshot),before,id+' keeps the saved goal unchanged');
+    const escaped=title.replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+    assert.ok(full.includes('<span class="exploration-node-title">'+escaped+'</span>'),id);
+    assert.ok(full.includes('<span class="exploration-node-kind">探索方向</span>'),id);
+    assert.ok(preview.includes('data-chain-title="'+escaped+'"'),id);
+    assert.ok(preview.includes('探索方向 · '),id);
+    assert.ok(detail.includes('<h3>'+escaped+'</h3>'),id);
+    if(id==='sentence'||id==='named')assert.ok(detail.includes('<pre>'+goal+'</pre>'),id+' complete goal');
+    if(id==='surrogate')assert.ok(preview.includes('a'.repeat(23)+'😀…'),'no split surrogate');
+    for(const html of [full,preview,detail])assert.ok(!html.includes('<img src=x>'));
+    assert.equal(JSON.stringify(snapshot),before);
   }
 }
 assert.match(renderExplorationDetail(english,'task:en-task'),/English plan/);

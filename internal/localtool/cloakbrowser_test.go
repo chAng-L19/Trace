@@ -19,7 +19,14 @@ func TestCloakBrowserManifest(t *testing.T) {
 	if status.Available || status.Detail == "" || missing.Name != "" {
 		t.Fatal(status)
 	}
-	m := cloakBrowserManifest("python-fixture")
+	t.Setenv("PYTHONPATH", "")
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	python, _, _, detail := discoverPython(ctx)
+	if python == "" {
+		t.Fatal("Python runtime required for browser entrypoint regression: " + detail)
+	}
+	m := cloakBrowserManifest(python)
 	for _, token := range []string{"set_document", "set_content", "console/pageerror"} {
 		if !strings.Contains(m.Description, token) || !strings.Contains(string(m.InputSchema), token) {
 			t.Fatalf("browser capability contract missing %q", token)
@@ -30,8 +37,14 @@ func TestCloakBrowserManifest(t *testing.T) {
 	}
 	args := json.RawMessage(`{"code":"result=args","args":{"literal":"{{run_id}};$(do-not-interpolate)"}}`)
 	request, err := m.Request("run-one", "call", args)
-	if err != nil || request.Stdin != string(args)+"\n" || !reflect.DeepEqual(request.Env, []string{"CLOAKBROWSER_AUTO_UPDATE=false", "PYTHONIOENCODING=utf-8", "TRACE_BROWSER_RUN_ID=run-one"}) {
+	if err != nil || request.Stdin != string(args)+"\n" || !reflect.DeepEqual(request.Env, []string{"CLOAKBROWSER_AUTO_UPDATE=false", "PYTHONIOENCODING=utf-8", "PYTHONPATH=", "TRACE_BROWSER_RUN_ID=run-one"}) {
 		t.Fatalf("literal stdin/run environment: %+v %v", request, err)
+	}
+	if len(request.Command) != 4 || !filepath.IsAbs(request.Command[0]) || request.Command[1] != "-I" || request.Command[2] != "-c" || !strings.Contains(request.Command[3], "sys.path[:]=") {
+		t.Fatalf("installed Python entry/search path not frozen: %q", request.Command)
+	}
+	if !reflect.DeepEqual(m.Args, []string{"-c", cloakBrowserSource}) || len(m.Env) != 3 || m.Env["TRACE_BROWSER_RUN_ID"] != "{{run_id}}" {
+		t.Fatal("request mutated the reusable manifest", m)
 	}
 	if _, err := m.Request("", "call", args); err == nil {
 		t.Fatal("missing run identity")

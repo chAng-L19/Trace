@@ -58,3 +58,9 @@ execution completion and optional result assessments do not force checksum entry
 or corrective model turns. No second scheduler, runtime or graph ledger is imported.
 Fixed step budgets, retries of unknown effects and failure-triggered resource closure are not adopted.
 Existing Muteki and ARTEX source attributions continue to identify earlier adaptations.
+
+pi compaction adaptation (2026-12-07)
+Source: https://github.com/earendil-works/pi at 00ba0b04dd87c8b7b7db5b7c0434d327ff8f9c88.
+Adapted summary-only serialization, projected cut/turn-prefix selection and length-stop classification from
+packages/coding-agent/src/core/compaction/{utils,compaction}.ts and packages/ai/src/utils/overflow.ts.
+Copyright (c) 2026 Earendil Inc. MIT license retained in pi-MIT-2026.txt; earlier pi attribution remains above.

@@ -96,11 +96,11 @@ func TestFileMutationMissingTargetViaDirectoryAliasUsesOneKey(t *testing.T) {
 	if err := os.Symlink(realDir, alias); err != nil {
 		t.Skipf("symlink fixture: %v", err)
 	}
-	a, err := mutationPath(filepath.Join(realDir, "not-created", "target"))
+	a, err := mutationPath(filepath.Join(realDir, "not-created"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := mutationPath(filepath.Join(alias, "not-created", "target"))
+	b, err := mutationPath(filepath.Join(alias, "not-created"))
 	if err != nil || a != b {
 		t.Fatalf("missing alias keys differ: %s %s %v", a, b, err)
 	}
@@ -235,5 +235,35 @@ func BenchmarkFileMutationAtomicWritePaths(b *testing.B) {
 				}
 			})
 		})
+	}
+}
+
+func TestFileMutationMissingParentDoesNotCollapseDotDot(t *testing.T) {
+	dir := t.TempDir()
+	report := filepath.Join(dir, "report")
+	if err := os.WriteFile(report, []byte("original"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"missing/../report", "report/../report", "missing/leaf", "missing/"} {
+		path := dir + string(os.PathSeparator) + filepath.FromSlash(suffix)
+		if _, err := mutationPath(path); err == nil {
+			t.Fatalf("accepted missing/non-directory parent: %s", path)
+		}
+		for _, name := range []string{"edit", "write"} {
+			if _, err := fileOperation(name, FileRequest{Path: path, Content: "wrong", OldText: "original", NewText: "wrong"}); err == nil {
+				t.Fatalf("%s accepted %s", name, path)
+			}
+		}
+	}
+	data, err := os.ReadFile(report)
+	if err != nil || string(data) != "original" {
+		t.Fatal("existing report mutated", string(data), err)
+	}
+	info, err := os.Stat(report)
+	if err != nil || info.Mode().Perm() != 0640 {
+		t.Fatal("existing report mode changed", info, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "missing")); !os.IsNotExist(err) {
+		t.Fatal("missing parent synthesized", err)
 	}
 }

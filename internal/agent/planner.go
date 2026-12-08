@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -60,11 +61,12 @@ type PlanTask struct {
 	Error              string                    `json:"error,omitempty"`
 }
 type PlanState struct {
-	WorkProgress    []WorkProgress `json:"work_progress,omitempty"`
-	Capacity        int            `json:"capacity"`
-	ReasonedThrough int            `json:"reasoned_through"`
-	Tasks           []PlanTask     `json:"tasks"`
-	Frontier        []string       `json:"frontier"`
+	ContinuousDispatch []string       `json:"continuous_dispatch,omitempty"`
+	WorkProgress       []WorkProgress `json:"work_progress,omitempty"`
+	Capacity           int            `json:"capacity"`
+	ReasonedThrough    int            `json:"reasoned_through"`
+	Tasks              []PlanTask     `json:"tasks"`
+	Frontier           []string       `json:"frontier"`
 }
 
 var errWorkerCapacity = errors.New("worker capacity reached")
@@ -419,6 +421,13 @@ func (a *Agent) updatePlan(id string, tasks []PlanTask, mode string, capacity in
 				}
 			}
 		}
+		// Only a task present before and after the edit keeps its selection.
+		// This also drops stale selections in old snapshots on a same-ID append.
+		s.Plan.ContinuousDispatch = slices.DeleteFunc(s.Plan.ContinuousDispatch, func(id string) bool {
+			_, existed := old[id]
+			_, kept := byID[id]
+			return !existed || !kept
+		})
 		s.Plan.Tasks = tasks
 		if s.Plan.Capacity == 0 && (!modelCall || len(tasks) > 0) {
 			s.Plan.Capacity = defaultWorkerCapacity(s)
@@ -460,6 +469,9 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 	snapshot, err := update(id, func(s *Snapshot) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if ctx.Value(continuedDispatchKey{}) == true && !hasString(s.Plan.ContinuousDispatch, taskID) {
+			return &schedulingCandidateChangedError{TaskID: taskID}
 		}
 		if err := a.checkTaskAdmissionLocked(s); err != nil {
 			return err
@@ -544,8 +556,11 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 			if err := a.checkContinuationsLocked(s, *t); err != nil {
 				return err
 			}
-			if err := a.claimResourcesLocked(s, *t, local && childID == ""); err != nil {
+			if err := a.claimResourcesLocked(ctx, s, *t, local && childID == "", childID != ""); err != nil {
 				return err
+			}
+			if childID != "" && a.beforeDispatchClaim != nil {
+				a.beforeDispatchClaim(ctx, id)
 			}
 			if err := a.checkDispatchWindowLocked(s); err != nil {
 				return err
@@ -563,6 +578,9 @@ func (a *Agent) claimTaskWithChild(ctx context.Context, id, taskID, workerID str
 			}
 			if local && !sameWorkerModel(binding, s.Run.ModelSelection) {
 				return fmt.Errorf("local task model route differs from its current worker; dispatch after capacity is available")
+			}
+			if err := ctx.Err(); err != nil {
+				return err
 			}
 			t.ModelBinding = binding
 			t.LocalExecution, t.LocalWorkerVisit = local, 0
@@ -722,6 +740,13 @@ func (a *Agent) DispatchFrontierResult(ctx context.Context, id string) (Frontier
 }
 
 func (a *Agent) dispatchFrontierResult(ctx, lifetime context.Context, id string) (FrontierDispatchResult, error) {
+	return a.dispatchSelectedFrontier(ctx, lifetime, id, false)
+}
+
+func (a *Agent) dispatchSelectedFrontier(ctx, lifetime context.Context, id string, continued bool) (FrontierDispatchResult, error) {
+	if err := errors.Join(ctx.Err(), lifetime.Err()); err != nil {
+		return FrontierDispatchResult{}, err
+	}
 	s, err := a.store.Load(id)
 	if err != nil {
 		return FrontierDispatchResult{}, err
@@ -731,11 +756,18 @@ func (a *Agent) dispatchFrontierResult(ctx, lifetime context.Context, id string)
 		result.State = "waiting_for_worker"
 	}
 	frontier := append([]string(nil), s.Plan.Frontier...)
+	if continued {
+		ctx = context.WithValue(ctx, continuedDispatchKey{}, true)
+		frontier = filterContinuedFrontier(s.Plan, frontier)
+	}
 	done := make(map[string]bool, len(s.Plan.Tasks))
 	for _, task := range s.Plan.Tasks {
 		done[task.ID] = taskDone(task)
 	}
 	for _, task := range s.Plan.Tasks {
+		if continued && !hasString(s.Plan.ContinuousDispatch, task.ID) {
+			continue
+		}
 		if task.Status != "pending" && task.Status != "blocked_capability" {
 			continue
 		}
@@ -747,7 +779,7 @@ func (a *Agent) dispatchFrontierResult(ctx, lifetime context.Context, id string)
 		}
 		if len(missing) > 0 {
 			result.Blockers = append(result.Blockers, DispatchBlocker{task.ID, "dependency", "dependency_or_plan_change", strings.Join(missing, ", ")})
-		} else if task.Status == "blocked_capability" {
+		} else if task.Status == "blocked_capability" && (!continued || hasString(s.Plan.ContinuousDispatch, task.ID)) {
 			frontier = append(frontier, task.ID)
 		}
 	}
@@ -787,6 +819,9 @@ func (a *Agent) dispatchFrontierResult(ctx, lifetime context.Context, id string)
 			// There may be no candidate after its last attempt was retired.
 			// An empty frontier is not a receipt for a remaining obligation.
 			for _, work := range s.Plan.WorkProgress {
+				if continued && !hasString(s.Plan.ContinuousDispatch, work.TaskID) {
+					continue
+				}
 				if work.Status != "verified" {
 					result.Blockers = append(result.Blockers, DispatchBlocker{work.TaskID, "unverified_work", "evidence_or_plan_change", work.ItemID + ": " + work.Status})
 				}

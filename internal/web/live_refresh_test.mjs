@@ -190,7 +190,7 @@ console.log('Frontend review: single-flight reads, explicit invalidation, stale 
   assert.equal(h.state.snap.run.event_seq,21,'the next committed frame is still applied');
   assert.equal(h.calls.length,2,'replayed semantic frames do not trigger redundant workspace reads');
 }
-// Event locators read the requested persisted page directly, without first
+// Event locators read the exact persisted event directly, without first
 // fetching the latest page. Invalid locators retain the normal latest view.
 for(const event of ['42','invalid','']){
   const calls=[],target={open:false,scrollIntoView(){},setAttribute(){},focus(){}},state={selected:'old',page:'history'},ctx=createContext({state,source:null,refreshTimer:null,revision:0,navigation:0,detailRevision:0,runViews:new Map(),runViewFields:[],URLSearchParams,cancelRunReads(){},clearTimeout(){},sessionStorage:{setItem(){}},location:{hash:''},history:{pushState(){}},runLink:id=>'#history/'+id,render(){},refreshRun:async id=>{state.snap=snapshot(id,100);state.runLoading=false},subscribe(){ctx.source={}},runManagement:{reconcile:async()=>null},api:async path=>{calls.push(path);return {events:[{sequence:42}]}},document:{getElementById:()=>target},notice(){}});
@@ -198,8 +198,14 @@ for(const event of ['42','invalid','']){
   vm.runInContext(app.slice(app.indexOf('async function revealDeepLink('),app.indexOf('async function mutate(')),ctx);
   ctx.link={tab:'events',event};await vm.runInContext("selectRun('a','history',{deepLink:link})",ctx);
   assert.equal(state.runError,'');assert.equal(calls.length,1,event+' uses one event page read');
-  if(event==='42'){assert.match(calls[0],/before=43/);assert.doesNotMatch(calls[0],/summary=true/);assert.equal(target.open,true)}
-  else {assert.doesNotMatch(calls[0],/before=/);assert.match(calls[0],/summary=true/)}
+  if(event==='42'){
+    assert.equal(calls[0],'/runs/a/events/history?limit=100&event=42');
+    assert.doesNotMatch(calls[0],/before=|summary=true/);assert.equal(target.open,true);
+    calls.length=0;await vm.runInContext('loadEventHistory(43)',ctx);
+    assert.deepEqual(calls,['/runs/a/events/history?limit=100&before=43'],'ordinary paging retains its source Run and before cursor');
+    assert.equal(state.eventHistory.events[0].sequence,42);
+  }
+  else {assert.match(calls[0],/^\/runs\/a\/events\/history\?/);assert.doesNotMatch(calls[0],/before=|event=/);assert.match(calls[0],/summary=true/)}
 }
 // Cold deep links render the requested run once. A slow config read updates
 // model/provider labels without serializing the settled transcript again.

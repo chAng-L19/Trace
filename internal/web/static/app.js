@@ -4,6 +4,7 @@ import {projectEvent,mergePreview,isPreviewEvent} from './live.js';
 import {workerMessageInput} from './workers.js';
 import {renderExplorationDetail,resolveEvidenceReference,updateExplorationSearch,locateExploration,mountExploration,explorationControl,selectExplorationChain} from './exploration.js';
 import {evidenceDetail} from './evidence.js';
+import {timelineSources,readTimeline,recordedActionDetail} from './event-timeline.js';
 import {createChainEvents} from './evidence-chain-events.js';
 import {evidenceKey,catalogVisible,catalogDetail,runDeleteForm,evidenceDeleteForm} from './evidence-manager.js';
 import {readable,rawDetails} from './presentation.js';
@@ -95,7 +96,7 @@ function applyPending(){
 async function saveConfig(next,quiet=false,options={}){const notice=scopedNotice();const result=await api('/config','PUT',next,{headers:configHeaders(options.revision??state.config?.revision)});searchSourceProbe.invalidate();providerProbe.saved(next,result.config);settingsLoader.saved(result.config,{...options,modelOnly:!!result.model_only});await loadSettings();if(!quiet)notice(result.cleanup_error?`配置已保存；旧连接清理异常：${result.cleanup_error}`:state.settingsError?'配置已保存；本页资源刷新失败，请重试':result.model_only?'模型配置已保存；新运行使用当前默认，已有运行保留模型绑定，后续恢复读取该连接最新密钥。':'配置已保存；相关工具目录与连接状态已更新',!!result.cleanup_error||!!state.settingsError);return result}
 
 const dirtyRuns=new Set(),runLoads=new Map(),runViews=boundedCache(32),requestDetails=boundedCache(24,4*1024*1024),requestLoads=new Map(),runControllers=new Map();
-function cancelRunReads(){workerCapacity.reset();delivery.close();conversationHistory.cancel();for(const controller of runControllers.values())controller.abort();runControllers.clear();runLoads.clear();for(const flight of requestLoads.values())flight.controller.abort();requestLoads.clear();dirtyRuns.clear();state.workspaceReadAt=undefined}
+function cancelRunReads(){state.jointHistory?.controller.abort();state.jointHistory=null;workerCapacity.reset();delivery.close();conversationHistory.cancel();for(const controller of runControllers.values())controller.abort();runControllers.clear();runLoads.clear();for(const flight of requestLoads.values())flight.controller.abort();requestLoads.clear();dirtyRuns.clear();state.workspaceReadAt=undefined}
 let listLoad,paintFrame,listDirty=false;
 function paintSoon(){if(!paintFrame)paintFrame=setTimeout(()=>{paintFrame=null;if(state.page!=='history'||!state.historyDetail||state.taskTab!=='activity'||!state.snap)return;const element=document.querySelector('.conversation'),start=uiNow(),patch=measureUI('stream-serialize',()=>conversationPreview(state.snap,{lazy:true}));measureUI('stream-reconcile',()=>{if(!patchConversationPreview(element,patch))patchLive(element,conversation(state.snap,{lazy:true}))});performanceSample('stream-paint',start,{sequence:state.snap.run.event_seq});const seq=$('#event-seq');if(seq)seq.textContent=state.snap.run.event_seq},50)}
 async function refreshList(invalidate=false){
@@ -180,10 +181,10 @@ async function selectRun(id,page=state.page,{replace=false,deepLink,force=false}
   try{await refreshRun(id);if(rev!==revision||nav!==navigation)return;if(!source)subscribe();if(!deepLink&&state.messageCursor&&state.taskTab==='activity')await conversationHistory.load(state.messageCursor);if(rev!==revision||nav!==navigation)return;if(state.taskTab==='events'&&!deepLink?.event)await loadEventHistory();if(state.taskTab==='evidence'){await loadCatalog();if(rev!==revision||nav!==navigation)return;render()}if(rev!==revision||nav!==navigation)return;await revealDeepLink();runManagement.reconcile(id).then(ack=>{if(ack&&state.selected===id&&rev===revision&&nav===navigation){state.messageAck={run:id,text:'上次提交已核对：'+ack.status};render()}}).catch(()=>{})}
   catch(error){if(rev===revision){state.runLoading=false;state.runError=error.message;render()}}
 }
-async function loadEventHistory(before){
+async function loadEventHistory(before,event){
   const id=state.selected,request=state.eventHistoryRequest=(state.eventHistoryRequest||0)+1;
   state.eventsLoading=true;state.eventsError='';render();
-  const params=new URLSearchParams({limit:'100'});if(before)params.set('before',before);if(state.eventFilter)params.set('type',state.eventFilter);if(state.eventQuery)params.set('query',state.eventQuery);if(!state.eventsRaw)params.set('summary','true');
+  const params=new URLSearchParams({limit:'100'});if(event)params.set('event',event);else if(before)params.set('before',before);if(state.eventFilter)params.set('type',state.eventFilter);if(state.eventQuery)params.set('query',state.eventQuery);if(!state.eventsRaw)params.set('summary','true');
   try{const page=await api(`/runs/${id}/events/history?${params}`);if(id!==state.selected||request!==state.eventHistoryRequest)return;state.eventHistory=page;state.eventsLoading=false;render()}
   catch(error){if(id===state.selected&&request===state.eventHistoryRequest){state.eventsLoading=false;state.eventsError=error.message;render()}}
 }
@@ -204,7 +205,7 @@ async function revealDeepLink(){
   if((link.call||link.request)&&!link.message){try{await conversationHistory.load({...link.request?{request:link.request}:{},...link.call?{call:link.call}:{}},'start')}catch(error){if(error.status!==404)throw error}if(id!==state.selected||rev!==revision||nav!==navigation)return;await dispatch(link.call?'action-detail':'request-detail',{dataset:{id:link.call,request:link.request}});return}
   if(link.event){
     const sequence=Number(link.event);if(!Number.isSafeInteger(sequence)||sequence<1){await loadEventHistory();return}
-    state.eventsRaw=true;state.eventFilter='';state.eventQuery='';await loadEventHistory(sequence+1);if(id!==state.selected||rev!==revision||nav!==navigation)return;target=document.getElementById('event-'+sequence);if(target)target.open=true;
+    state.eventsRaw=true;state.eventFilter='';state.eventQuery='';await loadEventHistory(undefined,sequence);if(id!==state.selected||rev!==revision||nav!==navigation)return;target=document.getElementById('event-'+sequence);if(target)target.open=true;
   }
   if(target){const pane=target.closest?.('[data-scroll]');if(pane){pane.scrollTop+=target.getBoundingClientRect().top-pane.getBoundingClientRect().top-(pane.clientHeight-target.getBoundingClientRect().height)/2}else target.scrollIntoView({block:'center',inline:'nearest'});target.setAttribute('tabindex','-1');target.focus({preventScroll:true})}
   else if(link.message||link.request||link.call||link.event)notice('此定位记录不在当前视图中；原身份保留在地址栏，可从原始事件核对');
@@ -260,8 +261,22 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='search-source-probe')return searchSourceProbe.start(el.dataset.source);
   if(action==='provider-probe-cancel'){providerProbe.cancel();return}
   if(action==='open-evidence'){conversationHistory.cancel();state.evidenceTab=el.dataset.tab||'evidence';state.taskTab=state.evidenceTab;state.historyDetail=true;state.page='history';navigation++;history.replaceState(null,'','#history/'+encodeURIComponent(state.selected));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}return}
-  if(action==='task-tab'){conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
+  if(action==='task-tab'){conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!=='events'){state.jointHistory?.controller.abort();state.jointHistory=null}if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
   if(action==='run-retry'){await selectRun(id,'history',{replace:true,force:true});return}
+  if(action==='joint-history'){
+    state.jointHistory?.controller.abort();const sources=timelineSources(state),job={run:state.selected,loading:true,total:sources.length,controller:new AbortController()};
+    state.jointHistory=job;render();
+    try{job.pages=await readTimeline(sources,api,job.controller.signal)}catch(error){if(!job.controller.signal.aborted)throw error}finally{job.loading=false;if(state.jointHistory===job)render()}
+    return;
+  }
+  if(action==='recorded-action'){
+    const {run,call,request,event,parentRun,parentTask}=el.dataset,params=new URLSearchParams({recorded:'true'});
+    if(event)params.set('event',event);if(request)params.set('request',request);
+    if(parentRun!==undefined||parentTask!==undefined){params.set('parent_run_id',parentRun||'');params.set('parent_task_id',parentTask||'')}
+    const token=++detailRevision,nav=navigation,tab=state.taskTab;
+    try{const action=await api('/runs/'+encodeURIComponent(run)+'/actions/'+encodeURIComponent(call)+'?'+params);if(token===detailRevision&&nav===navigation&&tab===state.taskTab)showDetail('原始 Action / CAS',recordedActionDetail(run,event,action,el.dataset.visit))}
+    catch(error){if(token===detailRevision&&nav===navigation&&tab===state.taskTab)showDetail('原始 Action 未读取',`<p class="inline-error">${esc(error.message)}</p><p>运行 ${esc(run)} · 调用 ${esc(call)}。未以其他请求、会话或消息补造 Action。</p>`)}return;
+  }
   if(action==='events-page'){await loadEventHistory(el.dataset.before);return}
   if(action==='events-mode'){state.eventsRaw=!state.eventsRaw;if(!state.eventsRaw&&['model_stream','tool_output','task_claimed'].includes(state.eventFilter))state.eventFilter='';await loadEventHistory();return}
   if(action==='child-preview'){const target=el.dataset.id;state.snap.childPreviews??={};if(state.snap.childPreviews[target]){delete state.snap.childPreviews[target];return}const parent=id,rev=revision,nav=navigation,child=await api('/runs/'+encodeURIComponent(target)+'?view=workspace');if(state.selected===parent&&rev===revision&&nav===navigation&&state.snap){state.snap.childPreviews??={};if(child.run.parent_run_id!==parent)throw new Error('子运行来源与当前运行不一致');state.snap.childPreviews[target]=child}return}
@@ -358,7 +373,7 @@ async function submit(form){const notice=scopedNotice();
   const id=state.selected;
   if(form.id.startsWith('chain-')){await chainEvents.submit(form);return}
   if(form.id==='run-delete-form'){
-    const nav=navigation,request=detailRevision,target=form.dataset.run,mode=form.querySelector('#run-delete-mode').value,result=await api('/runs/'+encodeURIComponent(target),'DELETE',{mode});for(const rid of result.run_ids||[target])forgetDeletedRun(rid);if(nav===navigation&&request===detailRevision)$('#detail-dialog').close();await refresh();notice(result.cleanup_warning||(result.permanent?'会话及 '+((result.run_ids||[]).length-1)+' 个 Worker 子运行已永久删除':'会话已隐藏，历史和证据保留；可在“已隐藏会话”中永久删除'),!!result.cleanup_warning,nav===navigation&&request===detailRevision);return;
+    const nav=navigation,request=detailRevision,target=form.dataset.run,mode=form.querySelector('#run-delete-mode').value,result=await api('/runs/'+encodeURIComponent(target),'DELETE',mode==='permanent'&&form.querySelector('#run-delete-files').checked?{mode,delete_files:true}:{mode});for(const rid of result.run_ids||[target])forgetDeletedRun(rid);if(nav===navigation&&request===detailRevision)$('#detail-dialog').close();await refresh();notice(result.cleanup_warning||(result.permanent?'会话及 '+((result.run_ids||[]).length-1)+' 个 Worker 子运行已永久删除':'会话已隐藏，历史和证据保留；可在“已隐藏会话”中永久删除'),!!result.cleanup_warning,nav===navigation&&request===detailRevision);return;
   }
   if(form.id==='catalog-delete-form'){
     const nav=navigation,request=detailRevision,failures=[],keys=JSON.parse(form.dataset.keys);let deleted=0;

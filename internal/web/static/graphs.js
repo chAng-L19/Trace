@@ -40,7 +40,7 @@ export {explorationGraph} from './exploration.js';
 export function explorationPreview(snap){
   const all=explorationData(snap),mainline=explorationProjection(all,{taskLimit:8});
   const tasks=all.nodes.filter(n=>n.kind==='intent'),shown=mainline.nodes.filter(n=>n.kind==='intent');
-  const nodes=mainline.nodes.map(n=>({id:n.id,column:0,title:n.title,subtitle:n.state,status:n.kind,action:'exploration-detail',attrs:`data-current="true" data-id="${esc(n.id)}"`,page:'activity'}));
+  const nodes=mainline.nodes.map(n=>({id:n.id,column:0,title:n.title,subtitle:n.kindLabel+' · '+n.state,status:n.kind,action:'exploration-detail',attrs:`data-current="true" data-id="${esc(n.id)}"`,page:'activity'}));
   const edges=mainline.edges.map(e=>({...e,label:e.relation}));
   return `<div class="exploration-preview" data-exploration-run="${esc(snap.run.id)}" data-exploration-preview="true" aria-label="探索链路简图"><div class="exploration-selection"><span class="note">点击连线高亮 · 右下角拖动尺寸</span>${btn('exploration-control','清除高亮','data-command="clear"')}</div>${graph(nodes,edges,'workspace-lineage',explorationViewStyle(snap.run.id,true),snap.run.id)}</div><p class="note">当前快照：${tasks.length} 个方向 · ${childReportCounts(snap)}；简图显示 ${shown.length} 个当前方向；省略 ${tasks.length-shown.length} 个方向。${workProgressSummary(snap.plan?.work_progress)}默认当前方向与结论及引用来源；工作项、判据、回执和历史按需读取，完整探索图保留全量视图和搜索。拖动空白平移；连线只表示已保存的关系。</p>`;
 

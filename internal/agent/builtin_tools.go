@@ -45,7 +45,7 @@ func builtinDefinitions() []ToolDefinition {
 	add("task_retry", "Reopen a failed child task only after cleanup completed and its ledger proves zero actions. Preserves the old attempt and never replays executed actions; use worker_dispatch afterwards.", map[string]any{"task_id": str()}, "task_id")
 	add("task_dispose", "Explicitly close unfinished, settled work without replaying effects or deleting evidence. blocked/abandoned remain failures for legacy Runs. With an explicit immutable root_contract, a fully settled stage may be retired without claiming the root acceptance passed. superseded requires an existing replacement preserving the same goal and acceptance contract; replan pending dependencies explicitly, since the old ID never becomes a successful dependency. Live workers or unknown cleanup reject disposition.", map[string]any{"task_id": str(), "status": map[string]any{"type": "string", "enum": []string{"blocked", "abandoned", "superseded"}}, "reason": str(), "replacement_task_id": str()}, "task_id", "status", "reason")
 	add("task_complete", "Conclude an owned task in this Run's plan; only the owning parent Run may complete its parent task, using its held claim identity. Dispatched child tasks are settled by the worker lifecycle. A child must not claim/complete a task in the parent's plan; finish with a final result or explicitly yield a concrete next action. verified requires real execution evidence and the business predicate.", map[string]any{"task_id": str(), "worker_id": str(), "status": str(), "evidence_ids": array()}, "task_id", "worker_id", "status")
-	add("worker_dispatch", "Dispatch a ready task by task_id, or omit task_id to dispatch the priority frontier within the configured root-tree admission ceiling (shared by nested workers); pending tasks beyond capacity do not start workers or model requests. With task_id returns the child; without it returns workers, state and any blockers.", map[string]any{"task_id": str()})
+	add("worker_dispatch", "Dispatch a ready task by task_id, or omit task_id to dispatch the priority frontier within the configured root-tree admission ceiling (shared by nested workers); pending tasks beyond capacity do not start workers or model requests. With continuous omitted, task_id returns the child; omitting task_id returns a frontier receipt (workers array, state, optional blockers). With continuous=true, select this task for continued dispatch during other tool execution, or select the current unfinished task set if task_id is omitted. Both forms return a frontier receipt, including when blocked; later additions are not selected. continuous=false clears the selection and returns an empty workers array and state continuous_dispatch_stopped without dispatching or cancelling workers.", map[string]any{"task_id": str(), "continuous": map[string]any{"type": "boolean"}})
 	add("worker_status", "Read current child runs, messages and task frontier.", map[string]any{})
 	add("worker_history", "Read an explicit bounded page of this Run worker messages, workers or tasks. open_help=true pages unresolved help in current snapshot order. parent=true reads the registered parent shared ledger; omitted current-view records are not resolved or deleted.", map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"messages", "workers", "tasks"}}, "offset": integer(), "limit": integer(), "open_help": map[string]string{"type": "boolean"}, "parent": map[string]string{"type": "boolean"}}, "kind")
 	add("worker_yield", "Yield the current child visit with a concrete next action, including an explicit handoff after a checked result. Prefer checkpoint as JSON WorkerHandoff: subject, instance, progress, findings[], negative_results[], next_action, evidence_ids[]; non-JSON text is retained as next_action for compatibility. Evidence IDs identify source records; missing or changed sources remain diagnostics. Checkpoint is handoff context, never new evidence or task completion. Releases the slot after cleanup; parent may resume the same worker/run later.", map[string]any{"reason": str(), "checkpoint": str()}, "reason", "checkpoint")
@@ -88,6 +88,11 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 		if err := decodeBuiltin(call.Arguments, &in); err != nil {
 			return nil, err
 		}
+		path, err := a.store.runFilePath(id, in.Path)
+		if err != nil {
+			return nil, err
+		}
+		in.Path = path
 		return a.store.RegisterArtifact(in)
 	case "tool_search", "tool_select":
 		return a.toolDirectory(call.Name, id, call.Arguments)
@@ -151,6 +156,11 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 				}
 			}
 		}
+		path, err := a.store.runFilePath(id, r.Path)
+		if err != nil {
+			return nil, err
+		}
+		r.Path = path
 		return fileOperation(call.Name, r)
 	case "artifact_read":
 		var r struct {
@@ -276,10 +286,20 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 		return planTask(&s, r.TaskID)
 	case "worker_dispatch":
 		var r struct {
-			TaskID string `json:"task_id"`
+			TaskID     string `json:"task_id"`
+			Continuous *bool  `json:"continuous"`
 		}
 		if err := decodeBuiltin(call.Arguments, &r); err != nil {
 			return nil, err
+		}
+		if r.Continuous != nil {
+			if err := a.setContinuedDispatch(ctx, id, r.TaskID, *r.Continuous); err != nil {
+				return nil, err
+			}
+			if !*r.Continuous {
+				return FrontierDispatchResult{Workers: []AgentWorker{}, State: "continuous_dispatch_stopped"}, nil
+			}
+			return a.dispatchSelectedFrontier(ctx, context.Background(), id, true)
 		}
 		// Child lifetime follows the persisted parent status, not the tool call
 		// context, which ends immediately after dispatch returns.

@@ -432,8 +432,12 @@ func (a *Agent) executeProcess(ctx context.Context, id, callID string, command [
 		if limitErr != nil {
 			return ToolResult{ExitCode: -1, Error: limitErr.Error(), WorkerStatus: worker.StatusNotStarted}
 		}
+		dir, err := a.store.ensureRunWorkdir(id)
+		if err != nil {
+			return ToolResult{ExitCode: -1, Error: err.Error(), WorkerStatus: worker.StatusNotStarted}
+		}
 		emit, drain := a.outputEvents(id, callID)
-		output, runErr := worker.Run(toolCtx, worker.Request{Resources: limits, Env: execResourceEnvironment(limits), RunID: id, RequestID: currentRequestID(&snapshot), CallID: callID, Command: command, ShellCommand: shellCommand, CaptureDir: filepath.Join(a.store.root, "artifacts"), OnOutput: emit})
+		output, runErr := worker.Run(toolCtx, worker.Request{Dir: dir, Resources: limits, Env: execResourceEnvironment(limits), RunID: id, RequestID: currentRequestID(&snapshot), CallID: callID, Command: command, ShellCommand: shellCommand, CaptureDir: filepath.Join(a.store.root, "artifacts"), OnOutput: emit})
 		executionEndedAt := time.Now().UTC()
 		runErr = errors.Join(runErr, drain())
 		// Keep the established exec result contract: an observed interrupted
@@ -464,6 +468,12 @@ func (a *Agent) executeLocal(ctx context.Context, id string, call ToolCall, mani
 		request, requestErr := manifest.Request(id, call.ID, json.RawMessage(call.Arguments))
 		if requestErr != nil {
 			return ToolResult{ExitCode: -1, Error: requestErr.Error()}
+		}
+		if request.Dir == "" {
+			request.Dir, requestErr = a.store.ensureRunWorkdir(id)
+			if requestErr != nil {
+				return ToolResult{ExitCode: -1, Error: requestErr.Error(), WorkerStatus: worker.StatusNotStarted}
+			}
 		}
 		emit, drain := a.outputEvents(id, call.ID)
 		request.OnOutput = emit
@@ -697,9 +707,21 @@ func (a *Agent) executeActionWithResourceIdentity(ctx context.Context, id, callI
 	if actionIndex < 0 || uncertain || isStopped(snap.Run.Status) {
 		return snap, nil
 	}
+	var stopDispatch func() error
+	var dispatchErr error
+	if len(snap.Plan.ContinuousDispatch) > 0 && (adapter == "exec" || adapter == "local" || adapter == "mcp") {
+		active := snap.Actions[actionIndex]
+		live := continuedToolSource{RequestID: active.RequestID, CallID: active.CallID, StartedAt: active.StartedAt, Owners: append([]executorOwner(nil), ownership...)}
+		dispatchCtx := context.WithValue(ctx, continuedToolKey{}, live)
+		stopDispatch, dispatchErr = a.startContinuedDispatch(dispatchCtx, id)
+	}
 	result := execute()
+	if stopDispatch != nil {
+		dispatchErr = errors.Join(dispatchErr, stopDispatch())
+	}
 	captures := []string{result.StdoutPath, result.StderrPath}
 	retainedError := func(err error) error {
+		err = errors.Join(err, dispatchErr)
 		var paths []string
 		for _, path := range captures {
 			if path != "" {
@@ -761,7 +783,8 @@ func (a *Agent) executeActionWithResourceIdentity(ctx context.Context, id, callI
 		}
 	}
 	if adapter == "exec" && toolCleanupError(snap) != nil {
-		return a.reconcileExecResourcesLocked(id, worker.ReconcileResourceOwner)
+		settled, cleanupErr := a.reconcileExecResourcesLocked(id, worker.ReconcileResourceOwner)
+		return settled, errors.Join(cleanupErr, dispatchErr)
 	}
-	return snap, nil
+	return snap, dispatchErr
 }

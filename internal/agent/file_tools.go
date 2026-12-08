@@ -28,7 +28,7 @@ func fileOperation(name string, r FileRequest) (any, error) {
 	if r.Path == "" {
 		return nil, fmt.Errorf("path is required")
 	}
-	path, err := filepath.Abs(r.Path)
+	path, err := absoluteFileAccessPath(r.Path)
 	if err != nil {
 		return nil, err
 	}

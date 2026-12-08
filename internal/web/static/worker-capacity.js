@@ -1,10 +1,10 @@
 // A separate read-only projection: never block initial workspace/SSE reads and
 // never scan a tree for token preview events. A stale navigation cannot paint.
 export function createWorkerCapacity({api,getRun,getElement,schedule=setTimeout,cancel=clearTimeout}){
- let selected='',flight=null,controller=null,dirty=false,value=null,timer,epoch=0,foregrounds=0;
+ let selected='',flight=null,controller=null,dirty=false,value=null,receivedAt='',timer,epoch=0,foregrounds=0;
  const paint=()=>{
   const el=getElement();if(!el)return;
-  el.textContent=value?`整树 Worker ${value.active} / ${value.capacity}`:'整树 Worker · 待读取';
+  el.textContent=value?`整树 Worker ${value.active} / ${value.capacity} · 最近读取 ${receivedAt}`:'整树 Worker · 待读取';
   el.title=value?`根会话 ${value.root_run_id}；未确认清理仍占用名额`:'整树并发状态独立读取';
  };
  function reset(){epoch++;foregrounds=0;cancel(timer);controller?.abort();controller=null;selected=getRun();flight=null;dirty=false;value=null;paint()}
@@ -26,7 +26,7 @@ export function createWorkerCapacity({api,getRun,getElement,schedule=setTimeout,
     try{
      const next=await api('/runs/'+encodeURIComponent(owner)+'/worker-capacity','GET',undefined,{signal:abort.signal});
      if(selected!==owner||getRun()!==owner||abort.signal.aborted)continue;
-     value=next;paint();
+     value=next;receivedAt=new Date().toLocaleTimeString('zh-CN',{hour12:false});paint();
     }catch(error){if(!abort.signal.aborted&&getRun()===owner){value=null;paint();const el=getElement();if(el)el.title='整树状态读取失败，请刷新重试'}}
    }
   })().finally(()=>{if(flight===work){flight=null;controller=null;if(value?.active>0&&getRun()===owner)timer=schedule(refresh,5000)}});

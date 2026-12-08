@@ -442,9 +442,35 @@ func TestReservedRunCreationDoesNotOverwrite(t *testing.T) {
 	}
 }
 
+func TestCancelledFrontierCreatesNoReservation(t *testing.T) {
+	a, store, id, provider := dispatchFailureFixture(t)
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, contexts := range [][2]context.Context{{context.Background(), stopped}, {stopped, context.Background()}} {
+		if _, err := a.dispatchFrontierResult(contexts[0], contexts[1], id); !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled frontier: %v", err)
+		}
+	}
+	if _, err := a.dispatchTask(context.Background(), stopped, id, "work"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled lifetime: %v", err)
+	}
+	s, err := store.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.HasActiveWorkers() || provider.calls.Load() != 0 || len(s.Workers) != 0 {
+		t.Fatal("worker launched after cancellation")
+	}
+	for _, event := range s.Events {
+		if event.Type == "task_claimed" || event.Type == "worker_started" {
+			t.Fatalf("unexpected %s", event.Type)
+		}
+	}
+}
+
 func TestDispatchRegistrationRejectsTerminalChild(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
-		for _, status := range []Status{StatusCancelled, StatusCompleted, StatusPaused} {
+		for _, status := range []Status{StatusCancelled, StatusCompleted, StatusPaused, StatusCreated} {
 			t.Run(backend+"/"+string(status), func(t *testing.T) {
 				a, store, id, p := dispatchFailureFixture(t)
 				if backend == "sqlite" {
@@ -489,8 +515,13 @@ func TestDispatchRegistrationRejectsTerminalChild(t *testing.T) {
 					t.Fatal(err)
 				}
 				w := AgentWorker{ID: task.WorkerID, TaskID: task.ID, RunID: childID, Status: "running", Visit: 1}
-				if err = a.registerPreparedWorker(context.Background(), id, w, workerContext); err == nil {
-					t.Fatal("terminal child registered")
+				lifetime, stop := context.WithCancel(context.Background())
+				defer stop()
+				if status == StatusCreated {
+					stop() // The dispatch call itself is still live.
+				}
+				if err = a.registerPreparedWorker(context.Background(), lifetime, id, w, workerContext); err == nil || status == StatusCreated && !errors.Is(err, context.Canceled) {
+					t.Fatalf("registration after stop: %v", err)
 				}
 				if err = a.abortDispatchPreparation(id, task.ID, w.ID, childID, err); err != nil {
 					t.Fatal(err)
@@ -500,6 +531,9 @@ func TestDispatchRegistrationRejectsTerminalChild(t *testing.T) {
 					t.Fatal(err)
 				}
 				want := "uncertain"
+				if status == StatusCreated {
+					want = "pending"
+				}
 				if status == StatusCancelled {
 					want = "cancelled"
 				}

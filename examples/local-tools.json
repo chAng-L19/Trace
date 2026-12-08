@@ -17,7 +17,8 @@
     "name": "file_metadata",
     "description": "Read a local file and return its resolved path, byte count and SHA-256 digest as JSON.",
     "command": "python",
-    "args": ["examples/file_metadata.py"],
+    "script": "examples/file_metadata.py",
+    "args": [],
     "mode": "stdio",
     "input_schema": {
       "type": "object",

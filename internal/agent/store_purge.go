@@ -8,14 +8,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 )
 
 // Muteki run_bindings.py:147,269 (144df766, AGPL-3.0) separates archive
 // visibility from permanent removal after execution owners have settled.
 // Trace keeps shared workspace/uploads and lock inodes; only owned snapshots
-// and unshared CAS files are removed under its existing store/run locks.
+// and unshared CAS files are removed by default.
 func (s *Store) PurgeRun(id string) (EvidenceDeleteResult, error) {
+	return s.PurgeRunWithOptions(id, PurgeRunOptions{})
+}
+
+type PurgeRunOptions struct {
+	DeleteFiles bool
+}
+
+// ARTEX dd57f6b (AGPL-3.0), server/manager.go: stageTaskFiles, commit,
+// rollback. Use the existing Trace closure, locks and recovery authority.
+func (s *Store) PurgeRunWithOptions(id string, options PurgeRunOptions) (EvidenceDeleteResult, error) {
 	result := EvidenceDeleteResult{}
 	release, err := s.AcquireRunLock(id)
 	if err != nil {
@@ -151,18 +162,23 @@ func (s *Store) PurgeRun(id string) (EvidenceDeleteResult, error) {
 			collect = append(collect, hash)
 		}
 	}
-	stage, err := os.MkdirTemp(s.root, ".run-delete-")
+	stage, err := s.newRunPurgeStage()
 	if err != nil {
 		return result, err
 	}
 	type movedFile struct {
-		source, staged string
-		artifact       bool
+		source, staged    string
+		artifact, workdir bool
 	}
 	var moved []movedFile
 	rollback := func(cause error) (EvidenceDeleteResult, error) {
 		for i := len(moved) - 1; i >= 0; i-- {
-			if err := os.Rename(moved[i].staged, moved[i].source); err != nil {
+			file := moved[i]
+			restore := os.Rename
+			if file.workdir {
+				restore = restoreWorkdir
+			}
+			if err := restore(file.staged, file.source); err != nil {
 				cause = errors.Join(cause, err)
 			}
 		}
@@ -172,7 +188,7 @@ func (s *Store) PurgeRun(id string) (EvidenceDeleteResult, error) {
 		return EvidenceDeleteResult{}, cause
 	}
 	for _, hash := range collect {
-		file := movedFile{filepath.Join(s.root, "artifacts", hash), filepath.Join(stage, "cas-"+hash), true}
+		file := movedFile{filepath.Join(s.root, "artifacts", hash), filepath.Join(stage, "cas-"+hash), true, false}
 		if err = os.Rename(file.source, file.staged); errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -182,11 +198,37 @@ func (s *Store) PurgeRun(id string) (EvidenceDeleteResult, error) {
 		moved = append(moved, file)
 	}
 	for _, rid := range deleting {
+		if options.DeleteFiles {
+			source, err := s.workdirPath(rid)
+			if err != nil {
+				return rollback(err)
+			}
+			info, err := os.Lstat(source)
+			switch {
+			case errors.Is(err, os.ErrNotExist): // Legacy or unused: never search shared directories.
+			case err != nil:
+				return rollback(err)
+			case !info.IsDir():
+				return rollback(fmt.Errorf("not an owned workdir: %s", source))
+			case runtime.GOOS != "linux":
+				return rollback(fmt.Errorf("mount-safe workdir deletion requires Linux"))
+			default:
+				name := filepath.Base(source)
+				file := movedFile{source: source, staged: filepath.Join(stage, name), workdir: true}
+				if err = os.Rename(source, file.staged); err != nil {
+					return rollback(err)
+				}
+				moved = append(moved, file)
+				if err = walkStagedWorkdir(stage, name, false); err != nil {
+					return rollback(err)
+				}
+			}
+		}
 		for _, suffix := range []string{".json", ".display"} {
 			if s.sqlite && suffix == ".json" {
 				continue
 			}
-			file := movedFile{filepath.Join(s.root, rid+suffix), filepath.Join(stage, "run-"+rid+suffix), false}
+			file := movedFile{filepath.Join(s.root, rid+suffix), filepath.Join(stage, "run-"+rid+suffix), false, false}
 			if err = os.Rename(file.source, file.staged); err != nil {
 				if suffix == ".display" && os.IsNotExist(err) {
 					continue
@@ -196,17 +238,20 @@ func (s *Store) PurgeRun(id string) (EvidenceDeleteResult, error) {
 			moved = append(moved, file)
 		}
 	}
-	if s.sqlite {
+	if s.sqlite || runtime.GOOS == "linux" {
 		err = syncStoreDirectory(stage)
 		if err == nil {
 			err = syncStoreDirectory(s.root)
 		}
-		if err == nil && len(moved) > 0 {
+		if err == nil && len(collect) > 0 {
 			err = syncStoreDirectory(filepath.Join(s.root, "artifacts"))
 		}
-		if err == nil {
-			err = s.sqliteCommitPurge(stage, deleting)
+		if err != nil {
+			return rollback(err)
 		}
+	}
+	if s.sqlite {
+		err = s.sqliteCommitPurge(stage, deleting)
 	} else {
 		err = commitRunPurge(stage)
 	}
@@ -225,31 +270,32 @@ func (s *Store) PurgeRun(id string) (EvidenceDeleteResult, error) {
 	if !canCollect && len(hashes) > 0 {
 		result.CleanupWarning = fmt.Sprintf("会话记录已永久删除；其他运行仍在活动，本次未回收 %d 个产物引用对应的文件", len(hashes))
 	}
+	if !s.sqlite && runtime.GOOS == "linux" {
+		if err = syncStoreDirectory(stage); err != nil {
+			result.CleanupWarning += fmt.Sprintf("记录已删、暂存提交标记同步未完成: %v", err)
+			return result, nil
+		}
+	}
 	cleanupFailed := false
 	for _, file := range moved {
-		if err = os.Remove(file.staged); err != nil {
+		if file.workdir {
+			err = walkStagedWorkdir(stage, filepath.Base(file.staged), true)
+		} else {
+			err = os.Remove(file.staged)
+		}
+		if err != nil {
 			cleanupFailed = true
 			result.CleanupWarning += fmt.Sprintf("记录已移除，暂存文件清理未完成: %v; ", err)
+		} else if file.workdir {
+			result.WorkdirsDeleted++
 		} else if file.artifact {
 			result.ArtifactsDeleted++
 			s.artifactVerified.Delete(filepath.Base(file.source))
 		}
 	}
 	if !cleanupFailed {
-		err = nil
-		if !s.sqlite {
-			err = os.Remove(filepath.Join(stage, "committed"))
-		}
-		if err == nil {
-			err = os.Remove(stage)
-		}
-		if err != nil {
+		if err = s.finishRunPurgeStage(stage, true); err != nil {
 			result.CleanupWarning += fmt.Sprintf("暂存目录清理未完成: %v", err)
-		}
-	}
-	if s.sqlite {
-		if e := syncStoreDirectory(s.root); e != nil {
-			result.CleanupWarning += fmt.Sprintf("purge directory sync: %v", e)
 		}
 	}
 	return result, nil

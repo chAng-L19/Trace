@@ -5,7 +5,7 @@
 // Independent projection of Trace's report_evidence.go; no new evidence store.
 const compact=value=>String(value??'').replace(/\s+/g,' ').trim();
 export function evidenceText(raw,fallback,limit=180){
-  let value=compact(raw);if(!/\p{Script=Han}/u.test(value))value=fallback;
+  let value=compact(raw)||fallback;
   const chars=Array.from(value);if(chars.length>limit)value=chars.slice(0,limit).join('')+'…';
   return {value,original:value!==String(raw??'')?String(raw??''):''};
 }
@@ -26,7 +26,11 @@ function snapshotLinks(e,snap){
   };
   const result=snap.result||{};
   add(result,'result','result','',result.summary,'研究结论','此记录被研究结论直接引用；引用关系不代表验证通过。',result.status);
-  for(const [i,a] of (result.answers||[]).entries())add(a,'answer','answer:'+(i+1),a.title||a.kind,a.summary||a.value,a.kind==='flag'?'目标结果标记':'结论条目 '+(i+1),evidenceText(result.summary,'此记录用于支撑报告中的一个结论条目，原文可在详情查看。',180).value,a.verified?'verified':'unverified');
+  for(const [i,a] of (result.answers||[]).entries()){
+    const before=links.length;
+    add(a,'answer','answer:'+(i+1),a.title,a.summary,a.kind==='flag'?'目标结果标记':'结论条目 '+(i+1),'此证据被结论条目 '+(i+1)+' 引用；未登记单项摘要。',a.verified?'verified':'unverified');
+    if(links.length>before)links[before].answer_value=a.value??'';
+  }
   for(const f of snap.findings||[]){
     add(f,'finding',f.id,f.title,f.root_cause,'发现：'+f.id,'此记录关联发现的原始观察；审阅与复测状态分别记录。',f.status);
     for(const [i,r] of (f.retests||[]).entries())add(r,'retest',f.id+':retest:'+(i+1),'',r.reason,'发现复测：'+f.id+' · '+(i+1),'此记录关联一次实际复测，保留当次结果及失败原因。',r.status);
@@ -40,7 +44,7 @@ function normalizedLinks(links){
   const seen=new Set();return links.filter(link=>{
     const key=link.kind+'\0'+link.id;if(!linkNames[link.kind]||seen.has(key))return false;seen.add(key);return true;
   }).map(link=>{
-    const t=evidenceText(link.title,linkNames[link.kind],80),s=evidenceText(link.summary,'此记录由报告中的'+linkNames[link.kind]+'明确引用，原文与状态可在详情核对。',180);
+    const t=evidenceText(link.original_title||link.title,linkNames[link.kind],80),s=evidenceText(link.summary,'此记录由报告中的'+linkNames[link.kind]+'明确引用，原文与状态可在详情核对。',180);
     return {...link,title:t.value,summary:s.value,original_title:link.original_title||t.original,original_summary:link.original_summary||s.original};
   });
 }
@@ -63,8 +67,8 @@ export function evidencePresentation(e,snap={}){
   if(!primary&&scoped){
     const task=(snap.plan?.tasks||[]).find(t=>(!t.evidence_run_id||t.evidence_run_id===snap.run?.id)&&cited(t,e.id));
     const asset=(snap.assets||[]).find(a=>(!a.source_run_id||a.source_run_id===snap.run?.id)&&cited(a,e.id));
-    if(task){const t=evidenceText(task.goal,'探索方向引用证据',80);title=t.value;original_title=t.original;summary='此记录被探索方向引用；尚未关联报告结论。'}
+    if(task){const t=evidenceText(task.title?.trim()||task.goal,'探索方向引用证据',80);title=t.value;original_title=t.original;summary='此记录被探索方向引用；尚未关联报告结论。'}
     else if(asset){title='资产观察记录';const s=evidenceText(asset.value,'此记录被资产引用；尚未关联报告结论。',180);summary=s.value;original_summary=s.original}
   }
-  return {title,summary,original:{title:original_title,summary:original_summary},original_title,original_summary,links,reportRelated:links.length>0,graphEligible:observation,observation,action};
+  return {title,summary,answer_value:primary?.kind==='answer'?primary.answer_value:undefined,original:{title:original_title,summary:original_summary},original_title,original_summary,links,reportRelated:links.length>0,graphEligible:observation,observation,action};
 }

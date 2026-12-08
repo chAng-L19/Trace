@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"time"
 )
 
 func displayGeneration(f *os.File) (displayFileGeneration, error) {
@@ -102,7 +103,12 @@ func (s *Store) jsonDisplayIndex(ctx context.Context, id string, source *os.File
 		if _, err = source.Seek(0, io.SeekStart); err != nil {
 			return nil, nil, err
 		}
+		indexStarted := time.Now()
 		index, err = buildDisplayRecordIndex(displaySource{ctx, source, source}, nil, nil)
+		s.diagnostics.record(storeJSONIndex, indexStarted, 0)
+		if storeLocked {
+			s.diagnostics.record(storeJSONIndexReadLocked, indexStarted, 0)
+		}
 		if err != nil {
 			return nil, nil, err
 		}
@@ -192,6 +198,12 @@ func (s *Store) publishJSONDisplayIndex(ctx context.Context, id, staged string, 
 }
 
 func (s *Store) prepareJSONDisplayIndex(id string, staged *stagedSnapshot, view *storedView) {
+	started := time.Now()
+	defer s.diagnostics.record(storeJSONIndex, started, 0)
+	if s.beforeJSONIndex != nil {
+		s.beforeJSONIndex(id)
+	}
+	staged.displayPrepared = true
 	f, err := os.Open(staged.path)
 	if err != nil {
 		return

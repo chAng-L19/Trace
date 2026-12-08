@@ -58,28 +58,32 @@ type Snapshot struct {
 }
 
 type Store struct {
-	reportSecrets      atomic.Pointer[[]string] // Runtime configuration only; never serialized.
-	sqlite             bool
-	sqlitePool         *sql.DB
-	sqliteDisplayConn  *sql.Conn // Reserved read connection; activityReadMu protects its generation.
-	workerActivityMu   sync.Mutex
-	workerActivities   map[string]*workerActivityCache
-	artifactVerified   sync.Map
-	observations       sync.Map
-	eventViews         sync.Map
-	eventViewMu        sync.Mutex
-	viewReadMu         sync.Mutex        // Bound cold JSON views before allocating history.
-	activityReadMu     sync.Mutex        // Coalesce cold activity reads before decoding.
-	activityCache      activityReadCache // Small display bytes only; guarded by eventViewMu.
-	eventViewEpoch     uint64            // Cache-release fence only; never execution state.
-	eventReaders       map[string]int
-	eventChanges       map[string]chan struct{}
-	scheduling         map[string]*schedulingSubscription
-	diagnostics        storeDiagnosticCounters
-	root               string
-	mu                 sync.Mutex
-	beforePersist      func(string) // Tests inject filesystem faults under the Store lock.
-	beforeSQLiteCommit func()       // Tests stop the process at the database commit boundary.
+	reportSecrets       atomic.Pointer[[]string] // Runtime configuration only; never serialized.
+	sqlite              bool
+	sqlitePool          *sql.DB
+	sqliteDisplayConn   *sql.Conn // Reserved read connection; activityReadMu protects its generation.
+	workerActivityMu    sync.Mutex
+	workerActivities    map[string]*workerActivityCache
+	artifactVerified    sync.Map
+	observations        sync.Map
+	eventViews          sync.Map
+	eventViewMu         sync.Mutex
+	viewReadMu          sync.Mutex        // Bound cold JSON views before allocating history.
+	activityReadMu      sync.Mutex        // Coalesce cold activity reads before decoding.
+	activityCache       activityReadCache // Small display bytes only; guarded by eventViewMu.
+	eventViewEpoch      uint64            // Cache-release fence only; never execution state.
+	eventReaders        map[string]int
+	eventChanges        map[string]chan struct{}
+	scheduling          map[string]*schedulingSubscription
+	diagnostics         storeDiagnosticCounters
+	root                string
+	updateReadMu        sync.Mutex // Bound detached JSON Update snapshots before the writer fence.
+	mu                  sync.Mutex
+	beforeRecordedRead  func(string) // Tests interleave a pinned read generation.
+	afterUpdatePrefetch func()       // Tests interleave only before the writer fence.
+	beforeJSONIndex     func(string) // Tests hold cold index preparation.
+	beforePersist       func(string) // Tests inject filesystem faults under the Store lock.
+	beforeSQLiteCommit  func()       // Tests stop the process at the database commit boundary.
 }
 
 func NewStore(root string) (_ *Store, resultErr error) {
@@ -364,7 +368,9 @@ func (s *Store) stageSnapshotLocked(id string, parts ...[]byte) (*stagedSnapshot
 func (s *Store) publishSnapshotViewsLocked(id string, staged *stagedSnapshot, view *storedView, metadata json.RawMessage) error {
 	started := time.Now()
 	defer s.diagnostics.record(storeJSONPublish, started, 0)
-	s.prepareJSONDisplayIndex(id, staged, view)
+	if !staged.displayPrepared {
+		s.prepareJSONDisplayIndex(id, staged, view)
+	}
 	if staged.displayPath != "" {
 		defer os.Remove(staged.displayPath)
 	}
@@ -390,9 +396,10 @@ func (s *Store) publishSnapshotViewsLocked(id string, staged *stagedSnapshot, vi
 }
 
 type stagedSnapshot struct {
-	path        string
-	info        os.FileInfo
-	displayPath string
+	path            string
+	info            os.FileInfo
+	displayPath     string
+	displayPrepared bool
 }
 
 // A candidate is not a committed generation. Expensive writes and fsync can
@@ -446,6 +453,17 @@ func (s *Store) publishSnapshotLocked(id string, staged *stagedSnapshot) (os.Fil
 }
 
 func (s *Store) Update(id string, fn func(*Snapshot) error) (Snapshot, error) {
+	admissionStarted := time.Now()
+	s.updateReadMu.Lock()
+	s.diagnostics.record(storeUpdateAdmission, admissionStarted, 0)
+	defer s.updateReadMu.Unlock()
+	prepared, source, generation := s.prefetchUpdate(id)
+	if source != nil {
+		defer source.Close()
+		if s.afterUpdatePrefetch != nil {
+			s.afterUpdatePrefetch()
+		}
+	}
 	waitStarted := time.Now()
 	s.mu.Lock()
 	s.diagnostics.record(storeMutexWait, waitStarted, 0)
@@ -455,6 +473,18 @@ func (s *Store) Update(id string, fn func(*Snapshot) error) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	defer unlock()
+	if generation != nil {
+		current, statErr := os.Stat(filepath.Join(s.root, id+".json"))
+		if statErr == nil && sameGeneration(generation, current) {
+			started := time.Now()
+			prepared, err = s.verifyLoadedSourceLocked(prepared, map[string]bool{id: true}, commitSourceChanges)
+			s.diagnostics.record(storeLoadVerify, started, 0)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			return s.updateLoadedLocked(prepared, fn)
+		}
+	}
 	return s.updateLocked(id, fn)
 }
 
@@ -511,6 +541,10 @@ func (s *Store) updateLocked(id string, fn func(*Snapshot) error) (Snapshot, err
 	if err != nil {
 		return Snapshot{}, err
 	}
+	return s.updateLoadedLocked(snap, fn)
+}
+
+func (s *Store) updateLoadedLocked(snap Snapshot, fn func(*Snapshot) error) (Snapshot, error) {
 	if snap.Run.Deleted {
 		return Snapshot{}, fmt.Errorf("run was deleted from archive")
 	}
@@ -520,7 +554,7 @@ func (s *Store) updateLocked(id string, fn func(*Snapshot) error) (Snapshot, err
 	assignMessageIDs(&snap)
 	snap.Run.UpdatedAt = time.Now().UTC()
 	refreshUsage(&snap)
-	s.refreshDerivedLocked(&snap, map[string]bool{id: true})
+	s.refreshDerivedLocked(&snap, map[string]bool{snap.Run.ID: true})
 	if err := s.archiveReports(&snap); err != nil {
 		return Snapshot{}, err
 	}

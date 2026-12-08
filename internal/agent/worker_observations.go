@@ -221,7 +221,7 @@ func (a *Agent) readWorkerObservation(ctx context.Context, parent string, w Agen
 						return err
 					}
 					row.ActionCount++
-					if action.Status == "uncertain" || action.ExecutorOwnershipError != "" || action.Result != nil && (action.Result.OutcomeUncertain || action.Result.WorkerOutcomeUncertain) {
+					if savedActionUncertain(&action) {
 						milestones = append(milestones, valueHash(action))
 					}
 					if action.Result != nil {
@@ -294,11 +294,15 @@ func savedEvidenceObservation(evidence Evidence, previewText func(string) string
 	return WorkerSavedObservation{RequestID: evidence.RequestID, CallID: evidence.CallID, EvidenceID: evidence.ID, SourceSequence: evidence.SourceEventSequence, ContentHash: evidence.ContentHash, Kind: evidence.Type, Status: evidence.Verification, Summary: summary, Truncated: summary != evidence.Content}
 }
 
+func savedActionUncertain(action *Action) bool {
+	return action.Status == "uncertain" || action.ExecutorOwnershipError != "" || action.Result != nil && (action.Result.OutcomeUncertain || action.Result.WorkerOutcomeUncertain)
+}
+
 func savedActionObservation(action Action, previewText func(string) string) WorkerSavedObservation {
 	result := action.Result
 	text := strings.Join([]string{result.Stdout, result.Stderr, result.Error}, "\n")
 	summary := previewText(text)
-	return WorkerSavedObservation{RequestID: action.RequestID, CallID: action.CallID, EvidenceID: result.EvidenceID, ContentHash: valueHash(result), Kind: "saved_action_result", Status: action.Status, Summary: summary, Truncated: summary != text, OutcomeUncertain: action.Status == "uncertain" || result.OutcomeUncertain || result.WorkerOutcomeUncertain || action.ExecutorOwnershipError != "", SavedAt: action.FinishedAt}
+	return WorkerSavedObservation{RequestID: action.RequestID, CallID: action.CallID, EvidenceID: result.EvidenceID, ContentHash: valueHash(result), Kind: "saved_action_result", Status: action.Status, Summary: summary, Truncated: summary != text, OutcomeUncertain: savedActionUncertain(&action), SavedAt: action.FinishedAt}
 }
 
 // Like Cairn 8e7e0ea6 scheduler/loop.py:704, advance a fact checkpoint only

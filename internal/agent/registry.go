@@ -143,9 +143,11 @@ func (r *ToolRegistry) AddLocal(manifests []localtool.Manifest) error {
 			disabled[id] = true
 			continue
 		}
-		if err := manifest.Validate(); err != nil {
-			return err
+		prepared, err := manifest.Prepare()
+		if err != nil {
+			return fmt.Errorf("prepare local tool %s: %w", manifest.Name, err)
 		}
+		manifest = prepared
 		definition := manifest.Definition()
 		d := ToolDefinition{Type: "function"}
 		d.Function.Name = definition.ID

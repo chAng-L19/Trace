@@ -16,6 +16,7 @@ type EvidenceDeleteResult struct {
 	Permanent         bool     `json:"permanent,omitempty"`
 	RunIDs            []string `json:"run_ids,omitempty"`
 	Deleted           bool     `json:"deleted"`
+	WorkdirsDeleted   int      `json:"workdirs_deleted,omitempty"`
 	ArtifactsDeleted  int      `json:"artifacts_deleted"`
 	ArtifactsRetained int      `json:"artifacts_retained"`
 	CleanupWarning    string   `json:"cleanup_warning,omitempty"`

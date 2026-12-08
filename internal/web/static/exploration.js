@@ -2,6 +2,7 @@ import {esc,json,label,btn,empty,evidenceLinks} from './ui.js';
 import {evidenceReading,evidenceDetail} from './evidence.js';
 import {evidencePresentation,evidenceText} from './evidence-report.js';
 import {graphSnapshot,replayToolbar,mountGraphPan,historyDetail} from './history-projection.js';
+import {receiptActionButton} from './event-timeline.js';
 import {reportDownloads} from './delivery.js';
 
 // References: ARTEX e6ec56999175509551a1e43a3ee3b053d0941bd9,
@@ -112,10 +113,8 @@ export function explorationData(snap){
   ]);
   const add=(id,kind,title,state,record,summary='')=>{
     // Cairn summarizeFactLabel: compact titles without filtering their language.
-    const rawTitle=String(title??''),chars=Array.from(rawTitle.replace(/\s+/g,' ').trim()||kinds[kind]);
-    const value=chars.slice(0,80).join('')+(chars.length>80?'…':'');
-    const t={value,original:value!==rawTitle?rawTitle:''},s=evidenceText(summary,'此处保留'+kinds[kind]+'的原始记录；展开详情阅读原文。',180);
-    const node={id,kind,title:t.value,summary:s.value,original:{title:t.original,summary:s.original},state,record,search:[id,title,summary,t.value,s.value,state,record.call_id,record.request_id,record.child_run_id,record.hint,record.next_action,record.reason].filter(Boolean).join(' ').toLowerCase()};nodes.push(node);return node;
+    const t=evidenceText(title,kinds[kind],80),s=evidenceText(summary,'此处保留'+kinds[kind]+'的原始记录；展开详情阅读原文。',180);
+    const node={id,kind,kindLabel:kinds[kind],title:t.value,summary:s.value,original:{title:t.original,summary:s.original},state,record,search:[id,title,summary,t.value,s.value,state,record.call_id,record.request_id,record.child_run_id,record.hint,record.next_action,record.reason].filter(Boolean).join(' ').toLowerCase()};nodes.push(node);return node;
   };
   const edge=(from,to,relation)=>{const key=[from,to,relation].join('\0');if(from!==to&&!seenEdges.has(key)){seenEdges.add(key);edges.push({from,to,relation})}};
   const latest=new Map();for(const c of snap.checks||[])latest.set(c.requirement_id,c);
@@ -131,8 +130,11 @@ export function explorationData(snap){
     if(ref.external&&!nodes.some(n=>n.id===ref.node_id))add(ref.node_id,'external','来源证据 · '+ref.evidence_id,'尚未载入来源',ref,'来源 '+ref.run_id+'；原始读取、内容完整性与父目标验收分别核对');
     return ref.node_id;
   };
-  add('goal','goal','研究目标','运行：'+label(run.status),run,run.goal||'尚未填写研究目标');
-  for(const t of tasks){const node=add('task:'+t.id,'intent',t.goal||'探索方向',t.history_incomplete?'历史信息不完整':'运行：'+label(t.status),t,t.error?'执行说明：'+t.error:t.completion_criteria?'完成条件：'+t.completion_criteria:t.success_contains?'精确判据：'+t.success_contains:'计划记录中的探索方向');node.current=!finishedTaskStates.has(t.status)||unsettled.has(t.id);node.recent=recent.get(t.id);edge('goal','task:'+t.id,'计划方向');for(const d of t.dependencies||[])edge('task:'+d,'task:'+t.id,'依赖');}
+  add('goal','goal',run.title||'研究目标','运行：'+label(run.status),run,run.goal||'尚未填写研究目标');
+  for(const t of tasks){
+    const goal=Array.from(String(t.goal||'').trim().replace(/\s+/g,' '));
+    const title=t.title?.trim()||(goal.length>32?t.id+' · …'+goal.slice(-16).join(''):goal.length?t.goal:t.id);
+    const node=add('task:'+t.id,'intent',title,t.history_incomplete?'历史信息不完整':'运行：'+label(t.status),t,t.goal);node.current=!finishedTaskStates.has(t.status)||unsettled.has(t.id);node.recent=recent.get(t.id);edge('goal','task:'+t.id,'计划方向');for(const d of t.dependencies||[])edge('task:'+d,'task:'+t.id,'依赖');}
   for(const p of progress){
     const id='work:'+JSON.stringify([p.task_id,p.item_id]);
     add(id,'work',p.goal,'工作项：'+(workStates[p.status]||p.status||'待核对'),p,[p.next_action,p.reason].filter(Boolean).join('；'));
@@ -424,12 +426,12 @@ export function renderExplorationDetail(snap,id){
   if(n.kind==='child_report'||n.kind==='source'){
     const fixedPath=typeof r.report_path==='string'&&r.report_path.startsWith('/api/runs/'+encodeURIComponent(r.source_run_id)+'/export?')&&!r.report_path.includes('\\')&&new URLSearchParams(r.report_path.split('?')[1]).get('report_id');
     const versions=n.versions||[r],latest=versions.at(-1),recent=childReportKey(latest,true)===childReportKey(r,true);
-    detail='<p>运行：'+esc(label(r.run_status))+' · 业务：'+esc(label(r.result_status))+' · 来源：'+esc(label(r.source_status))+' · 清理：'+esc(label(r.cleanup_status))+'</p><p class="note">'+(r.current===true?'当前 visit':r.current===false?'历史 visit':'visit 未核对')+' · '+(recent?'本组最近登记回执':'本组历史回执')+' · 报告交付 '+(r.delivery_pending?'待完成':'未标记待完成')+' · 生命周期结算 '+(r.settlement_pending?'待完成':'未标记待完成')+'；子报告不代表父目标成功。</p><pre>'+esc(r.source_hash)+'</pre><h4>登记发现</h4><pre>'+json(r.findings||[])+'</pre><h4>未决项</h4><pre>'+json(r.unresolved||[])+'</pre>'+btn('select','查看当前来源子运行 ↗','data-id="'+esc(r.source_run_id)+'"')+(fixedPath?'<a href="'+esc(r.report_path)+'" target="_blank" rel="noopener">读取固定版本源报告 ↗</a>':'<p class="note">未登记固定 report_id 归档；此回执正文之外的旧版报告未保存，查看当前来源不会替换此版本。</p>')+(versions.length>1?'<details><summary>此 visit 的回执版本 · '+versions.length+'</summary>'+versions.map(v=>'<p><code>'+esc(v.source_hash)+'</code> '+btn('exploration-detail','查看此回执详情','data-id="'+esc('child-report:'+childReportKey(v,true))+'"')+'</p>').join('')+'</details>':'');
+    detail='<p>运行：'+esc(label(r.run_status))+' · 业务：'+esc(label(r.result_status))+' · 登记答案：'+esc(r.answer_count??'未记录')+' · 来源：'+esc(label(r.source_status))+' · 清理：'+esc(label(r.cleanup_status))+'</p><p class="note">'+(r.current===true?'当前 visit':r.current===false?'历史 visit':'visit 未核对')+' · '+(recent?'本组最近登记回执':'本组历史回执')+' · 报告交付 '+(r.delivery_pending?'待完成':'未标记待完成')+' · 生命周期结算 '+(r.settlement_pending?'待完成':'未标记待完成')+'；子报告不代表父目标成功。</p><pre>'+esc(r.source_hash)+'</pre><h4>登记发现</h4><pre>'+json(r.findings||[])+'</pre><h4>未决项</h4><pre>'+json(r.unresolved||[])+'</pre>'+btn('select','查看当前来源子运行 ↗','data-id="'+esc(r.source_run_id)+'"')+(fixedPath?'<a href="'+esc(r.report_path)+'" target="_blank" rel="noopener">读取固定版本源报告 ↗</a>':'<p class="note">未登记固定 report_id 归档；此回执正文之外的旧版报告未保存，查看当前来源不会替换此版本。</p>')+(versions.length>1?'<details><summary>此 visit 的回执版本 · '+versions.length+'</summary>'+versions.map(v=>'<p><code>'+esc(v.source_hash)+'</code> '+btn('exploration-detail','查看此回执详情','data-id="'+esc('child-report:'+childReportKey(v,true))+'"')+'</p>').join('')+'</details>':'');
   }
-  if(n.kind==='child_report'||n.kind==='source')detail+=`<details><summary>回执原始记录</summary><pre>${json(r)}</pre></details>`;
+  if(n.kind==='child_report'||n.kind==='source')detail+=`<h4>外部回执核对</h4><p>回执 visit ${esc(r.visit??'未记录')} · 来源 Run 的 Action 总数：${esc(r.source_action_count??'未记录')}（可跨 visit，含未结算调用）。工具返回、登记答案和外部接受分别核对；未汇总外部接受数。</p>${(r.recent_action_refs||[]).map(ref=>`<p>当前来源 Action ${receiptActionButton(snap.run.id,r,ref)} · ${esc(ref.action_status)} · ${ref.has_saved_result===true?'已保存返回':ref.has_saved_result===false?'未保存返回':'是否已有返回未记录'}${ref.outcome_uncertain?' · 结果不确定':''}${ref.evidence_id?' · '+esc(ref.evidence_id):''}</p>`).join('')}<details><summary>回执原始记录</summary><pre>${json(r)}</pre></details>`;
   if(n.kind==='goal')detail=`<p>运行：${esc(label(r.status))} · 目标验收：见各验收记录 · 资源释放：${esc(label(snap.result?.cleanup_status||r.cleanup_status||'unknown'))}</p><details><summary>研究目标与用户原始输入</summary><pre>${json(r)}</pre></details>`;
   if(n.kind==='work')detail=`<dl class="key-values"><dt>原始任务</dt><dd>${esc(r.task_id)}</dd><dt>工作项</dt><dd>${esc(r.item_id)}</dd><dt>工作项状态</dt><dd>${esc(workStates[r.status]||r.status||'待核对')}</dd><dt>下一步</dt><dd>${esc(r.next_action||'未登记')}</dd><dt>原因</dt><dd>${esc(r.reason||'未登记')}</dd></dl><h4>关联阶段</h4>${[r.task_id,...(r.task_ids||[])].filter((id,i,ids)=>ids.indexOf(id)===i).map(id=>nodes.some(n=>n.id==='task:'+id)?btn('exploration-detail',esc(id),`data-id="${esc('task:'+id)}"`):`<p class="note">任务引用未载入：${esc(id)}</p>`).join('')}<h4>工作项引用证据</h4>${evidenceLinks(r.evidence_ids||[])}<p class="note">只读 Plan.work_progress 投影；运行完成、资源释放和报告交付分别核对。</p><details><summary>工作项原始记录</summary><pre>${json(r)}</pre></details>`;
-  if(n.kind==='intent')detail=`${r.error?`<p class="inline-error">${esc(r.error)}</p>`:''}<p>完成条件：${esc(r.completion_criteria||r.success_contains||'未设置')}</p><div class="buttons">${btn('task-detail','查看计划记录',`data-id="${esc(r.id)}"`)}${r.child_run_id?btn('select','进入执行子运行 ↗',`data-id="${esc(r.child_run_id)}"`):''}</div><details><summary>原始计划记录（含 hint）</summary><pre>${json(r)}</pre></details>`;
+  if(n.kind==='intent')detail=`<h4>完整任务目标</h4><pre>${esc(r.goal||'未记录')}</pre>${r.error?`<p class="inline-error">${esc(r.error)}</p>`:''}<p>完成条件：${esc(r.completion_criteria||r.success_contains||'未设置')}</p><div class="buttons">${btn('task-detail','查看计划记录',`data-id="${esc(r.id)}"`)}${r.child_run_id?btn('select','进入执行子运行 ↗',`data-id="${esc(r.child_run_id)}"`):''}</div><details><summary>原始计划记录（含 hint）</summary><pre>${json(r)}</pre></details>`;
   if(n.kind==='external')detail='<p class="note">原始来源尚未载入；内容完整性待核对。父目标验收资格以父运行绑定检查为准，原始证据可读不授予验收资格。</p>'+btn('evidence-detail','读取此来源证据',`data-id="${esc(r.id)}"`)+btn('select','查看当前证据来源运行 ↗',`data-id="${esc(r.run_id)}"`);
   if(n.kind==='requirement')detail=`<p>${esc(r.check?.reason||'尚无检查记录')}</p>${evidenceLinks(references(r.check))}${r.check?.review?`<p>独立审阅：${esc(r.check.review.reason)}</p>`:''}<details><summary>验收条件与检查原文</summary><pre>${json(r)}</pre></details>`;
   if(n.kind==='report')detail=`<p>${esc(r.summary||'尚无报告摘要')}</p><h4>报告引用证据</h4>${evidenceLinks(references(r))}${(r.answers||[]).map(a=>`<section><h4>报告结论 · ${a.verified?'引用校验通过':'待核对'}</h4><p>${esc(a.value)}</p>${evidenceLinks(references(a))}</section>`).join('')}<p class="note">业务状态：${esc(label(r.status))}；清理状态：${esc(label(r.cleanup_status))}。引用校验不等于语义结论已证明。</p>${reportDownloads(snap,true)}<details><summary>完整报告记录</summary><pre>${json(r)}</pre></details>`;

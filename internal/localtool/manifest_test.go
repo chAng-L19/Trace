@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -150,5 +151,119 @@ func TestTaskCredentialsReachToolOnlyThroughEnv(t *testing.T) {
 	r, err := m.Execute(context.Background(), "run", "call", json.RawMessage(`{}`))
 	if err != nil || r.Status != worker.StatusCompleted || r.Stdout != "ok" {
 		t.Fatalf("environment-only access failed: status=%s err=%v", r.Status, err)
+	}
+}
+
+func TestManifestPrepareFreezesInstallEntry(t *testing.T) {
+	base := t.TempDir()
+	m := Manifest{Name: "entry", Command: "./bin/helper", InstallDir: base}
+	prepared, err := m.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.Command != filepath.Join(base, "bin", "helper") || prepared.Dir != "" || m.Command != "./bin/helper" {
+		t.Fatal(m, prepared)
+	}
+	prepared.Dir = t.TempDir()
+	r, err := prepared.Request("A", "call", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.Command[0] != filepath.Join(base, "bin", "helper") || r.Dir != prepared.Dir {
+		t.Fatal(r)
+	}
+	legacy := Manifest{Name: "legacy", Command: "./helper", Dir: base}
+	bound, err := legacy.Prepare()
+	if err != nil || bound.Command != filepath.Join(base, "helper") || bound.Dir != base {
+		t.Fatal(bound, err)
+	}
+	service, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy.Dir = ""
+	bound, err = legacy.Prepare()
+	if err != nil || bound.Command != filepath.Join(service, "helper") {
+		t.Fatal(bound, err)
+	}
+}
+
+func TestManifestExampleScriptUsesInstallEntryAndRunData(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	python, _, _, detail := discoverPython(ctx)
+	if python == "" {
+		t.Fatal("Python runtime required for script entrypoint regression: " + detail)
+	}
+	data, err := os.ReadFile("../../examples/local-tools.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var examples []Manifest
+	if err = json.Unmarshal(data, &examples); err != nil {
+		t.Fatal(err)
+	}
+	var original Manifest
+	for _, m := range examples {
+		if m.Name == "file_metadata" {
+			original = m
+		}
+	}
+	if original.Script != "examples/file_metadata.py" {
+		t.Fatal("example lacks explicit script entry", original)
+	}
+	original.Command = python
+	original.InstallDir, err = filepath.Abs("../..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := original.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := prepared.Prepare()
+	if err != nil || !reflect.DeepEqual(prepared, again) {
+		t.Fatal("script binding not idempotent", err)
+	}
+	for _, shadow := range []bool{false, true} {
+		dir := t.TempDir()
+		if shadow {
+			if err = os.Mkdir(filepath.Join(dir, "examples"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(filepath.Join(dir, original.Script), []byte("raise RuntimeError('run script selected')\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		text := "run-only-input"
+		if shadow {
+			text = "other-run-only-input"
+		}
+		input := filepath.Join(dir, "input")
+		if err = os.WriteFile(input, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+		request, err := prepared.Request("script-run", "call", json.RawMessage(`{"path":"input"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		request.Dir = dir
+		if len(request.Command) != 2 || request.Command[1] != filepath.Join(original.InstallDir, original.Script) {
+			t.Fatal(request.Command)
+		}
+		result, err := worker.Run(ctx, request)
+		if err != nil || result.ExitCode == nil || *result.ExitCode != 0 {
+			t.Fatal(result, err)
+		}
+		var out struct {
+			Path  string `json:"path"`
+			Bytes int    `json:"bytes"`
+		}
+		if err = json.Unmarshal([]byte(result.Stdout), &out); err != nil || out.Path != input || out.Bytes != len(text) {
+			t.Fatal(result.Stdout, err)
+		}
+	}
+	if original.Script != "examples/file_metadata.py" || len(original.Args) != 0 {
+		t.Fatal("example manifest mutated")
 	}
 }

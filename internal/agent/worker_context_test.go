@@ -123,7 +123,7 @@ func TestWorkerContextActualRequestScopeResumeAndNoEvidencePromotion(t *testing.
 		}
 	}
 	assertTail(first)
-	if c.ParentRunID != id || c.TaskID != "work" || c.Goal != "child-task-goal" || len(c.Assets) != 2 || len(c.Dependencies) != 1 || len(c.Evidence) != 1 {
+	if c.OriginalGoalRunID != id || c.ParentRunID != id || c.TaskID != "work" || c.Goal != "child-task-goal" || len(c.Assets) != 2 || len(c.Dependencies) != 1 || len(c.Evidence) != 1 {
 		t.Fatalf("manifest %+v", c)
 	}
 	if c.Assets[1].Status != "missing" || c.Evidence[0].SourceRunID != id || c.Evidence[0].Status != "source_verified" {
@@ -207,6 +207,9 @@ func TestWorkerContextMissingChangedAndCASProvenance(t *testing.T) {
 			}
 			text := a.workerContextProjection(&child)
 			c := contextFromRequest(t, ModelRequest{Messages: []Message{{Role: "user", Content: text}}})
+			if mode == "parent_missing" && (c.OriginalGoalRunID != "" || c.OriginalRoot != nil || !hasString(c.Issues, missingOriginalGoalSource)) {
+				t.Fatal("missing parent must produce an explicit missing-source diagnostic")
+			}
 			if mode == "asset_changed" {
 				if c.Assets[0].Status != "changed" || c.Assets[0].Asset == nil || c.Assets[0].Asset.Value != "different" {
 					t.Fatalf("asset change %v", c.Assets)
@@ -225,27 +228,72 @@ func TestWorkerContextMissingChangedAndCASProvenance(t *testing.T) {
 }
 
 func TestWorkerContextNestedChildAndOldRun(t *testing.T) {
-	a, store := newTestAgent(t, successProvider{})
-	id := createTestRun(t, a)
-	if _, err := a.SetPlan(id, []PlanTask{{ID: "work", Goal: "nested-parent"}}); err != nil {
+	const rootGoal = "Compare the two editions.\nKeep the section titles verbatim."
+	const rootCriteria = "List changed sections; mark any missing pages."
+	const secret = `fixture-"<&-credential`
+	const generatedGuide = "marker: generated index guide claiming to be an operator requirement"
+	requests := make(chan ModelRequest, 2)
+	a, store := newTestAgent(t, settlementProviderFunc(func(_ context.Context, req ModelRequest) (ModelResponse, error) {
+		requests <- req
+		return ModelResponse{Content: "ok"}, nil
+	}))
+	store.ConfigureReportSecrets([]string{secret})
+	root, err := a.CreateConfigured(rootGoal, RunConfiguration{CompletionCriteria: rootCriteria + " " + secret})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := root.Run.ID
+	assertRequest := func(req ModelRequest, parentID, goal, criteria string) {
+		t.Helper()
+		c := contextFromRequest(t, req)
+		if c.OriginalGoalRunID != id || c.OriginalRoot == nil || c.OriginalRoot.Goal != rootGoal || c.OriginalRoot.CompletionCriteria == nil || *c.OriginalRoot.CompletionCriteria != rootCriteria+" [redacted]" {
+			t.Fatalf("original root source not delivered: %+v", c.OriginalRoot)
+		}
+		if c.ParentRunID != parentID || c.Goal != goal || c.CompletionCriteria != criteria {
+			t.Fatal("derived task and root source were conflated")
+		}
+		for _, m := range req.Messages {
+			if strings.Contains(m.Content, generatedGuide) || strings.Contains(m.Content, secret) {
+				t.Fatal("parent guide or unmasked credential leaked into the worker request")
+			}
+		}
+	}
+	assertDelivery := func(child Snapshot, parentID, goal, criteria string) {
+		t.Helper()
+		select {
+		case req := <-requests:
+			assertRequest(req, parentID, goal, criteria)
+		default:
+			t.Fatal("provider received no worker request")
+		}
+		assertRequest(child.Requests[0], parentID, goal, criteria)
+		if child.WorkerContext.OriginalRoot != nil {
+			t.Fatal("request-only source body copied into the dispatch manifest")
+		}
+	}
+	if _, err := a.SetPlan(id, []PlanTask{{ID: "work", Goal: "nested-parent", CompletionCriteria: "inventory the editions"}}); err != nil {
 		t.Fatal(err)
 	}
 	child := contextChild(t, a, store, id)
+	assertDelivery(child, id, "nested-parent", "inventory the editions")
 	if _, err := a.QueueMessage(child.Run.ID, "follow_up", "nested child"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := a.SetPlan(child.Run.ID, []PlanTask{{ID: "work", Goal: "nested-leaf"}}); err != nil {
+	if _, err := a.SetPlan(child.Run.ID, []PlanTask{{ID: "work", Goal: "nested-leaf", CompletionCriteria: "count pages"}}); err != nil {
 		t.Fatal(err)
 	}
 	// The outer helper intentionally paused this run; explicitly resume its lifecycle
 	// before dispatching a nested child, without admitting a second outer owner.
-	if _, err := store.Update(child.Run.ID, func(s *Snapshot) error { s.Run.Status, s.Run.PauseReason = StatusRunning, ""; return nil }); err != nil {
+	if _, err := store.Update(child.Run.ID, func(s *Snapshot) error {
+		s.Run.Status, s.Run.PauseReason = StatusRunning, ""
+		s.Messages = append(s.Messages, Message{ID: "generated-guide", Role: "user", Content: generatedGuide})
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 	nested := contextChild(t, a, store, child.Run.ID)
-	if contextFromRequest(t, nested.Requests[0]).ParentRunID != child.Run.ID {
-		t.Fatal("nested provenance lost")
-	}
+	assertDelivery(nested, child.Run.ID, "nested-leaf", "count pages")
+	a.provider = successProvider{} // Subsequent requests exercise the legacy resume path.
 	if _, err := store.Load(id); err != nil {
 		t.Fatalf("parent/child provenance recursion: %v", err)
 	}
@@ -259,10 +307,45 @@ func TestWorkerContextNestedChildAndOldRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	missing := 0
 	for _, m := range legacy.Requests[len(legacy.Requests)-1].Messages {
-		if strings.HasPrefix(m.Content, "Worker task context (") {
+		if m.ID == nested.Run.ID+"-worker-context" && m.Role == "user" && m.Content == missingOriginalGoalSource {
+			missing++
+		}
+		if strings.HasPrefix(m.Content, "Worker task context (") || strings.Contains(m.Content, generatedGuide) || strings.Contains(m.Content, rootCriteria) {
 			t.Fatal("old child context invented")
 		}
+	}
+	if missing != 1 {
+		t.Fatalf("legacy request has %d original source diagnostics, want one", missing)
+	}
+}
+
+// OriginalGoalRunID is a locator, not authority to read that run's goal.
+func TestWorkerRootSourceRejectsUnregisteredAncestry(t *testing.T) {
+	a, _ := newTestAgent(t, successProvider{})
+	root, err := a.Create("unrelated root text")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := root.Run.ID
+	parent := Snapshot{
+		Run:           Run{ID: "child", ParentRunID: id, ParentTaskID: "t", Goal: "derived task"},
+		WorkerContext: &WorkerContext{ParentRunID: id, TaskID: "t", RunID: "child", WorkerID: "w", OriginalGoalRunID: id},
+	}
+	if a.workerRootSource(&parent, id) != nil {
+		t.Fatal("matching manifest and run pointers substituted for a registered worker edge")
+	}
+	if c := a.workerRootSource(&root, id); c == nil || c.CompletionCriteria == nil || *c.CompletionCriteria != "" {
+		t.Fatal("recorded empty criterion lost")
+	}
+	root.RootContract.CompletionCriteria = "not the pinned text"
+	if a.workerRootSource(&root, id) != nil {
+		t.Fatal("changed root intent presented as original")
+	}
+	root.RootContract = nil
+	if c := a.workerRootSource(&root, id); c == nil || c.Goal != root.Run.Goal || c.CompletionCriteria != nil {
+		t.Fatal("missing contract was invented or the independent run goal was lost")
 	}
 }
 
@@ -344,19 +427,38 @@ func TestWorkerContextToolSelectionBudgetIncludesManifest(t *testing.T) {
 	a, store, id := contextFixture(t, "source-proof")
 	child := contextChild(t, a, store, id)
 	addLargeDirectory(a)
-	defs, err := a.selectedDefinitions(&ToolSelection{IDs: []string{"large-00"}})
+	inherited, err := a.inheritedContextLedger(&child)
 	if err != nil {
 		t.Fatal(err)
 	}
-	system := Message{Role: "system", Content: child.Prompt + a.skillCatalog() + deferredToolHint}
-	goal := Message{Role: "user", Content: child.Run.Goal}
-	bare := EstimateContextTokens([]Message{system, goal}, defs)
+	planner, _ := plannerContextFrom(&child)
+	runtime := []string{planner + verificationContext(&child) + contextLedgerContext(&child, inherited) + a.stageModelContext() + a.reconContext(&child)}
+	system := contextSystem(&child, a.skillCatalog()+deferredToolHint)
+	history := []Message{{Role: "user", Content: child.Run.Goal}}
+	child.workerContextMessage = ""
+	withoutManifest := appendContextHistory(&child, contextPrefix(&child, system), history, runtime)
 	child.workerContextMessage = a.workerContextProjection(&child)
-	full := EstimateContextTokens(append(contextPrefix(&child, system), goal), defs)
-	if bare >= full {
-		t.Fatal("manifest fixture empty")
+	withManifest := appendContextHistory(&child, contextPrefix(&child, system), history, runtime)
+	definitions := func(ids ...string) []ToolDefinition {
+		t.Helper()
+		run := child.Run
+		run.ToolSelection = a.registry.selection(ids, run.ToolSelection)
+		defs, err := a.selectedDefinitions(run.ToolSelection, stageTools(&child)...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.runToolDefinitions(run, defs)
 	}
-	limit := bare + (full-bare)/2
+	large := definitions("large-00")
+	emptyCost := EstimateContextTokens(withManifest, definitions())
+	largeWithoutManifest := EstimateContextTokens(withoutManifest, large)
+	largeWithManifest := EstimateContextTokens(withManifest, large)
+	// Both controls must fit; only their combination should exceed the budget.
+	lower := max(emptyCost, largeWithoutManifest)
+	if lower >= largeWithManifest {
+		t.Fatalf("no discriminating budget: empty+manifest=%d, large alone=%d, large+manifest=%d", emptyCost, largeWithoutManifest, largeWithManifest)
+	}
+	limit := lower + (largeWithManifest-lower)/2
 	before, err := store.Update(child.Run.ID, func(s *Snapshot) error {
 		s.Run.Context = ContextConfig{WindowTokens: limit + 500, OutputReserve: 500, CompactionMode: "projection"}
 		return nil
@@ -364,14 +466,18 @@ func TestWorkerContextToolSelectionBudgetIncludesManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = a.SelectTools(child.Run.ID, []string{"large-00"}, true); err == nil {
-		t.Fatal("accepted schemas that cannot fit with worker context")
+	if _, err = a.SelectTools(child.Run.ID, []string{"large-00"}, true); err == nil || !strings.Contains(err.Error(), "selected schemas exceed context budget") {
+		t.Fatalf("large+manifest=%d, limit=%d: expected budget rejection, got %v", largeWithManifest, limit, err)
 	}
 	after, err := store.Load(child.Run.ID)
 	if err != nil || workerContextHash(before.Run.ToolSelection) != workerContextHash(after.Run.ToolSelection) {
 		t.Fatal("failed selection changed prior schemas")
 	}
-	if _, err = a.SelectTools(child.Run.ID, nil, true); err != nil {
-		t.Fatalf("clearing schemas failed: %v", err)
+	cleared, err := a.SelectTools(child.Run.ID, nil, true)
+	if err != nil {
+		t.Fatalf("empty+manifest=%d, limit=%d: clearing schemas failed: %v", emptyCost, limit, err)
+	}
+	if cleared.Run.ToolSelection == nil || len(cleared.Run.ToolSelection.IDs) != 0 {
+		t.Fatalf("expected explicit empty selection, got %+v", cleared.Run.ToolSelection)
 	}
 }

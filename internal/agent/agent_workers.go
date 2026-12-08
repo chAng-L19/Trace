@@ -407,7 +407,7 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 			changed = ready && (capacity.RootRunID != capacityBefore.RootRunID || capacity.Capacity != capacityBefore.Capacity || capacity.Active != capacityBefore.Active)
 		}
 		if baseline != nil {
-			if snap.Run.Status != StatusRunning {
+			if snap.Run.Status != StatusRunning || snap.Run.Deleted {
 				return load("control_changed")
 			}
 			if changed {
@@ -444,7 +444,7 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 			}
 		}
 		switch {
-		case isStopped(snap.Run.Status) || snap.Run.Status == StatusFailed || snap.Run.Status == StatusCompleted:
+		case workerParentStopped(snap.Run):
 			return load("control_changed")
 		case !active:
 			return load("idle")

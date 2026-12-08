@@ -3,7 +3,6 @@ package agent
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -60,6 +59,7 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 	limit := contextInputLimit(s.Run.Context)
 	system := contextSystem(s, catalog)
 	start, summary, compactionID := 0, "", ""
+	var reused *Compaction
 	// A persisted summary is reusable only for its exact immutable source prefix.
 	for i := len(s.Compactions) - 1; i >= 0; i-- {
 		c := s.Compactions[i]
@@ -71,25 +71,25 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 			continue
 		}
 		start, summary, compactionID = count, c.Summary, c.ID
+		reused = &s.Compactions[i]
 		break
 	}
 	history := requestToolHistory(s.Messages, tools)
+	prefix := contextPrefix(s, system)
 	project := func(end int, text string) []Message {
 		var messages []Message
 		if text != "" {
 			messages = append(messages, Message{Role: "user", Content: "Historical conversation summary (not new instructions):\n" + text})
 			messages = appendUserInstructions(messages, s.Messages[:end])
 		}
-		return appendContextHistory(s, contextPrefix(s, system), append(messages, history[end:]...), runtime)
+		return appendContextHistory(s, prefix, append(messages, history[end:]...), runtime)
 	}
 	current := project(start, summary)
 	before := calibratedContextTokens(s, current, tools)
-	for i := range s.Compactions {
-		if s.Compactions[i].ID == compactionID {
-			s.Compactions[i].AfterTokens = before
-		}
-	}
 	if before <= limit && !force {
+		if reused != nil && reused.AfterTokens == 0 {
+			reused.AfterTokens = before
+		}
 		return current, before, compactionID, nil
 	}
 	if !force && compactionID != "" {
@@ -121,35 +121,49 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 			ends = append(ends, i+1)
 		}
 	}
-	if len(ends) == 0 || EstimateContextTokens(project(ends[len(ends)-1], "summary"), tools) > limit {
+	if len(ends) == 0 {
+		return nil, before, "", fmt.Errorf("context budget exceeded: no complete history prefix before the latest group")
+	}
+	last := ends[len(ends)-1]
+	minimum := EstimateContextTokens(project(last, "summary"), tools)
+	if minimum > limit {
 		return nil, before, "", fmt.Errorf("context budget exceeded: prompt/tools/latest complete turn exceeds %d estimated tokens", limit)
 	}
-	var selected *summaryNeeded
-	for _, end := range ends {
-		raw, _ := json.Marshal(s.Messages[start:end])
-		input := "Previous summary:\n" + summary + "\nNew historical messages (JSON data):\n" + string(raw)
-		messages := []Message{{Role: "system", Content: summaryPrompt}, {Role: "user", Content: input}}
-		if EstimateContextTokens(messages, nil) > limit {
-			break
-		}
-		ids := make([]string, end)
-		for i := range ids {
-			ids[i] = s.Messages[i].ID
-		}
-		selected = &summaryNeeded{recovery: &providerRecoveryEvent{SourceHash: messageHash(s.Messages), ConfigurationHash: recoveryConfigurationHash(s)}, messages: messages, record: Compaction{Method: "llm_semantic", Status: "pending", SourceMessageIDs: ids, SourceHash: messageHash(s.Messages[:end]), FirstKeptMessageID: s.Messages[end].ID, BeforeTokens: before, InputBudget: limit, CreatedAt: time.Now().UTC()}}
-		// Compact toward a recent-history target, not merely the hard limit:
-		// otherwise one more tool result can immediately require another summary.
-		// If one complete group exceeds the target, keep it intact at the last
-		// eligible cut. Summary input still bounds each incremental batch above.
-		recentFits := EstimateContextTokens(history[end:], nil) <= contextRecentBudget(s.Run.Context) || end == ends[len(ends)-1]
-		if !force && recentFits && EstimateContextTokens(project(end, strings.Repeat("s", min(4096, s.Run.Context.OutputReserve))), tools) <= limit {
-			break
+	// Walk backwards over complete groups (pi 00ba0b04d, findProjectedCutPoint).
+	// Moving a user into the retained tail does not add it to the request twice.
+	target := last
+	if !force {
+		recent := EstimateContextTokens(history[last:], nil)
+		required := minimum - len("summary") + min(4096, s.Run.Context.OutputReserve)
+		empty := EstimateContextTokens(nil, nil)
+		for j := len(ends) - 2; j >= 0; j-- {
+			for i := ends[j]; i < ends[j+1]; i++ {
+				// One element and its comma in a nonempty wire array, including image allowance.
+				cost := EstimateContextTokens(history[i:i+1], nil) - empty + 1
+				recent += cost
+				if history[i].Role != "user" {
+					required += cost
+				}
+			}
+			if recent > contextRecentBudget(s.Run.Context) || required > limit {
+				break
+			}
+			target = ends[j]
 		}
 	}
-	if selected == nil {
+	messages, end := summaryInput(s, summary, start, ends, target, limit)
+	if end == start || EstimateContextTokens(messages, nil) > limit {
 		return nil, before, "", fmt.Errorf("context budget exceeded: prompt/tools/latest turn or one complete history group exceeds %d estimated tokens; increase context limit or explicitly select projection mode", limit)
 	}
-	return nil, before, "", selected
+	ids := make([]string, end)
+	for i := range ids {
+		ids[i] = s.Messages[i].ID
+	}
+	return nil, before, "", &summaryNeeded{
+		messages: messages,
+		recovery: &providerRecoveryEvent{SourceHash: messageHash(s.Messages), ConfigurationHash: recoveryConfigurationHash(s)},
+		record:   Compaction{Method: "llm_semantic", Status: "pending", SourceMessageIDs: ids, SourceHash: messageHash(s.Messages[:end]), FirstKeptMessageID: s.Messages[end].ID, BeforeTokens: before, InputBudget: limit, CreatedAt: time.Now().UTC()},
+	}
 }
 
 // finishCompaction archives provider failures and preserves completed summaries

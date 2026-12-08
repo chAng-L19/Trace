@@ -22,6 +22,102 @@ func newChildReport(parent string, w AgentWorker, child *Snapshot, cleanup strin
 	return makeChildReport(parent, w, child, cleanup, reportDeliveryIncomplete(child))
 }
 
+func TestChildReportIncompleteRetainsActionSources(t *testing.T) {
+	worker := AgentWorker{ID: "worker", RunID: "child", TaskID: "stage", Visit: 2}
+	child := Snapshot{Run: Run{ID: "child", ParentRunID: "parent", ParentTaskID: "stage", Status: StatusCompleted}, Result: Result{
+		Status: "incomplete", Summary: "first document indexed", SupportingEvidenceIDs: []string{"support"}, ArtifactEvidenceIDs: []string{"artifact"},
+		Remaining: []RemainingWork{{ID: "second", Goal: "index the second document", NextAction: "inspect the index"}},
+	}}
+	for i := 0; i < workerObservationPageSize+1; i++ {
+		child.Actions = append(child.Actions, Action{RequestID: "req", CallID: fmt.Sprint(i), Status: "completed", Result: &ToolResult{Stdout: "private action body"}})
+	}
+	last := &child.Actions[len(child.Actions)-1]
+	last.Result.EvidenceID, last.Result.WorkerOutcomeUncertain = "ev-local", true
+	child.Actions = append(child.Actions, Action{RequestID: "req2", CallID: "pending", Status: "uncertain"})
+	for _, cleanup := range []string{"pending", "completed"} {
+		t.Run(cleanup, func(t *testing.T) {
+			r := makeChildReport("parent", worker, &child, cleanup, false)
+			if r.SourceRunID != "child" || r.Visit != 2 || r.RunStatus != StatusCompleted || r.ResultStatus != "incomplete" || r.AnswerCount != 0 || len(r.EvidenceIDs) != 0 || r.Summary != child.Result.Summary || r.CleanupStatus != cleanup || len(r.Remaining) != 1 || r.Remaining[0].NextAction != "inspect the index" {
+				t.Fatalf("partial receipt: %+v", r)
+			}
+			refs := r.RecentActionRefs
+			if r.SourceActionCount == nil || *r.SourceActionCount != len(child.Actions) || len(refs) != workerObservationPageSize || refs[0].CallID != "2" {
+				t.Fatalf("wrong ledger window: %+v", r)
+			}
+			saved, pending := refs[len(refs)-2], refs[len(refs)-1]
+			if saved.RequestID != "req" || saved.CallID != fmt.Sprint(workerObservationPageSize) || saved.EvidenceID != "ev-local" || !saved.HasSavedResult || !saved.OutcomeUncertain || pending.RequestID != "req2" || pending.CallID != "pending" || pending.HasSavedResult || !pending.OutcomeUncertain {
+				t.Fatalf("source status changed: %+v", refs)
+			}
+			parent := Snapshot{Run: Run{ID: "parent"}, Workers: []AgentWorker{worker}, ChildReports: []ChildReport{r}}
+			view := ChildReportReceipts(parent, 1)[0]
+			if !view.Current || view.SourceStatus != "not_checked" || !hasString(view.SupportingEvidenceIDs, "support") || !hasString(view.ArtifactEvidenceIDs, "artifact") {
+				t.Fatalf("receipt-only projection: %+v", view)
+			}
+			var body strings.Builder
+			writeChildReports(&body, []ChildReport{view})
+			if !strings.Contains(body.String(), `"call_id":"pending"`) || strings.Contains(body.String()+childReportMessage(view), "private action body") {
+				t.Fatal("report must show source locators, not raw output")
+			}
+			view.RecentActionRefs[0].CallID, view.SupportingEvidenceIDs[0], view.ArtifactEvidenceIDs[0] = "changed", "changed", "changed"
+			if r.RecentActionRefs[0].CallID != "2" || r.SupportingEvidenceIDs[0] != "support" || r.ArtifactEvidenceIDs[0] != "artifact" {
+				t.Fatal("view changed issued receipt")
+			}
+		})
+	}
+}
+
+func TestChildReportSourceActionCountPresence(t *testing.T) {
+	w := AgentWorker{ID: "worker", RunID: "child", TaskID: "task", Visit: 1}
+	child := Snapshot{Run: Run{ID: w.RunID, ParentRunID: "parent", ParentTaskID: w.TaskID}}
+	for _, kind := range []string{"legacy", "pending", "completed"} {
+		t.Run(kind, func(t *testing.T) {
+			var issued ChildReport
+			if kind == "legacy" {
+				if err := json.Unmarshal([]byte(`{"source_run_id":"child","parent_run_id":"parent","worker_id":"worker","task_id":"task","visit":1}`), &issued); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				issued = makeChildReport("parent", w, &child, kind, false)
+			}
+			parent := Snapshot{Run: Run{ID: "parent"}, Workers: []AgentWorker{w}}
+			if !appendChildReport(&parent, issued) {
+				t.Fatal("receipt not appended")
+			}
+			view := ChildReportReceipts(parent, 1)[0]
+			wire, err := json.Marshal(view)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, message, ok := strings.Cut(childReportMessage(view), ": ")
+			if !ok {
+				t.Fatal("missing receipt JSON in parent message")
+			}
+			for _, body := range []string{string(wire), message} {
+				var fields map[string]json.RawMessage
+				if err := json.Unmarshal([]byte(body), &fields); err != nil {
+					t.Fatal(err)
+				}
+				count, present := fields["source_action_count"]
+				if present != (kind != "legacy") || present && string(count) != "0" {
+					t.Fatalf("source_action_count: present=%t value=%s", present, count)
+				}
+			}
+			var report strings.Builder
+			writeChildReports(&report, []ChildReport{view})
+			if strings.Contains(report.String(), "子运行账本有 0 条 Action 记录") != (kind != "legacy") {
+				t.Fatal("wrong rendered count")
+			}
+			if kind != "legacy" {
+				*issued.SourceActionCount = 5
+				*view.SourceActionCount = 7
+				if *parent.ChildReports[0].SourceActionCount != 0 {
+					t.Fatal("mutable count shared with stored receipt")
+				}
+			}
+		})
+	}
+}
+
 func (a *Agent) reportFilesComplete(s *Snapshot) bool {
 	return a.store.ReportFilesComplete(s)
 }

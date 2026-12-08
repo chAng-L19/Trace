@@ -31,6 +31,7 @@ func (s *Server) recordToolObservation(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 	options := struct {
+		DeleteFiles    bool   `json:"delete_files"`
 		RetainEvidence bool   `json:"retain_evidence"`
 		Mode           string `json:"mode"`
 	}{RetainEvidence: true}
@@ -45,6 +46,10 @@ func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	if options.DeleteFiles && options.Mode != "permanent" {
+		writeError(w, 400, errors.New("delete_files requires mode=permanent"))
+		return
+	}
 	if options.Mode != "" && options.Mode != "hide" && options.Mode != "permanent" {
 		writeError(w, 400, errors.New("mode must be hide or permanent"))
 		return
@@ -62,14 +67,14 @@ func (s *Server) deleteRun(w http.ResponseWriter, r *http.Request) {
 	var result agent.EvidenceDeleteResult
 	var err error
 	if options.Mode == "permanent" {
-		result, err = s.store.PurgeRun(id)
+		result, err = s.store.PurgeRunWithOptions(id, agent.PurgeRunOptions{DeleteFiles: options.DeleteFiles})
 	} else {
 		if options.Mode == "hide" {
 			options.RetainEvidence = true
 		}
 		result, err = s.store.DeleteWithEvidence(id, options.RetainEvidence)
 	}
-	respond(w, map[string]any{"deleted": result.Deleted, "id": id, "permanent": result.Permanent, "run_ids": result.RunIDs, "retain_evidence": options.Mode != "permanent" && options.RetainEvidence, "artifacts_deleted": result.ArtifactsDeleted, "artifacts_retained": result.ArtifactsRetained, "cleanup_warning": result.CleanupWarning}, err)
+	respond(w, map[string]any{"deleted": result.Deleted, "id": id, "permanent": result.Permanent, "workdirs_deleted": result.WorkdirsDeleted, "run_ids": result.RunIDs, "retain_evidence": options.Mode != "permanent" && options.RetainEvidence, "artifacts_deleted": result.ArtifactsDeleted, "artifacts_retained": result.ArtifactsRetained, "cleanup_warning": result.CleanupWarning}, err)
 }
 
 func (s *Server) listEvidence(w http.ResponseWriter, r *http.Request) {

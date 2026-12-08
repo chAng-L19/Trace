@@ -3,7 +3,6 @@ package agent
 import (
 	"fmt"
 	"strings"
-	"unicode"
 )
 
 // Presentation contracts consulted: Muteki EvidenceChain.tsx (144df766,
@@ -16,13 +15,14 @@ import (
 // Status describes that section, not semantic proof or evidence integrity.
 // IDs are local to the catalog entry's RunID, as are all report evidence refs.
 type ReportEvidenceLink struct {
-	Kind            string `json:"kind"`
-	ID              string `json:"id"`
-	Title           string `json:"title"`
-	Summary         string `json:"summary"`
-	Status          string `json:"status"`
-	OriginalTitle   string `json:"original_title,omitempty"`
-	OriginalSummary string `json:"original_summary,omitempty"`
+	Kind            string  `json:"kind"`
+	ID              string  `json:"id"`
+	Title           string  `json:"title"`
+	Summary         string  `json:"summary"`
+	Status          string  `json:"status"`
+	OriginalTitle   string  `json:"original_title,omitempty"`
+	OriginalSummary string  `json:"original_summary,omitempty"`
+	AnswerValue     *string `json:"answer_value,omitempty"`
 }
 
 func reportEvidenceLinks(s *Snapshot, evidenceID string) []ReportEvidenceLink {
@@ -52,19 +52,17 @@ func reportEvidenceLinks(s *Snapshot, evidenceID string) []ReportEvidenceLink {
 		if answer.Verified {
 			status = "verified"
 		}
-		title, summary := answer.Title, answer.Summary
-		if title == "" {
-			title = answer.Kind
-		}
-		if summary == "" {
-			summary = answer.Value
-		}
 		fallbackTitle := fmt.Sprintf("结论条目 %d", i+1)
 		if answer.Kind == "flag" {
 			fallbackTitle = "目标结果标记"
 		}
-		fallbackSummary, _ := reportEvidenceText(s.Result.Summary, "此记录用于支撑报告中的一个结论条目，原文可在详情查看。", 180)
-		add("answer", fmt.Sprintf("answer:%d", i+1), title, summary, fallbackTitle, fallbackSummary, status, answer.EvidenceIDs, nil)
+		fallbackSummary := fmt.Sprintf("此证据被结论条目 %d 引用；未登记单项摘要。", i+1)
+		before := len(links)
+		add("answer", fmt.Sprintf("answer:%d", i+1), answer.Title, answer.Summary, fallbackTitle, fallbackSummary, status, answer.EvidenceIDs, nil)
+		if len(links) > before {
+			value := answer.Value
+			links[before].AnswerValue = &value
+		}
 	}
 	for _, finding := range s.Findings {
 		add("finding", finding.ID, finding.Title, finding.RootCause, "发现："+finding.ID, "此记录关联发现的原始观察；审阅与复测状态分别记录。", finding.Status, finding.EvidenceIDs, finding.References)
@@ -88,7 +86,7 @@ func reportEvidenceLinks(s *Snapshot, evidenceID string) []ReportEvidenceLink {
 // the citation's role, not an invented translation or a new scientific claim.
 func reportEvidenceText(raw, fallback string, limit int) (string, string) {
 	text := strings.Join(strings.Fields(raw), " ")
-	if !strings.ContainsFunc(text, func(r rune) bool { return unicode.Is(unicode.Han, r) }) {
+	if text == "" {
 		text = fallback
 	}
 	if runes := []rune(text); len(runes) > limit {

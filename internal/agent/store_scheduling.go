@@ -55,7 +55,7 @@ func schedulingEvent(kind string) bool {
 	switch kind {
 	case "worker_started", "worker_resumed", "worker_finished", "worker_cancel_requested", "worker_lease_expired", "worker_yielded", "worker_interrupted", "worker_capacity_updated",
 		"task_claimed", "task_completed", "task_disposed", "task_retry_requested", "task_blocked_capability", "task_capability_restored", "local_task_resumed",
-		"plan_updated", "plan_failed", "run_paused", "run_cancelled", "run_failed", "run_completed",
+		"worker_dispatch_intent_updated", "plan_updated", "plan_failed", "run_paused", "run_cancelled", "run_failed", "run_completed",
 		"budget_paused", "budget_updated", "tree_budget_updated", "checkpoint_requested", "budget_checkpoint_requested", "message_queued", "message_added", "message_consumed", "message_cancelled", "message_edited", "mailbox_reordered":
 		return true
 	}

@@ -167,6 +167,14 @@ func (s *Store) appendEventsOptimistic(id string, previous *storedView, events [
 		return false, err
 	}
 	defer os.Remove(staged.path)
+	// The display index is auxiliary, but rebuilding it may scan the complete
+	// history. Prepare it before competing with semantic commits for the lock.
+	s.prepareJSONDisplayIndex(id, staged, v)
+	defer func() {
+		if staged.displayPath != "" {
+			os.Remove(staged.displayPath)
+		}
+	}()
 	return s.commitAppendedEvents(id, previous, v, staged, events, through)
 }
 

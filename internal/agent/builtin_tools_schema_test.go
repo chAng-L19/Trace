@@ -89,7 +89,7 @@ func TestBuiltinSchedulingSchemasAndDispatchReceipt(t *testing.T) {
 	}
 	task := props("plan")["tasks"].(map[string]any)["items"].(map[string]any)
 	policy := task["properties"].(map[string]any)["report_policy"].(map[string]any)
-	if strings.Join(task["required"].([]string), ",") != "id,goal" || strings.Join(policy["enum"].([]string), ",") != "all,final,on_request" {
+	if strings.Join(task["required"].([]string), ",") != "id" || strings.Join(policy["enum"].([]string), ",") != "all,final,on_request" {
 		t.Fatalf("unexpected plan policy or required fields: %v %v", policy, task["required"])
 	}
 

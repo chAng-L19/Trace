@@ -56,8 +56,9 @@ func TestContextRecentTargetKeepsToolBatchesAndHeadroom(t *testing.T) {
 		t.Fatal("latest user instruction lost")
 	}
 	s.Messages = append(s.Messages, Message{Role: "assistant", Content: strings.Repeat("new observation ", 40)})
-	if _, _, id, err := projectContext(&s, nil, ""); err != nil || id != "summary" {
-		t.Fatalf("small continuation immediately recompacted: %s %v", id, err)
+	_, current, id, err := projectContext(&s, nil, "")
+	if err != nil || id != "summary" || current <= estimate || s.Compactions[0].AfterTokens != estimate {
+		t.Fatalf("continuation: id=%s err=%v first=%d current=%d recorded=%d", id, err, estimate, current, s.Compactions[0].AfterTokens)
 	}
 }
 

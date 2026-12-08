@@ -29,6 +29,9 @@ assert.match(evidenceManager({catalogMode:'records',catalog:[]}),/data-action="c
 assert.match(evidenceDeleteForm([]),/type="submit"[^>]*disabled/);
 assert.match(runDeleteForm({id:'run-a',goal:'<script>bad()</script>'},2),/option value="permanent"/);
 assert.doesNotMatch(runDeleteForm({id:'run-a',goal:'<script>bad()</script>'}),/<script>/);
+const fileOption=runDeleteForm({id:'a',goal:'test'}).match(/<input id="run-delete-files"[^>]+>/)?.[0];
+assert.match(fileOption,/type="checkbox"/);
+assert.doesNotMatch(fileOption,/checked/);
 assert.match(catalogDetail(a),/data-action="catalog-action"[^>]*data-run="run-a"/);
 assert.match(catalogDetail(a),/data-action="dialog-cancel"/);
 assert.doesNotMatch(catalogDetail(b),/data-action="catalog-open-run"/);
@@ -129,13 +132,14 @@ for(const formID of ['run-delete-form','catalog-delete-form']){
     assert.equal(h.dialog.open,open,formID+' completion closed '+change+' detail');
   }
 }
-for(const mode of ['permanent','hide']){
+for(const [mode,checked] of [['permanent',false],['permanent',true],['hide',true]]){
   const h=harness(),calls=[];
   h.context.api=async(...args)=>{calls.push(args);return {permanent:mode==='permanent',run_ids:['run-a','child-a']}};
   h.context.refresh=async()=>{};h.context.forgotten=[];h.context.forgetDeletedRun=id=>h.context.forgotten.push(id);
-  h.context.form={id:'run-delete-form',dataset:{run:'run-a'},querySelector:()=>({value:mode})};
+  h.context.form={id:'run-delete-form',dataset:{run:'run-a'},querySelector:selector=>selector==='#run-delete-mode'?{value:mode}:{checked}};
   await h.run('submit(form)');
   assert.equal(calls[0][0],'/runs/run-a');assert.equal(calls[0][1],'DELETE');assert.equal(calls[0][2].mode,mode);
+  assert.equal(calls[0][2].delete_files,mode==='permanent'&&checked?true:undefined);
   assert.deepEqual(Array.from(h.context.forgotten),['run-a','child-a']);
 }
 {
