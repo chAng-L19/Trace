@@ -175,6 +175,7 @@ func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bou
 	}
 	for i := range requests {
 		requests[i].Messages = nil
+		requests[i].MessageRefs = nil
 		requests[i].Tools = nil
 	}
 	if bounded {

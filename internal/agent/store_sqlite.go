@@ -219,6 +219,9 @@ func (s *Store) sqliteSnapshot(id string, events bool) (Snapshot, error) {
 		}
 	}
 	snap.artifactRoot = s.root
+	if err = s.hydrateRequestMessages(&snap); err != nil {
+		return Snapshot{}, err
+	}
 	return snap, tx.Commit()
 }
 

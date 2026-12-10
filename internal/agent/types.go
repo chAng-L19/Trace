@@ -116,6 +116,7 @@ type ModelRequest struct {
 	ID              string              `json:"id"`
 	PromptHash      string              `json:"prompt_hash"`
 	Messages        []Message           `json:"messages"`
+	MessageRefs     []string            `json:"message_refs,omitempty"`
 	Tools           []ToolDefinition    `json:"tools,omitempty"`
 	CreatedAt       time.Time           `json:"created_at"`
 }

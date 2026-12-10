@@ -164,6 +164,8 @@ func (p *OpenAIProvider) request(ctx context.Context, req ModelRequest, stream b
 	if err != nil {
 		return nil, err
 	}
+	bodyBytes := int64(len(body))
+	diagnostic.RequestBodyBytes = &bodyBytes
 	base := strings.TrimRight(p.BaseURL, "/")
 	if !strings.HasSuffix(base, "/chat/completions") {
 		base += "/chat/completions"

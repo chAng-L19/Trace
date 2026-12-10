@@ -76,13 +76,95 @@ func (s *Store) recoverRunPurgesLocked() error {
 			}
 		}
 		pending := false
+		blockedRuns := make(map[string]bool)
+		identicalRuns := make(map[string]bool)
+		if !committed {
+			for _, file := range files {
+				if file.Type()&os.ModeSymlink != 0 {
+					if runID, ok := requestMessageRunIDFromPurgeEntry(file.Name()); ok {
+						blockedRuns[runID] = true
+					}
+					continue
+				}
+				runID, ok := requestMessageRunIDFromPurgeEntry(file.Name())
+				if !ok || !file.IsDir() {
+					continue
+				}
+				equal, compareErr := requestMessageDirectoriesEqual(stage, file.Name(), filepath.Join(s.root, "request_messages"), runID)
+				switch {
+				case compareErr == nil && equal:
+					identicalRuns[runID] = true
+				case compareErr == nil:
+					blockedRuns[runID] = true
+				case !errors.Is(compareErr, os.ErrNotExist):
+					blockedRuns[runID] = true
+				}
+			}
+		}
 		for _, file := range files {
 			name := file.Name()
+			if runID := stagedRunID(name); blockedRuns[runID] {
+				if !strings.HasSuffix(name, ".display") {
+					continue
+				}
+				if err = os.Remove(filepath.Join(stage, name)); err != nil {
+					return err
+				}
+				continue
+			}
 			if name == "committed" {
 				continue
 			}
 			path := filepath.Join(stage, name)
+			if file.Type()&os.ModeSymlink != 0 {
+				if runID, ok := requestMessageRunIDFromPurgeEntry(name); ok {
+					if !committed {
+						blockedRuns[runID] = true
+						pending = true
+						slog.Warn("run deletion rollback pending; staged request history was replaced by a symlink", "path", path)
+						continue
+					}
+					err = removeRequestMessageDirectory(filepath.Join(s.root, "request_messages", runID))
+					if err == nil {
+						err = removeRequestMessagePurgeSymlink(stage, name)
+					}
+					if err != nil {
+						slog.Warn("request history symlink cleanup pending", "path", path, "committed", committed, "error", err)
+						pending = true
+					}
+					continue
+				}
+			}
 			if file.IsDir() {
+				if runID, ok := requestMessageRunIDFromPurgeEntry(name); ok {
+					target := filepath.Join(s.root, "request_messages", runID)
+					if committed {
+						err = removeRequestMessageDirectory(target)
+						if err == nil {
+							err = removeRequestMessageDirectory(path)
+						}
+						if err != nil {
+							slog.Warn("run deletion committed; request history cleanup pending", "path", path, "error", err)
+							pending = true
+						}
+					} else {
+						if identicalRuns[runID] {
+							err = removeRequestMessageDirectory(path)
+						} else if blockedRuns[runID] {
+							err = fmt.Errorf("request history destination contains different or unsafe data")
+						} else {
+							if err = ensureRequestMessageRoot(filepath.Dir(target)); err == nil {
+								err = moveRequestMessageDirectory(stage, name, filepath.Dir(target), runID)
+							}
+						}
+						if err != nil {
+							blockedRuns[runID] = true
+							slog.Warn("run deletion rollback pending; request history destination is occupied", "path", target, "error", err)
+							pending = true
+						}
+					}
+					continue
+				}
 				if !committed {
 					if err = restoreWorkdir(path, filepath.Join(s.root, name)); err != nil {
 						return err
@@ -117,6 +199,21 @@ func (s *Store) recoverRunPurgesLocked() error {
 		}
 	}
 	return nil
+}
+
+func stagedRunID(name string) string {
+	if !strings.HasPrefix(name, "run-") {
+		return ""
+	}
+	for _, suffix := range []string{".json", ".display"} {
+		if strings.HasSuffix(name, suffix) {
+			runID := strings.TrimSuffix(strings.TrimPrefix(name, "run-"), suffix)
+			if validRequestMessageRunID(runID) {
+				return runID
+			}
+		}
+	}
+	return ""
 }
 
 // Names are released only after stage removal is durable. A surviving old
@@ -197,8 +294,13 @@ func (s *Store) finishRunPurgeStage(stage string, committed bool) error {
 
 func validPurgeEntry(file os.DirEntry) bool {
 	name := file.Name()
+	if file.Type()&os.ModeSymlink != 0 {
+		_, requestHistory := requestMessageRunIDFromPurgeEntry(name)
+		return requestHistory
+	}
 	if file.IsDir() {
-		return strings.HasPrefix(name, workdirPrefix) && validPurgeHex(strings.TrimPrefix(name, workdirPrefix), 16)
+		_, requestHistory := requestMessageRunIDFromPurgeEntry(name)
+		return (strings.HasPrefix(name, workdirPrefix) && validPurgeHex(strings.TrimPrefix(name, workdirPrefix), 16)) || requestHistory
 	}
 	if !file.Type().IsRegular() {
 		return false

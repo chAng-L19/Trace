@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
@@ -83,7 +84,8 @@ type Store struct {
 	afterUpdatePrefetch func()       // Tests interleave only before the writer fence.
 	beforeJSONIndex     func(string) // Tests hold cold index preparation.
 	beforePersist       func(string) // Tests inject filesystem faults under the Store lock.
-	beforeSQLiteCommit  func()       // Tests stop the process at the database commit boundary.
+	syncDirectory       func(string) error
+	beforeSQLiteCommit  func() // Tests stop the process at the database commit boundary.
 }
 
 func NewStore(root string) (_ *Store, resultErr error) {
@@ -256,6 +258,9 @@ func (s *Store) loadRawLocked(id string) (Snapshot, error) {
 		return Snapshot{}, fmt.Errorf("snapshot identity mismatch: %s", id)
 	}
 	snap.artifactRoot = s.root
+	if err = s.hydrateRequestMessages(&snap); err != nil {
+		return Snapshot{}, err
+	}
 	return snap, nil
 }
 
@@ -307,11 +312,25 @@ func (s *Store) saveLocked(snap Snapshot) error {
 func (s *Store) savePreparedLocked(snap Snapshot) error {
 	started := time.Now()
 	defer s.diagnostics.record(storeSave, started, 0)
-	if s.sqlite {
-		return s.sqliteSave(snap)
+	var err error
+	snap, err = s.externalizeRequestMessages(snap)
+	if err != nil {
+		return err
 	}
-	if info, err := os.Stat(filepath.Join(s.root, snap.Run.ID+".json")); err == nil && info.Size() > largeSnapshotBytes {
-		return s.saveLargeSnapshotLocked(snap)
+	if s.sqlite {
+		if err = s.sqliteSave(snap); err != nil {
+			return err
+		}
+		if err := s.pruneRequestMessages(snap); err != nil {
+			slog.Warn("request history cleanup pending", "run_id", snap.Run.ID, "error", err)
+		}
+		return nil
+	}
+	if info, statErr := os.Stat(filepath.Join(s.root, snap.Run.ID+".json")); statErr == nil && info.Size() > largeSnapshotBytes {
+		if err = s.saveLargeSnapshotLocked(snap); err != nil {
+			return err
+		}
+		return nil
 	}
 	encodeStarted := time.Now()
 	b, err := json.Marshal(snap)
@@ -349,10 +368,18 @@ func (s *Store) savePreparedLocked(snap Snapshot) error {
 	}
 	defer os.Remove(staged.path)
 	if err := s.publishSnapshotViewsLocked(snap.Run.ID, staged, view, metadata); err != nil {
+		if !snapshotWasPublished(err) {
+			return err
+		}
+		s.notifyEventCommit(snap.Run.ID)
+		s.notifySchedulingCommit(snap.Run.ID, snap.Events, snap.Run.EventSeq)
 		return err
 	}
 	s.notifyEventCommit(snap.Run.ID)
 	s.notifySchedulingCommit(snap.Run.ID, snap.Events, snap.Run.EventSeq)
+	if err := s.pruneRequestMessages(snap); err != nil {
+		slog.Warn("request history cleanup pending", "run_id", snap.Run.ID, "error", err)
+	}
 	return nil
 }
 
@@ -375,9 +402,9 @@ func (s *Store) publishSnapshotViewsLocked(id string, staged *stagedSnapshot, vi
 		defer os.Remove(staged.displayPath)
 	}
 	s.eventViewMu.Lock()
-	defer s.eventViewMu.Unlock()
-	info, err := s.publishSnapshotLocked(id, staged)
+	info, err := s.publishSnapshotRenameLocked(id, staged)
 	if err != nil {
+		s.eventViewMu.Unlock()
 		return err
 	}
 	if view != nil {
@@ -392,6 +419,10 @@ func (s *Store) publishSnapshotViewsLocked(id string, staged *stagedSnapshot, vi
 		s.eventViews.Delete(id)
 	}
 	s.observations.Store(id, &storedView{info: info, observation: metadata})
+	s.eventViewMu.Unlock()
+	if err := s.syncStoreDirectory(s.root); err != nil {
+		return &snapshotDirectorySyncError{err: err}
+	}
 	return nil
 }
 
@@ -441,6 +472,17 @@ func (s *Store) stageSnapshot(parts ...[]byte) (_ *stagedSnapshot, err error) {
 }
 
 func (s *Store) publishSnapshotLocked(id string, staged *stagedSnapshot) (os.FileInfo, error) {
+	info, err := s.publishSnapshotRenameLocked(id, staged)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.syncStoreDirectory(s.root); err != nil {
+		return info, &snapshotDirectorySyncError{err: err}
+	}
+	return info, nil
+}
+
+func (s *Store) publishSnapshotRenameLocked(id string, staged *stagedSnapshot) (os.FileInfo, error) {
 	// Publishing the derived candidate first is safe: old readers reject its
 	// generation, while the original atomic state rename remains the commit.
 	if staged.displayPath != "" {
@@ -450,6 +492,31 @@ func (s *Store) publishSnapshotLocked(id string, staged *stagedSnapshot) (os.Fil
 		return nil, fmt.Errorf("persist run: %w", err)
 	}
 	return staged.info, nil
+}
+
+// ErrSnapshotPublished marks a directory-sync error after the snapshot rename committed.
+var ErrSnapshotPublished = errors.New("snapshot was published but directory sync failed")
+
+type snapshotDirectorySyncError struct{ err error }
+
+func (e *snapshotDirectorySyncError) Error() string {
+	return fmt.Sprintf("sync run directory: %v", e.err)
+}
+func (e *snapshotDirectorySyncError) Unwrap() error { return e.err }
+func (e *snapshotDirectorySyncError) Is(target error) bool {
+	return target == ErrSnapshotPublished
+}
+
+func snapshotWasPublished(err error) bool {
+	var syncErr *snapshotDirectorySyncError
+	return errors.As(err, &syncErr)
+}
+
+func (s *Store) syncStoreDirectory(path string) error {
+	if s.syncDirectory != nil {
+		return s.syncDirectory(path)
+	}
+	return syncStoreDirectory(path)
 }
 
 func (s *Store) Update(id string, fn func(*Snapshot) error) (Snapshot, error) {

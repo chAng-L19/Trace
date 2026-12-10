@@ -208,6 +208,10 @@ func (s *Store) commitAppendedEvents(id string, previous, v *storedView, staged 
 
 func (s *Store) publishAppendedEventsLocked(id string, v *storedView, staged *stagedSnapshot, events []Event, through int) error {
 	if err := s.publishSnapshotViewsLocked(id, staged, v, v.observation); err != nil {
+		if snapshotWasPublished(err) {
+			s.notifyEventCommit(id)
+			s.notifySchedulingCommit(id, events, through)
+		}
 		return err
 	}
 	s.notifyEventCommit(id)

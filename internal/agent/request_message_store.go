@@ -1,0 +1,157 @@
+package agent
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// Model requests repeat prior conversation messages. Store each message once per
+// Run and keep only ordered content hashes in later request snapshots. This is
+// private request history, not a user artifact and never enters artifact GC.
+func (s *Store) externalizeRequestMessages(snap Snapshot) (Snapshot, error) {
+	if len(snap.Requests) == 0 {
+		return snap, nil
+	}
+	snap.Requests = append([]ModelRequest(nil), snap.Requests...)
+	parentsSynced := false
+	for i := range snap.Requests {
+		request := &snap.Requests[i]
+		if request.Messages == nil {
+			continue
+		}
+		refs := make([]string, len(request.Messages))
+		for j, message := range request.Messages {
+			raw, err := json.Marshal(message)
+			if err != nil {
+				return Snapshot{}, fmt.Errorf("encode request %s message %d: %w", request.ID, j, err)
+			}
+			refs[j], err = s.writeRequestMessage(snap.Run.ID, raw, !parentsSynced)
+			if err != nil {
+				return Snapshot{}, fmt.Errorf("store request %s message %d: %w", request.ID, j, err)
+			}
+			parentsSynced = true
+		}
+		request.MessageRefs = refs
+		request.Messages = nil
+	}
+	return snap, nil
+}
+
+func (s *Store) hydrateRequestMessages(snap *Snapshot) error {
+	if snap == nil {
+		return nil
+	}
+	for i := range snap.Requests {
+		request := &snap.Requests[i]
+		if len(request.MessageRefs) == 0 {
+			continue
+		}
+		messages := make([]Message, len(request.MessageRefs))
+		for j, hash := range request.MessageRefs {
+			raw, err := s.readRequestMessage(snap.Run.ID, hash)
+			if err != nil {
+				return fmt.Errorf("load request %s message %d: %w", request.ID, j, err)
+			}
+			if err = json.Unmarshal(raw, &messages[j]); err != nil {
+				return fmt.Errorf("decode request %s message %d: %w", request.ID, j, err)
+			}
+		}
+		request.Messages = messages
+		request.MessageRefs = nil
+	}
+	return nil
+}
+
+func (s *Store) writeRequestMessage(runID string, raw []byte, syncParents bool) (string, error) {
+	if !validRequestMessageRunID(runID) {
+		return "", fmt.Errorf("invalid request message run id")
+	}
+	digest := sha256.Sum256(raw)
+	hash := hex.EncodeToString(digest[:])
+	if err := writeRequestMessageFile(s.root, runID, hash, raw, syncParents); err != nil {
+		return "", err
+	}
+	return hash, nil
+}
+
+func (s *Store) readRequestMessage(runID, hash string) ([]byte, error) {
+	if len(hash) != sha256.Size*2 {
+		return nil, fmt.Errorf("invalid request message reference")
+	}
+	decoded, err := hex.DecodeString(hash)
+	if err != nil || len(decoded) != sha256.Size {
+		return nil, fmt.Errorf("invalid request message reference")
+	}
+	raw, err := readRequestMessageFile(s.root, runID, hash)
+	if err != nil {
+		return nil, err
+	}
+	digest := sha256.Sum256(raw)
+	if !bytes.Equal(digest[:], decoded) {
+		return nil, fmt.Errorf("request message content hash mismatch: %s", hash)
+	}
+	return raw, nil
+}
+
+func requestMessagePurgeEntry(runID string) string {
+	return "req-v2-" + base64.RawURLEncoding.EncodeToString([]byte(runID))
+}
+
+func requestMessageRunIDFromPurgeEntry(name string) (string, bool) {
+	if strings.HasPrefix(name, "req-v2-") {
+		encoded := strings.TrimPrefix(name, "req-v2-")
+		decoded, err := base64.RawURLEncoding.DecodeString(encoded)
+		if err != nil {
+			return "", false
+		}
+		runID := string(decoded)
+		return runID, validRequestMessageRunID(runID) && requestMessagePurgeEntry(runID) == name
+	}
+	if strings.HasPrefix(name, "req-") {
+		runID := strings.TrimPrefix(name, "req-")
+		return runID, validPurgeHex(runID, 16)
+	}
+	return "", false
+}
+
+func validRequestMessageRunID(runID string) bool {
+	return runID != "" && runID != "." && runID != ".." && !strings.ContainsAny(runID, `/\`)
+}
+
+func requestMessageRootExists(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("not an owned request history directory: %s", path)
+	}
+	return true, nil
+}
+
+func (s *Store) pruneRequestMessages(snap Snapshot) error {
+	if !validRequestMessageRunID(snap.Run.ID) {
+		return fmt.Errorf("invalid request message run id")
+	}
+	used := make(map[string]bool)
+	for _, request := range snap.Requests {
+		for _, hash := range request.MessageRefs {
+			used[hash] = true
+		}
+	}
+	return pruneRequestMessageFiles(s.root, snap.Run.ID, used)
+}
+
+func validRequestMessageFileName(name string) bool {
+	return validPurgeHex(name, 32) || strings.HasPrefix(name, ".request-message-")
+}

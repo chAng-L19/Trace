@@ -163,3 +163,25 @@ func TestWorkspaceDoesNotConfuseSummaryReviewOrReusedCallIDs(t *testing.T) {
 		t.Fatal("persisted identity was discarded")
 	}
 }
+
+func TestWorkspaceProjectionDoesNotExposeRequestMessageReferences(t *testing.T) {
+	projected, err := projectWorkspacePage(agent.Snapshot{
+		Requests: []agent.ModelRequest{{ID: "request", MessageRefs: []string{"private-ref"}}},
+	}, agent.MessagePageQuery{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(projected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got struct {
+		Requests []agent.ModelRequest `json:"requests"`
+	}
+	if err = json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Requests) != 1 || len(got.Requests[0].MessageRefs) != 0 {
+		t.Fatalf("internal message references leaked to workspace: %s", raw)
+	}
+}

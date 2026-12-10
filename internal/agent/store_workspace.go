@@ -81,8 +81,9 @@ func (v *storedView) workspaceSnapshot() (Snapshot, error) {
 		*Snapshot
 		Requests []struct {
 			ModelRequest
-			Messages json.RawMessage `json:"messages"`
-			Tools    json.RawMessage `json:"tools"`
+			Messages    json.RawMessage `json:"messages"`
+			MessageRefs []string        `json:"message_refs,omitempty"`
+			Tools       json.RawMessage `json:"tools"`
 		} `json:"requests"`
 	}
 	view.Snapshot = &snap
@@ -97,6 +98,7 @@ func (v *storedView) workspaceSnapshot() (Snapshot, error) {
 				return Snapshot{}, err
 			}
 		}
+		snap.Requests[i].MessageRefs = append([]string(nil), request.MessageRefs...)
 	}
 	// The shared base predates telemetry-only updates to Run.
 	if err := json.Unmarshal(v.fields["run"], &snap.Run); err != nil {

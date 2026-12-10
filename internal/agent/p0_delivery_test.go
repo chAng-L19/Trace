@@ -300,3 +300,80 @@ func TestP0PassedChecksFinishWithoutJSON(t *testing.T) {
 		t.Fatal("pause promoted to success")
 	}
 }
+
+func TestChildReportProjectionPreservesRowsAndEvidenceIDs(t *testing.T) {
+	report := ChildReport{
+		Findings:              make([]string, 5),
+		Unresolved:            make([]string, 6),
+		EvidenceIDs:           make([]string, 40),
+		SupportingEvidenceIDs: make([]string, 36),
+		ArtifactEvidenceIDs:   make([]string, 34),
+		Remaining:             make([]RemainingWork, 5),
+		Answers:               make([]Answer, 5),
+		ReportFiles:           make([]ArtifactRef, 9),
+	}
+	report.ReportFiles[0].Preview = &ArtifactPreview{Path: "preview.txt"}
+	for i := range report.EvidenceIDs {
+		report.EvidenceIDs[i] = fmt.Sprintf("ev-%d", i)
+	}
+	for i := range report.SupportingEvidenceIDs {
+		report.SupportingEvidenceIDs[i] = fmt.Sprintf("support-%d", i)
+	}
+	for i := range report.ArtifactEvidenceIDs {
+		report.ArtifactEvidenceIDs[i] = fmt.Sprintf("artifact-%d", i)
+	}
+	report.Remaining[4].EvidenceIDs = []string{"ev-last", "ev-more"}
+	report.Answers[4].EvidenceIDs = []string{"ev-answer-last"}
+	_, body, ok := strings.Cut(childReportMessage(report), ": ")
+	if !ok {
+		t.Fatal("missing report body")
+	}
+	var projected ChildReport
+	if err := json.Unmarshal([]byte(body), &projected); err != nil {
+		t.Fatal(err)
+	}
+	if len(projected.Remaining) != 5 || len(projected.Answers) != 5 || len(projected.ReportFiles) != 9 {
+		t.Fatalf("receipt rows were dropped: remaining=%d answers=%d report_files=%d", len(projected.Remaining), len(projected.Answers), len(projected.ReportFiles))
+	}
+	if len(projected.EvidenceIDs) != 40 || len(projected.SupportingEvidenceIDs) != 36 || len(projected.ArtifactEvidenceIDs) != 34 || !strings.Contains(body, "ev-answer-last") || !strings.Contains(body, "ev-last") {
+		t.Fatalf("evidence references were dropped: %s", body)
+	}
+	if report.ReportFiles[0].Preview == nil || report.ReportFiles[0].Preview.Path != "preview.txt" {
+		t.Fatal("model projection mutated the stored report preview")
+	}
+}
+
+func TestChildReportMessagePreservesPersistedReceipt(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			store, parent := u7Store(t, backend)
+			worker := AgentWorker{ID: "worker", RunID: "child", TaskID: "task", Visit: 1}
+			if _, err := store.Create("child", "prompt", "hash"); err != nil {
+				t.Fatal(err)
+			}
+			answer := Answer{Title: strings.Repeat("title", 50), Summary: strings.Repeat("summary", 50), Value: strings.Repeat("value", 150)}
+			remaining := RemainingWork{ID: "remaining", Goal: strings.Repeat("goal", 80), NextAction: strings.Repeat("action", 80)}
+			report := ChildReport{ParentRunID: parent.Run.ID, SourceRunID: worker.RunID, WorkerID: worker.ID, TaskID: worker.TaskID, Visit: worker.Visit, Answers: []Answer{answer}, Remaining: []RemainingWork{remaining}}
+			if _, err := store.Update(parent.Run.ID, func(snapshot *Snapshot) error {
+				snapshot.Workers = []AgentWorker{worker}
+				appendChildReport(snapshot, report)
+				return appendWorkerMessage(snapshot, worker.ID, "parent", childReportMessage(report))
+			}); err != nil {
+				t.Fatal(err)
+			}
+			persisted, err := store.Load(parent.Run.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := persisted.ChildReports[0]
+			if got.Answers[0].Title != answer.Title || got.Answers[0].Summary != answer.Summary || got.Answers[0].Value != answer.Value || got.Remaining[0].Goal != remaining.Goal || got.Remaining[0].NextAction != remaining.NextAction {
+				t.Fatal("message projection mutated the persisted child receipt")
+			}
+			_, body, ok := strings.Cut(persisted.WorkerMessages[0].Content, ": ")
+			var projected ChildReport
+			if !ok || json.Unmarshal([]byte(body), &projected) != nil || projected.Answers[0].Title != excerpt(answer.Title, 180) || projected.Answers[0].Summary != excerpt(answer.Summary, 320) || projected.Answers[0].Value != excerpt(answer.Value, 600) || projected.Remaining[0].Goal != excerpt(remaining.Goal, 240) || projected.Remaining[0].NextAction != excerpt(remaining.NextAction, 240) {
+				t.Fatal("worker message did not keep its bounded projection")
+			}
+		})
+	}
+}

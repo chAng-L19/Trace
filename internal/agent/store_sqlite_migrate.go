@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -408,12 +409,14 @@ func finishSQLiteMigrationArchive(root string) error {
 }
 
 func syncStoreDirectory(path string) error {
-	d, err := os.Open(path)
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	directory, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	defer d.Close()
-	return d.Sync()
+	return errors.Join(directory.Sync(), directory.Close())
 }
 
 // ExportSQLiteSnapshots publishes detached JSON into a new directory, never

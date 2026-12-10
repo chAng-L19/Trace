@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"reflect"
 	"strings"
@@ -227,10 +228,17 @@ func (s *Store) saveLargeSnapshotLocked(snap Snapshot) (err error) {
 		return err
 	}
 	if err = s.publishSnapshotViewsLocked(snap.Run.ID, &stagedSnapshot{path: f.Name(), info: info}, nil, metadata); err != nil {
+		if snapshotWasPublished(err) {
+			s.notifyEventCommit(snap.Run.ID)
+			s.notifySchedulingCommit(snap.Run.ID, snap.Events, snap.Run.EventSeq)
+		}
 		return err
 	}
 	s.notifyEventCommit(snap.Run.ID)
 	s.notifySchedulingCommit(snap.Run.ID, snap.Events, snap.Run.EventSeq)
+	if err := s.pruneRequestMessages(snap); err != nil {
+		slog.Warn("request history cleanup pending", "run_id", snap.Run.ID, "error", err)
+	}
 	return nil
 }
 

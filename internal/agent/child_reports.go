@@ -279,11 +279,37 @@ func (s *Store) childReportsFromLocked(parent Snapshot, limit int) []ChildReport
 
 func childReportMessage(r ChildReport) string {
 	r.ReportFieldMasks = nil
+	r.Summary = excerpt(r.Summary, 800)
+	r.Findings = receiptTextProjection(r.Findings, 320)
+	r.Unresolved = receiptTextProjection(r.Unresolved, 320)
+	r.Remaining = slices.Clone(r.Remaining)
+	for i := range r.Remaining {
+		r.Remaining[i].Goal = excerpt(r.Remaining[i].Goal, 240)
+		r.Remaining[i].NextAction = excerpt(r.Remaining[i].NextAction, 240)
+	}
+	r.Answers = slices.Clone(r.Answers)
+	for i := range r.Answers {
+		r.Answers[i].Title = excerpt(r.Answers[i].Title, 180)
+		r.Answers[i].Summary = excerpt(r.Answers[i].Summary, 320)
+		r.Answers[i].Value = excerpt(r.Answers[i].Value, 600)
+	}
+	r.ReportFiles = append([]ArtifactRef(nil), r.ReportFiles...)
+	for i := range r.ReportFiles {
+		r.ReportFiles[i].Preview = nil
+	}
 	raw, _ := json.Marshal(r)
 	if r.SettlementPending {
 		return "Child result receipt (delivery and lifecycle settlement pending; source data, not parent execution proof): " + string(raw)
 	}
 	return "Child settlement report (source data, not parent execution proof): " + string(raw)
+}
+
+func receiptTextProjection(values []string, maxBytes int) []string {
+	out := make([]string, len(values))
+	for i, value := range values {
+		out[i] = excerpt(value, maxBytes)
+	}
+	return out
 }
 
 func writeChildReports(b *strings.Builder, reports []ChildReport) {

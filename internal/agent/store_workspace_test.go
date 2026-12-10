@@ -36,7 +36,7 @@ func TestWorkspaceSelectsDisplayFieldsAndKeepsLegacyBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Prompt != "" || len(got.Requests) != 1 || len(got.Requests[0].Tools) != 0 || len(got.Requests[0].Messages) != 1 || got.Requests[0].Messages[0].ID != "m1" || got.Requests[0].Messages[0].Content != "" {
+	if got.Prompt != "" || len(got.Requests) != 1 || len(got.Requests[0].Tools) != 0 || len(got.Requests[0].Messages) != 0 || len(got.Requests[0].MessageRefs) != 1 {
 		t.Fatalf("workspace decoded duplicate payloads or lost legacy boundary: %+v", got.Requests)
 	}
 	got.Messages[0].Content = "caller mutation"

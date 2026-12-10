@@ -74,6 +74,131 @@ func TestSemanticPublicationRetainsDetachedSequenceHeaders(t *testing.T) {
 	}
 }
 
+func TestDirectorySyncFailurePublishesCacheAndNotifiesWithoutPruningHistory(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	created, err := store.Create("goal", "prompt", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(created.Run.ID, func(snapshot *Snapshot) error {
+		snapshot.Requests = []ModelRequest{{ID: "request", Messages: []Message{{Role: "user", Content: "old body"}}}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(store.root, "request_messages", created.Run.ID))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("request message body not stored: entries=%d err=%v", len(entries), err)
+	}
+	oldHash := entries[0].Name()
+	changed := store.EventChanges(created.Run.ID)
+	scheduled, unsubscribe := store.SubscribeScheduling(created.Run.ID)
+	defer unsubscribe()
+	syncErr := errors.New("injected directory sync failure")
+	store.syncDirectory = func(string) error { return syncErr }
+	_, err = store.Update(created.Run.ID, func(snapshot *Snapshot) error {
+		snapshot.Run.Title = "published despite sync error"
+		snapshot.Requests = []ModelRequest{{ID: "request", Messages: []Message{{Role: "user", Content: "new body"}}}}
+		addEvent(snapshot, "task_completed", "published scheduling event", nil)
+		return nil
+	})
+	if !errors.Is(err, syncErr) || !snapshotWasPublished(err) {
+		t.Fatalf("directory sync error did not report published state: %v", err)
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("published snapshot did not notify event readers")
+	}
+	select {
+	case <-scheduled:
+	default:
+		t.Fatal("published snapshot did not notify scheduling readers")
+	}
+	observation, err := store.Observe(created.Run.ID)
+	if err != nil || observation.Run.Title != "published despite sync error" {
+		t.Fatalf("published observation cache did not advance: title=%q err=%v", observation.Run.Title, err)
+	}
+	loaded, err := store.Load(created.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Run.Title != "published despite sync error" {
+		t.Fatalf("published cache and JSON did not advance: %q", loaded.Run.Title)
+	}
+	if _, err = os.Stat(filepath.Join(store.root, "request_messages", created.Run.ID, oldHash)); err != nil {
+		t.Fatalf("old request body was pruned after uncertain durability: %v", err)
+	}
+}
+
+func TestEventViewReadersDoNotWaitForSnapshotDirectorySync(t *testing.T) {
+	store, id := optimisticFixture(t)
+	release := store.HoldEventView(id)
+	defer release()
+	syncEntered := make(chan struct{})
+	syncRelease := make(chan struct{})
+	var syncOnce sync.Once
+	store.syncDirectory = func(string) error {
+		syncOnce.Do(func() { close(syncEntered) })
+		<-syncRelease
+		return nil
+	}
+	updated := make(chan error, 1)
+	go func() {
+		_, err := store.Update(id, func(snapshot *Snapshot) error {
+			snapshot.Run.Title = "directory sync in progress"
+			addEvent(snapshot, "task_completed", "published before directory sync", nil)
+			return nil
+		})
+		updated <- err
+	}()
+	select {
+	case <-syncEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("snapshot publication did not reach directory sync")
+	}
+	read := make(chan struct{}, 1)
+	go func() {
+		store.EventChanges(id)
+		read <- struct{}{}
+	}()
+	select {
+	case <-read:
+	case <-time.After(5 * time.Second):
+		close(syncRelease)
+		t.Fatal("event view reader waited for directory sync")
+	}
+	close(syncRelease)
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestAppendDirectorySyncErrorReportsPublishedSnapshot(t *testing.T) {
+	store, id := optimisticFixture(t)
+	changed := store.EventChanges(id)
+	syncErr := errors.New("injected directory sync failure")
+	store.syncDirectory = func(string) error { return syncErr }
+	err := store.AppendEvents(id, []Event{{Type: "task_completed", Summary: "published"}})
+	if !errors.Is(err, syncErr) || !errors.Is(err, ErrSnapshotPublished) {
+		t.Fatalf("post-publication sync error lost its committed-state marker: %v", err)
+	}
+	select {
+	case <-changed:
+	default:
+		t.Fatal("published append did not notify event readers")
+	}
+	_, events, err := store.EventBatch(id, 0)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("published append not visible: events=%d err=%v", len(events), err)
+	}
+}
+
 func TestPublicationColdReaderCannotReplacePrimedGeneration(t *testing.T) {
 	store, id := optimisticFixture(t)
 	release := store.HoldEventView(id)

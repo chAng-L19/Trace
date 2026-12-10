@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -15,7 +16,13 @@ import (
 func TestProviderDiagnosticsSeparatesBodySemanticAndIdentity(t *testing.T) {
 	for _, kind := range []string{"headers_only", "role_only", "thinking", "tool_id_only", "tool_arguments", "conflicting_model"} {
 		t.Run(kind, func(t *testing.T) {
+			requestBodyBytes := make(chan int64, 1)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, readErr := io.ReadAll(r.Body)
+				if readErr != nil {
+					t.Errorf("read request body: %v", readErr)
+				}
+				requestBodyBytes <- int64(len(body))
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(200)
 				w.(http.Flusher).Flush()
@@ -48,8 +55,14 @@ func TestProviderDiagnosticsSeparatesBodySemanticAndIdentity(t *testing.T) {
 			if (err != nil) != (kind == "headers_only") {
 				t.Fatalf("completion: %v", err)
 			}
+			var actualRequestBodyBytes int64
+			select {
+			case actualRequestBodyBytes = <-requestBodyBytes:
+			case <-time.After(2 * time.Second):
+				t.Fatal("provider request did not reach test server")
+			}
 			d := response.Diagnostics
-			if d == nil || d.ResponseMillis == nil {
+			if d == nil || d.ResponseMillis == nil || d.RequestBodyBytes == nil || *d.RequestBodyBytes != actualRequestBodyBytes {
 				t.Fatalf("missing diagnostic: %+v", response)
 			}
 			if kind == "headers_only" {

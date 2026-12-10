@@ -10,6 +10,7 @@ import (
 // All durations use one process-local monotonic clock. Missing measurements
 // stay nil (including legacy records); persisted wall times are never subtracted.
 type ModelDiagnostics struct {
+	RequestBodyBytes         *int64 `json:"request_body_bytes,omitempty"`
 	FirstByteMillis          *int64 `json:"first_byte_ms,omitempty"`
 	FirstSemanticDeltaMillis *int64 `json:"first_semantic_delta_ms,omitempty"`
 	ResponseMillis           *int64 `json:"response_ms,omitempty"`

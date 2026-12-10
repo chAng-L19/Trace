@@ -469,6 +469,14 @@ func (a *Agent) executeBuiltin(ctx context.Context, id string, call ToolCall) (S
 		value, err := a.builtin(ctx, id, call)
 		if err != nil {
 			result := ToolResult{ExitCode: 1, Error: err.Error()}
+			if value != nil {
+				partial, marshalErr := json.Marshal(value)
+				if marshalErr != nil {
+					result.Error = errors.Join(err, marshalErr).Error()
+				} else {
+					result.Stdout = string(partial)
+				}
+			}
 			var blocked *TaskDispositionError
 			if errors.As(err, &blocked) {
 				result.Diagnostic = &ToolDiagnostic{Code: "task_disposition_blocked", Summary: blocked.Reason, NextAction: blocked.NextAction, Blockers: blocked}

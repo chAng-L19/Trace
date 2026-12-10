@@ -36,6 +36,9 @@ func (s *Store) prefetchUpdate(id string) (Snapshot, *os.File, os.FileInfo) {
 		return Snapshot{}, nil, nil
 	}
 	snap.artifactRoot = s.root
+	if err = s.hydrateRequestMessages(&snap); err != nil {
+		return Snapshot{}, nil, nil
+	}
 	keepOpen = true
 	return snap, f, info
 }

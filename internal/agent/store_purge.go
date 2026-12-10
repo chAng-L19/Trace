@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 )
 
 // Muteki run_bindings.py:147,269 (144df766, AGPL-3.0) separates archive
@@ -171,6 +172,7 @@ func (s *Store) PurgeRunWithOptions(id string, options PurgeRunOptions) (Evidenc
 		artifact, workdir bool
 	}
 	var moved []movedFile
+	requestMessagesMoved := false
 	rollback := func(cause error) (EvidenceDeleteResult, error) {
 		for i := len(moved) - 1; i >= 0; i-- {
 			file := moved[i]
@@ -224,6 +226,35 @@ func (s *Store) PurgeRunWithOptions(id string, options PurgeRunOptions) (Evidenc
 				}
 			}
 		}
+		requestRoot := filepath.Join(s.root, "request_messages")
+		requestRootExists, rootErr := requestMessageRootExists(requestRoot)
+		if rootErr != nil {
+			return rollback(rootErr)
+		}
+		requestDir := filepath.Join(requestRoot, rid)
+		if info, statErr := os.Lstat(requestDir); requestRootExists && statErr == nil {
+			if !info.IsDir() {
+				return rollback(fmt.Errorf("not an owned request history directory: %s", requestDir))
+			}
+			entries, readErr := os.ReadDir(requestDir)
+			if readErr != nil {
+				return rollback(readErr)
+			}
+			for _, entry := range entries {
+				name := entry.Name()
+				if entry.IsDir() || !entry.Type().IsRegular() || !validRequestMessageFileName(name) {
+					return rollback(fmt.Errorf("unexpected request history entry: %s", filepath.Join(requestDir, name)))
+				}
+			}
+			file := movedFile{source: requestDir, staged: filepath.Join(stage, requestMessagePurgeEntry(rid))}
+			if err = moveRequestMessageDirectory(requestRoot, rid, stage, filepath.Base(file.staged)); err != nil {
+				return rollback(err)
+			}
+			moved = append(moved, file)
+			requestMessagesMoved = true
+		} else if requestRootExists && !errors.Is(statErr, os.ErrNotExist) {
+			return rollback(statErr)
+		}
 		for _, suffix := range []string{".json", ".display"} {
 			if s.sqlite && suffix == ".json" {
 				continue
@@ -245,6 +276,9 @@ func (s *Store) PurgeRunWithOptions(id string, options PurgeRunOptions) (Evidenc
 		}
 		if err == nil && len(collect) > 0 {
 			err = syncStoreDirectory(filepath.Join(s.root, "artifacts"))
+		}
+		if err == nil && requestMessagesMoved {
+			err = syncStoreDirectory(filepath.Join(s.root, "request_messages"))
 		}
 		if err != nil {
 			return rollback(err)
@@ -280,6 +314,8 @@ func (s *Store) PurgeRunWithOptions(id string, options PurgeRunOptions) (Evidenc
 	for _, file := range moved {
 		if file.workdir {
 			err = walkStagedWorkdir(stage, filepath.Base(file.staged), true)
+		} else if strings.HasPrefix(filepath.Base(file.staged), "req-") {
+			err = removeRequestMessageDirectory(file.staged)
 		} else {
 			err = os.Remove(file.staged)
 		}
