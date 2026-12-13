@@ -59,7 +59,8 @@ type Snapshot struct {
 }
 
 type Store struct {
-	reportSecrets       atomic.Pointer[[]string] // Runtime configuration only; never serialized.
+	reportSecrets       atomic.Pointer[[]string]                   // Runtime configuration only; never serialized.
+	pendingSnapshotSync atomic.Pointer[snapshotDirectorySyncError] // One root directory, not per-Run execution state.
 	sqlite              bool
 	sqlitePool          *sql.DB
 	sqliteDisplayConn   *sql.Conn // Reserved read connection; activityReadMu protects its generation.
@@ -420,10 +421,7 @@ func (s *Store) publishSnapshotViewsLocked(id string, staged *stagedSnapshot, vi
 	}
 	s.observations.Store(id, &storedView{info: info, observation: metadata})
 	s.eventViewMu.Unlock()
-	if err := s.syncStoreDirectory(s.root); err != nil {
-		return &snapshotDirectorySyncError{err: err}
-	}
-	return nil
+	return s.syncSnapshotPublicationLocked()
 }
 
 type stagedSnapshot struct {
@@ -476,10 +474,7 @@ func (s *Store) publishSnapshotLocked(id string, staged *stagedSnapshot) (os.Fil
 	if err != nil {
 		return nil, err
 	}
-	if err := s.syncStoreDirectory(s.root); err != nil {
-		return info, &snapshotDirectorySyncError{err: err}
-	}
-	return info, nil
+	return info, s.syncSnapshotPublicationLocked()
 }
 
 func (s *Store) publishSnapshotRenameLocked(id string, staged *stagedSnapshot) (os.FileInfo, error) {
@@ -510,6 +505,28 @@ func (e *snapshotDirectorySyncError) Is(target error) bool {
 func snapshotWasPublished(err error) bool {
 	var syncErr *snapshotDirectorySyncError
 	return errors.As(err, &syncErr)
+}
+
+// Callers hold the Store fence. A successful root sync confirms every earlier
+// JSON rename in this Store, even when a different Run supplies that sync.
+func (s *Store) syncSnapshotPublicationLocked() error {
+	if err := s.syncStoreDirectory(s.root); err != nil {
+		current := &snapshotDirectorySyncError{err: err}
+		if pending := s.pendingSnapshotSync.Load(); pending != nil {
+			return errors.Join(pending, current)
+		}
+		s.pendingSnapshotSync.Store(current)
+		return current
+	}
+	s.pendingSnapshotSync.Store(nil)
+	return nil
+}
+
+func (s *Store) confirmSnapshotPublicationLocked() error {
+	if s.pendingSnapshotSync.Load() == nil {
+		return nil
+	}
+	return s.syncSnapshotPublicationLocked()
 }
 
 func (s *Store) syncStoreDirectory(path string) error {

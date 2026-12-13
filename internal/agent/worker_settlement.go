@@ -81,6 +81,12 @@ func (a *Agent) recordWorkerSettlementError(id string, w AgentWorker, err error)
 	}
 }
 
+func (a *Agent) workerSettlementError(id string, w AgentWorker) error {
+	a.workers.mu.Lock()
+	defer a.workers.mu.Unlock()
+	return a.workers.settlementErrors[fmt.Sprintf("%s/%s/%d", id, w.ID, w.Visit)]
+}
+
 // Reconcile only idle, current visits. The normal wait path reads scheduling
 // metadata and probes locks; it never rewrites active workers or replays work.
 func (a *Agent) reconcileWorkerSettlements(id string) error {
@@ -92,7 +98,8 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 		return nil
 	}
 	for _, w := range view.Workers {
-		if w.Status != "running" && w.Status != "uncertain" && w.CleanupStatus == "completed" {
+		pending := a.workerSettlementError(id, w)
+		if pending == nil && w.Status != "running" && w.Status != "uncertain" && w.CleanupStatus == "completed" {
 			if w.Status != "paused" && w.Status != "failed" {
 				continue
 			}
@@ -100,7 +107,7 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 			if err != nil {
 				return err
 			}
-			if child.Run.Status != StatusCancelled {
+			if child.Run.Status != StatusCancelled && !(w.Status == "paused" && child.Run.Status == StatusCompleted) {
 				continue
 			}
 		}
@@ -119,13 +126,18 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 		if loadErr != nil {
 			return loadErr
 		}
-		if child.WorkerSettlement.matches(id, w) && (child.WorkerSettlement.CleanupStatus == "completed" || child.WorkerSettlement.DescendantCleanupPending || child.WorkerSettlement.DescendantSettlementPending) {
+		if receipt := child.WorkerSettlement; receipt.matches(id, w) && (receipt.CleanupStatus == "completed" || receipt.DescendantCleanupPending || receipt.DescendantSettlementPending) {
+			// An unchanged visit is not a reason to recover the entire tree.
+			// Descendants can still advance independently of the child's status.
+			if pending == nil && !receipt.DescendantCleanupPending && !receipt.DescendantSettlementPending && child.Run.ParentRunID == id && child.Run.ParentTaskID == w.TaskID {
+				task, err := planTask(&Snapshot{Plan: view.Plan}, w.TaskID)
+				if err == nil && task.WorkerID == w.ID && task.ChildRunID == w.RunID && (taskDisposed(*task) || !workerSettlementChanged(view.Run.Status, w, task, &child)) {
+					continue
+				}
+			}
 			_, err := a.RecoverWorkers(id)
 			return err // At most one recovery pass at each caller checkpoint.
 		}
-		a.workers.mu.Lock()
-		pending := a.workers.settlementErrors[fmt.Sprintf("%s/%s/%d", id, w.ID, w.Visit)]
-		a.workers.mu.Unlock()
 		if pending != nil {
 			return &workerSettlementPendingError{err: pending}
 		}
@@ -139,6 +151,22 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 		}
 	}
 	return nil
+}
+
+// A visit identifies the execution, not the finality of its business outcome.
+// Recheck the same transition under the Store lock before publishing it.
+func workerSettlementChanged(parent Status, w AgentWorker, task *PlanTask, child *Snapshot) bool {
+	if w.SettledVisit == nil || *w.SettledVisit != w.Visit || reportDeliveryPending(child) || reportPause(child.Run) {
+		return true
+	}
+	if (child.Run.Status == StatusCancelled || parent == StatusCancelled) && (w.Status != "cancelled" || task.Status != "cancelled") {
+		return true
+	}
+	if child.WorkerSettlement.CleanupStatus != "completed" || toolCleanupError(*child) != nil {
+		return false
+	}
+	return w.CleanupStatus != "completed" || child.Run.Status == StatusCompleted &&
+		(w.Status == "paused" || w.Status == "uncertain" || task.Status == "paused" || task.Status == "uncertain")
 }
 
 // Caller holds the child execution lock and the Store transaction. Receipt
@@ -178,12 +206,10 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 			return err
 		}
 	}
-	alreadySettled := current.SettledVisit != nil && *current.SettledVisit == w.Visit
-	completionChanged := child.Run.Status == StatusCompleted && receipt.CleanupStatus == "completed" && toolCleanupError(child) == nil && (current.Status == "paused" || current.Status == "uncertain" || task.Status == "paused" || task.Status == "uncertain")
-	cancellationChanged := (child.Run.Status == StatusCancelled || s.Run.Status == StatusCancelled) && (current.Status != "cancelled" || task.Status != "cancelled")
-	if alreadySettled && !completionChanged && !cancellationChanged && (current.CleanupStatus == "completed" || receipt.CleanupStatus != "completed" || toolCleanupError(child) != nil) {
+	if !workerSettlementChanged(s.Run.Status, *current, task, &child) {
 		return nil
 	}
+	alreadySettled := current.SettledVisit != nil && *current.SettledVisit == w.Visit
 	if receipt.DescendantSettlementPending {
 		if err := a.workerDescendantsSettledLocked(child, map[string]bool{}); err != nil {
 			return &workerSettlementPendingError{err: err}

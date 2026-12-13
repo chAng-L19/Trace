@@ -252,8 +252,11 @@ func (p *capacityNestedProvider) Complete(ctx context.Context, req ModelRequest)
 		case <-ctx.Done():
 			return ModelResponse{}, ctx.Err()
 		}
-		// No own child started: this must return immediately, not wait 300s.
-		return call("local-wait", "worker_wait", map[string]int{"seconds": 300})
+		// No own child started: saturation elsewhere must not delay local work.
+		return call("local-wait", "worker_wait", map[string]int{"seconds": 15})
+	}
+	if !strings.Contains(seen["local-wait"].Stdout, `"wait_reason":"idle"`) {
+		return ModelResponse{}, fmt.Errorf("worker without children did not return idle: %s", seen["local-wait"].Stdout)
 	}
 	if _, ok := seen["local-claim"]; !ok {
 		return call("local-claim", "task_claim", map[string]any{"task_id": "nested", "worker_id": manifest.WorkerID, "lease_seconds": 3600})

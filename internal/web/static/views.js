@@ -17,20 +17,77 @@ import {directRunningWorkers,occupiedWorkerCount,esc,json,status,label,when,shor
 export const pageInfo={overview:['任务中枢','01 / OPERATIONS'],history:['运行档案','02 / RUN ARCHIVE'],planner:['计划与协作','03 / PLANNER & WORKERS'],assets:['资产与探索','04 / EXPLORATION MAP'],evidence:['关联证据','05 / EVIDENCE MANAGER'],events:['实时记录','06 / EVENT TELEMETRY'],settings:['能力配置','07 / SYSTEM CONFIGURATION']};
 export const settingsRoutes={provider:'models',tools:'mcp',local:'local-tools',skills:'skills'};
 export function resolveRoute(hash,selected=''){const route=hash.replace(/^#/,'');if(['planner','assets','events'].includes(route))return selected?{page:'history',historyDetail:true,runID:selected,deepLink:{tab:route}}:{page:'history',historyDetail:false};if(route.startsWith('history/'))return parseRunRoute(route);const tab=Object.keys(settingsRoutes).find(key=>settingsRoutes[key]===route);return tab?{page:'settings',settingTab:tab}:{page:pageInfo[route]?route:'overview',...(route==='settings'?{settingTab:'provider'}:{}),...(route==='history'?{historyDetail:false}:{})}}
-const runCard=r=>{
-  if(r.deleted)return `<article class="session-row"><div class="run-card"><h3>${esc(r.title||r.goal)}</h3><small>已隐藏 · ${when(r.updated_at)}</small></div><div class="session-actions">${btn('archive-delete','永久删除',`data-id="${esc(r.id)}"`)}</div></article>`;
+function runCard(r){
+  const title=esc(r.title||r.goal),id=esc(r.id),updated=when(r.updated_at);
+  if(r.deleted)return `<article class="session-row">
+    <div class="run-card"><span class="session-name">${title}</span><small>已隐藏 · ${updated}</small></div>
+    <div class="session-actions">${btn('archive-delete','永久删除',`data-id="${id}"`)}</div>
+  </article>`;
   const active=runActive(r),runnable=!active&&['created','paused','failed','running','waiting_tool'].includes(r.status);
-  return `<article class="session-row"><button class="run-card" data-action="select" data-id="${esc(r.id)}"><h3>${esc(r.title||r.goal)}</h3><small>${when(r.updated_at)}${r.parent_run_id?' · 分支会话':''}</small></button><div class="session-actions">${status(r.status)}${btn('session-rename','命名',`data-run="${esc(r.id)}"`)}${btn('session-archive',r.archived?'取消归档':'归档',`data-run="${esc(r.id)}" data-archived="${!!r.archived}"`)}${btn('archive-run',r.status==='paused'?'恢复':'运行',`data-id="${esc(r.id)}" aria-label="${r.status==='paused'?'恢复':'运行'}会话：${esc(r.goal)}" ${runnable?'':'disabled'}`)}${btn('archive-pause','暂停',`data-id="${esc(r.id)}" aria-label="暂停会话：${esc(r.goal)}" ${active?'':'disabled'}`)}${btn('archive-delete','删除',`data-id="${esc(r.id)}" aria-label="删除会话：${esc(r.goal)}" ${active?'disabled':''}`)}</div></article>`;
-};
+  const start=r.status==='paused'?'恢复':'运行';
+  return `<article class="session-row">
+    <button class="run-card" data-action="select" data-id="${id}">
+      <span class="session-name">${title}</span><small>${updated}${r.parent_run_id?' · 分支会话':''}</small>
+    </button>
+    ${status(r.status)}
+    <div class="session-actions">
+      ${btn('session-rename','命名',`data-run="${id}"`)}
+      ${btn('session-archive',r.archived?'取消归档':'归档',`data-run="${id}" data-archived="${!!r.archived}"`)}
+      ${btn('archive-run',start,`data-id="${id}" aria-label="${start}会话：${esc(r.goal)}" ${runnable?'':'disabled'}`)}
+      ${btn('archive-pause','暂停',`data-id="${id}" aria-label="暂停会话：${esc(r.goal)}" ${active?'':'disabled'}`)}
+      ${btn('archive-delete','删除',`data-id="${id}" aria-label="删除会话：${esc(r.goal)}" ${active?'disabled':''}`)}
+    </div>
+  </article>`;
+}
 const stats=items=>`<div class="stats">${items.map(([n,label])=>`<div class="stat"><strong>${esc(n)}</strong><span>${esc(label)}</span></div>`).join('')}</div>`;
 function selector(s){if(s.embedded)return '';return `<div class="toolbar ${s.page==='history'?'task-selector':''}"><label>当前运行<select id="run-selector" data-ephemeral="true" aria-label="当前运行">${s.runs.map(r=>`<option value="${esc(r.id)}" ${r.id===s.selected?'selected':''}>${esc(label(r.status))} · ${esc(short(r.id))}${r.parent_run_id?' / 子运行':''} / ${esc(r.goal.slice(0,65))}</option>`).join('')}</select></label><div class="buttons">${btn('snapshot','快照')}${reportDownloads(s.snap)}${btn('export','JSON ↓','data-format="json"')}</div></div>`}
 function controls(r,messages){const active=runActive(r);return `<div class="buttons">${r.status==='completed'?btn('continue','补充指令并继续 →'):btn(r.status==='created'?'run':'resume',r.status==='created'?'开始运行 →':'恢复运行 →',r.status==='cancelled'||active?'disabled':'')}${btn('pause','暂停',['running','waiting_tool'].includes(r.status)?'':'disabled')}${btn('cancel','取消运行',['completed','cancelled'].includes(r.status)?'disabled':'')}${btn('branch','创建分支',messages?.length?'':'disabled')}</div>`}
-function overview(s){const sessions=s.runs.filter(r=>!r.parent_task_id),visible=sessions.filter(r=>!r.archived),workers=s.runs.length-sessions.length;const mcpCount=s.config?(s.config.mcp||[]).length+localToolGroups(s.config,s.tools).length:'…';return `<div class="overview-grid"><section><div class="intro"><h2>开始一项研究</h2><p>定义目标、执行任务，沿证据查看每一步进展。</p></div>${stats([[sessions.length,'会话档案'],[sessions.filter(r=>['running','waiting_tool'].includes(r.status)).length,'正在运行'],[sessions.filter(r=>r.status==='paused').length,'等待恢复'],[mcpCount,'MCP 接入']])}<form id="new-run-form" class="new-run"><div class="section-label">新建任务 <span>目标与执行</span></div><label for="new-goal">研究目标</label><textarea id="new-goal" required placeholder="描述研究对象和需要完成的工作…"></textarea>${attachmentPicker()}${creationOptions()}${requirementsEditor()}<div class="form-row end"><label class="checkbox-label"><input id="start-now" type="checkbox" checked>创建后立即运行</label><button class="primary">创建任务 →</button></div></form></section><section class="recent"><div class="section-label">最近运行 <span>${visible.length} 个未归档会话</span></div><div class="run-list">${visible.slice(0,8).map(runCard).join('')||(s.runsLoaded===false?'<p class="note" role="status">正在读取运行档案…</p>':s.listError?`<p class="inline-error">${esc(s.listError)}</p>`:empty('尚未创建任务','填写目标，开始第一条可追溯的运行。'))}</div><p class="note">共 ${sessions.length} 个会话（${sessions.length-visible.length} 个已归档），另含 ${workers} 个 Worker 子运行；子运行请进入父会话的计划与协作查看。运行结束与验证结论分别记录。</p><a href="#history">查看全部档案 ↗</a></section></div>`}
+function overview(s){
+  const sessions=s.runs.filter(r=>!r.parent_task_id),visible=sessions.filter(r=>!r.archived),workers=s.runs.length-sessions.length;
+  const mcpCount=s.config?(s.config.mcp||[]).length+localToolGroups(s.config,s.tools).length:'…';
+  return `<div class="overview-intro">
+      <p>${visible.length} 个未归档会话 · ${sessions.length-visible.length} 个已归档，另含 ${workers} 个 Worker 子运行</p>
+      <a href="#history">查看运行档案 →</a>
+    </div>
+    ${stats([[sessions.length,'会话档案'],[sessions.filter(r=>['running','waiting_tool'].includes(r.status)).length,'正在运行'],[sessions.filter(r=>r.status==='paused').length,'等待恢复'],[mcpCount,'MCP 接入']])}
+    <div class="overview-grid">
+      <form id="new-run-form" class="new-run" aria-labelledby="new-run-heading">
+        <h2 class="section-label" id="new-run-heading">新建任务</h2>
+        <label for="new-goal">研究目标<textarea id="new-goal" required placeholder="描述研究对象和需要完成的工作…"></textarea></label>
+        ${attachmentPicker()}${creationOptions()}${requirementsEditor()}
+        <div class="form-row end"><label class="checkbox-label"><input id="start-now" type="checkbox" checked>创建后立即运行</label><button class="primary">创建任务 →</button></div>
+      </form>
+      <section class="recent">
+        <h2 class="section-label">最近运行 <span>未归档 · ${visible.length}</span></h2>
+        <div class="run-list">${visible.slice(0,8).map(runCard).join('')||(s.runsLoaded===false?'<p class="note" role="status">正在读取运行档案…</p>':s.listError?`<p class="inline-error">${esc(s.listError)}</p>`:empty('尚未创建任务','填写目标，开始第一条可追溯的运行。'))}</div>
+        <p class="note">子运行请进入父会话的计划与协作查看。运行结束与验证结论分别记录。</p>
+      </section>
+    </div>`;
+}
 const chainCount=snap=>snap.totals?.evidence_chains??new Set([...(snap.evidence_chains||[]).map(c=>snap.run.id+'/'+c.id+'/'+c.content_hash),...(snap.evidence_chain_refs||[]).map(r=>r.source_run_id+'/'+r.chain_id+'/'+r.chain_hash)]).size;
-function taskTabs(s){const snap=s.snap,active=s.taskTab||'activity';return `<nav class="tabs task-tabs" aria-label="当前任务内容">${[['activity','运行工作区'],['assets','资产与探索 · '+(snap.totals?.tasks??(snap.plan?.tasks||[]).length)+' 方向 / '+(snap.totals?.assets??(snap.assets||[]).length)+' 资产'],['evidence','证据链 · '+chainCount(snap)],['artifacts','报告与文件 · '+((snap.totals?.reports??new Set((snap.reports||[]).map(r=>r.kind+'/'+r.subject_id)).size)+(snap.totals?.artifacts??artifactRows(snap).filter(a=>!a.archive).length))],['result','运行结论'],['planner','计划 · '+(snap.totals?.tasks??(snap.plan?.tasks||[]).length)+' / 本计划 · '+(occupiedWorkerCount(snap))+' 占槽 / '+directRunningWorkers(snap)+' 直属运行中 / '+(snap.totals?.workers??(snap.workers||[]).length)+' 历史'],['events','原始事件']].map(([key,text])=>btn('task-tab',text,`data-tab="${key}" id="task-tab-${key}" aria-current="${active===key?'page':'false'}"`)).join('')}</nav>`}
+function taskTabs(s){
+  const snap=s.snap,active=s.taskTab||'activity',totals=snap.totals;
+  const tasks=totals?.tasks??(snap.plan?.tasks||[]).length;
+  const reports=totals?.reports??new Set((snap.reports||[]).map(r=>r.kind+'/'+r.subject_id)).size;
+  const files=totals?.artifacts??artifactRows(snap).filter(a=>!a.archive).length;
+  const planSummary=`本计划 · ${occupiedWorkerCount(snap)} 占槽 / ${directRunningWorkers(snap)} 直属运行中 / ${totals?.workers??(snap.workers||[]).length} 历史`;
+  const tabs=[
+    ['activity','运行工作区'],
+    ['assets',`资产与探索 · ${tasks} 方向 / ${totals?.assets??(snap.assets||[]).length} 资产`],
+    ['evidence',`证据链 · ${chainCount(snap)}`],
+    ['artifacts',`报告与文件 · ${reports+files}`],
+    ['result','运行结论'],
+    ['planner',`计划 · ${tasks}`,planSummary],
+    ['events','原始事件'],
+  ];
+  return `<nav class="tabs task-tabs" aria-label="当前任务内容">${tabs.map(([key,text,detail])=>{
+    const attrs=`data-tab="${key}" id="task-tab-${key}" aria-current="${active===key?'page':'false'}"`;
+    return btn('task-tab',esc(text),detail?`${attrs} title="${esc(detail)}" aria-label="${esc(text+' / '+detail)}"`:attrs);
+  }).join('')}</nav>`;
+}
 function history(s){
   const snap=s.snap,r=snap?.run,tab=s.taskTab||'activity';
-  if(s.historyDetail&&s.runLoading)return `<div class="session-breadcrumb">${btn('archive-back','← 全部会话')}</div><div class="run-grid task-workbench workspace-loading" aria-busy="true"><div class="workspace-column"><section class="panel workspace-panel">${workspaceDialogueHead()}<div class="conversation"><p class="note" role="status">正在读取会话…</p><div class="skeleton-line"></div><div class="skeleton-line"></div></div></section></div><aside class="task-inspector" aria-label="运行状态"><div class="workspace-secondary"><p class="note" role="status">正在读取运行状态…</p></div></aside></div>`;
+  if(s.historyDetail&&s.runLoading)return `<div class="session-breadcrumb">${btn('archive-back','← 全部会话')}</div><div class="task-placeholder" aria-hidden="true"><div class="skeleton-line"></div><div class="skeleton-line"></div></div><div class="run-grid task-workbench workspace-loading" aria-busy="true"><div class="workspace-column"><section class="panel workspace-panel">${workspaceDialogueHead()}<div class="conversation"><p class="note" role="status">正在读取会话…</p><div class="skeleton-line"></div><div class="skeleton-line"></div></div></section></div><aside class="task-inspector" aria-label="运行状态"><div class="workspace-secondary"><p class="note" role="status">正在读取运行状态…</p></div></aside></div>`;
   if(s.historyDetail&&s.runError)return `<div class="session-breadcrumb">${btn('archive-back','← 全部会话')}</div><p class="inline-error">${esc(s.runError)}</p>${btn('run-retry','重新读取会话')}`;
   if(!snap||s.historyDetail===false){
     const sessions=(s.historyHidden?(s.hiddenRuns||[]):s.runs).filter(run=>!run.parent_task_id&&(s.historyHidden||!!run.archived===!!s.historyArchived));
@@ -38,7 +95,25 @@ function history(s){
     const archive=`${archiveSearch(s)}<div class="toolbar">${btn('archive-archived',s.historyArchived?'← 未归档会话':'已归档会话',`aria-pressed="${!!s.historyArchived}"`)}${btn('archive-hidden',s.historyHidden?'← 现有会话':'已隐藏会话',`aria-pressed="${!!s.historyHidden}"`)}${s.historyHidden?'<span class="note">隐藏记录仍占用存储，可在此永久删除。</span>':''}</div><details id="run-archive-list" class="archive-list" open><summary>运行档案 <span>会话 ${matches.length} / ${sessions.length}</span></summary><div class="archive-filters"><label>搜索会话<input id="history-filter" data-ephemeral="true" class="history-filter" value="${esc(s.historyFilter||'')}" placeholder="搜索会话标题…"></label><label>运行状态<select id="history-status" data-ephemeral="true"><option value="">全部状态</option>${[...new Set(sessions.map(run=>run.status))].map(value=>`<option value="${value}" ${s.historyStatus===value?'selected':''}>${label(value)}</option>`).join('')}</select></label></div><div class="run-list">${matches.map(runCard).join('')||(s.historyHidden&&s.hiddenRuns===undefined?'<p role="status">正在读取已隐藏会话…</p>':empty('没有匹配的会话',s.historyHidden?'当前没有已隐藏会话。':'创建任务后，会话会显示在这里。'))}</div></details>`;
     return `${s.listError?`<p class="inline-error">${esc(s.listError)}</p>`:s.runsLoaded===false?'<p class="note" role="status">正在读取运行档案…</p>':''}`+archive;
   }
-  const header=`<div class="session-breadcrumb">${btn('archive-back','← 全部会话')}${r.parent_run_id?btn('select','← 父运行',`data-id="${esc(r.parent_run_id)}"`):''}<span>${esc(r.title||r.goal.split('\n')[0])}</span></div><div class="run-header task-header"><details id="run-goal" class="task-goal"><summary><span class="goal-label">研究目标</span><span class="goal-preview">${esc(r.goal)}</span><span class="goal-toggle">展开 / 收起全文</span></summary><pre>${esc(r.goal)}</pre></details><div class="task-control-row"><div class="run-meta">${status(r.status)}<span>建立 ${when(r.created_at)}</span><span>结果 ${snap.result?status(snap.result.status):'按需读取'}</span></div>${controls(r,snap.messages)}<div class="buttons">${btn('session-rename','命名')}${btn('session-archive',r.archived?'取消归档':'归档',`data-archived="${!!r.archived}"`)}${btn('copy-link','复制会话链接')}${reportDownloads(s.snap)}</div></div>${r.status==='completed'?'<p class="note">本轮已结束，可补充指令继续。验证情况请查看结果状态。</p>':''}${r.error||r.pause_reason?`<p class="inline-error">${esc(r.error||pauseReason(r.pause_reason))}</p>`:''}</div>${taskTabs(s)}`;
+  const title=r.title||r.goal.split('\n')[0];
+  const header=`<div class="session-breadcrumb">
+      ${btn('archive-back','← 全部会话')}${r.parent_run_id?btn('select','← 父运行',`data-id="${esc(r.parent_run_id)}"`):''}
+      <span class="mono">RUN / ${esc(short(r.id))}</span>
+      <div class="buttons task-file-actions">
+        ${btn('session-rename','命名')}${btn('session-archive',r.archived?'取消归档':'归档',`data-archived="${!!r.archived}"`)}${btn('copy-link','复制会话链接')}${reportDownloads(snap)}
+      </div>
+    </div>
+    <header class="run-header task-header">
+      <div class="task-control-row">
+        <div class="task-title-row"><h1>${esc(title)}</h1>${status(r.status)}</div>
+        ${controls(r,snap.messages)}
+      </div>
+      <div class="task-context">
+        <details id="run-goal" class="task-goal"><summary><span class="goal-label">研究目标</span>${r.goal===title?'':`<span class="goal-preview">${esc(r.goal)}</span>`}</summary><pre>${esc(r.goal)}</pre></details>
+        <div class="run-meta"><span>建立 ${when(r.created_at)}</span><span>结果 ${snap.result?status(snap.result.status):'按需读取'}</span></div>
+      </div>
+      ${r.status==='completed'?'<p class="note">本轮已结束，可补充指令继续。验证情况请查看结果状态。</p>':''}${r.error||r.pause_reason?`<p class="inline-error">${esc(r.error||pauseReason(r.pause_reason))}</p>`:''}
+    </header>${taskTabs(s)}`;
   const embedded={...s,embedded:true,evidenceTab:tab};
   if(tab!=='activity')return header+`<section class="task-tab-panel" role="region" aria-labelledby="task-tab-${esc(tab)}">${tab==='assets'?assets(embedded):tab==='planner'?planner(embedded):tab==='events'?events(embedded):evidence(embedded)}</section>`;
   return header+runWorkspace(s);

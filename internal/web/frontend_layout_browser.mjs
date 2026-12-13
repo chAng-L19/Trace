@@ -1,0 +1,345 @@
+// Server-only real Store/API/SSE layout acceptance; one fixed headed browser launch.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import {createRequire} from 'node:module';
+import {pathToFileURL} from 'node:url';
+
+const require=createRequire(import.meta.url),sdk=process.env.TRACE_CLOAKBROWSER_NODE_MODULE;
+assert.ok(sdk&&process.env.CLOAKBROWSER_BINARY_PATH&&process.env.DISPLAY,'fixed SDK/binary and headed DISPLAY required');
+assert.ok(fs.existsSync(process.env.CLOAKBROWSER_BINARY_PATH),'fixed browser binary is absent');
+const entry=require.resolve(sdk);
+let directory=path.dirname(entry),manifest;
+for(let i=0;i<5;i++){
+  const file=path.join(directory,'package.json');
+  if(fs.existsSync(file)){
+    const candidate=JSON.parse(fs.readFileSync(file,'utf8'));
+    if(candidate.name==='cloakbrowser'){manifest=candidate;break}
+  }
+  directory=path.dirname(directory);
+}
+assert.equal(manifest?.version,'0.6.4');
+const {launch}=await import(pathToFileURL(entry));
+const {base,ids,output,sqlite}=JSON.parse(process.env.TRACE_P0_FIXTURE);
+fs.mkdirSync(output,{recursive:true});
+const report={sdk:manifest.version,headed:true,sqlite,scope:'real fixture Store -> API/SSE -> application layout; no real worker execution or provider-quality claim',views:[],checks:[],errors:[],screenshots:[]};
+const stage=name=>process.stderr.write('FRONTEND_LAYOUT '+name+'\n');
+const frame=page=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+const browser=await launch({headless:false,args:['--no-sandbox','--window-size=1440,1000']});
+let page;
+
+async function screenshot(name){
+  const filename='frontend-layout-'+name+'.png';
+  await page.screenshot({path:path.join(output,filename)});
+  report.screenshots.push(filename);
+}
+async function readyRun(){
+  await page.waitForFunction(async id=>{
+    const {state}=await import('/app.js');
+    return !state.runLoading&&state.snap?.run.id===id&&state.taskTab==='activity'&&document.querySelector('.conversation [data-message-id]');
+  },ids[0]);
+  await frame(page);
+}
+async function resetScroll(){
+  await page.evaluate(()=>{
+    document.getElementById('workspace').scrollTo({top:0,left:0,behavior:'instant'});
+    window.scrollTo({top:0,left:0,behavior:'instant'});
+    document.querySelector('.task-tabs')?.scrollTo({left:0,behavior:'instant'});
+  });
+  await frame(page);
+}
+async function layout(){
+  return page.evaluate(()=>{
+    const rect=element=>element.getBoundingClientRect().toJSON();
+    const body=document.body,owner=document.getElementById('workspace'),pane=document.querySelector('.conversation');
+    const heading=document.querySelector('.workspace-dialogue-head'),inspector=document.querySelector('.task-inspector');
+    const notice=document.getElementById('notice'),composer=document.getElementById('message-form');
+    const bounds=rect(pane),title=rect(heading),tabs=rect(document.querySelector('.task-tabs'));
+    const x=bounds.left+bounds.width/2,y=Math.max(bounds.top,title.bottom,tabs.bottom)+24;
+    const hit=document.elementFromPoint(x,y),style=getComputedStyle(body);
+    return {
+      width:innerWidth,height:innerHeight,documentWidth:document.documentElement.scrollWidth,
+      workspaceWidth:owner.clientWidth,workspaceScrollWidth:owner.scrollWidth,
+      theme:document.documentElement.dataset.theme,background:style.backgroundColor,foreground:style.color,
+      shell:rect(document.querySelector('.shell')),rail:rect(document.querySelector('.rail')),masthead:rect(document.querySelector('.masthead')),
+      pane:bounds,inspector:rect(inspector),heading:title,
+      paneHit:y<innerHeight&&pane.contains(hit),resize:getComputedStyle(pane).resize,
+      outerOverflow:getComputedStyle(owner).overflowY,
+      duplicateHeading:getComputedStyle(document.querySelector('.page-heading')).display,
+      notice:{count:document.querySelectorAll('#notice').length,parent:notice.parentElement.id,position:getComputedStyle(notice).position,hidden:notice.hidden,height:rect(notice).height,hostHeight:rect(notice.parentElement).height},
+      readerHasComposer:!!heading.querySelector('form,textarea,input,select,#run-mailbox'),
+      rightControls:!!composer&&['message-content','input-files','message-kind','run-mailbox'].every(id=>inspector.contains(document.getElementById(id))),
+      dialogueFirst:heading.firstElementChild.id==='workspace-notice'&&heading.nextElementSibling===pane,
+      infiniteAnimations:document.getAnimations().filter(animation=>animation.effect?.getTiming().iterations===Infinity).length,
+    };
+  });
+}
+function checkLayout(observation,label){
+  assert.ok(observation.documentWidth<=observation.width+2,label+': document overflows horizontally: '+JSON.stringify(observation));
+  assert.ok(observation.workspaceScrollWidth<=observation.workspaceWidth+2,label+': workspace overflows horizontally: '+JSON.stringify(observation));
+  assert.equal(observation.notice.count,1,label+': duplicate live region');
+  assert.equal(observation.notice.parent,'workspace-notice',label+': notice outside reader');
+  assert.ok(!['fixed','sticky','absolute'].includes(observation.notice.position),label+': notice is out of flow');
+  if(observation.notice.hidden){assert.equal(observation.notice.height,0);assert.equal(observation.notice.hostHeight,0)}
+  assert.ok(observation.dialogueFirst&&!observation.readerHasComposer&&observation.rightControls,label+': reader/composer boundary changed');
+  assert.equal(observation.duplicateHeading,'none',label+': duplicate global heading in task detail');
+  assert.equal(observation.resize,'vertical',label+': native transcript resize lost');
+  assert.ok(observation.pane.height>=240&&observation.pane.width>=240,label+': insufficient reading area');
+  assert.equal(observation.infiniteAnimations,0,label+': decorative looping motion');
+  if(observation.width>900){
+    assert.ok(observation.inspector.left>=observation.pane.right+10,label+': inspector is not beside reader');
+    assert.ok(observation.inspector.width>=270,label+': inspector too narrow');
+    assert.ok(observation.paneHit,label+': reading surface covered');
+  }else{
+    assert.ok(observation.inspector.top>=observation.pane.bottom,label+': narrow inspector overlaps reader');
+  }
+  if(observation.width>700){
+    assert.ok(observation.masthead.left>=observation.rail.right-1,label+': header covers navigation');
+    assert.equal(observation.outerOverflow,'auto',label+': desktop workspace lost its scroll owner');
+  }
+}
+
+try{
+  const context=await browser.newContext({viewport:{width:1440,height:1000},reducedMotion:'no-preference'});
+  await context.grantPermissions(['clipboard-read','clipboard-write']);
+  await context.addInitScript(()=>{
+    window.__layoutErrors=[];
+    window.__layoutOpens=[];
+    addEventListener('error',event=>window.__layoutErrors.push(event.message));
+    addEventListener('unhandledrejection',event=>window.__layoutErrors.push(String(event.reason)));
+    const Native=window.EventSource;
+    window.EventSource=class extends Native{
+      constructor(...args){super(...args);this.addEventListener('open',()=>window.__layoutOpens.push(String(args[0])))}
+    };
+  });
+  page=await context.newPage();
+  page.on('pageerror',error=>report.errors.push(error.message));
+  const themes={paper:'rgb(234, 231, 224)',white:'rgb(246, 246, 245)',black:'rgb(17, 17, 17)'};
+  stage('overview and three palettes');
+  await page.goto(base+'/#overview');
+  await page.waitForSelector('#new-run-form');
+  await page.waitForFunction(async()=>{const {state}=await import('/app.js');return state.runsLoaded&&state.config});
+  assert.equal(await page.locator('.stats .stat').count(),4);
+  assert.equal(await page.locator('.nav-group').count(),2);
+  for(const theme of Object.keys(themes)){
+    await page.selectOption('#theme-select',theme);await frame(page);
+    assert.equal(await page.evaluate(()=>getComputedStyle(document.body).backgroundColor),themes[theme]);
+    assert.equal(await page.evaluate(()=>localStorage.getItem('trace.theme')),theme);
+    const positions=await page.evaluate(()=>{
+      const box=selector=>document.querySelector(selector).getBoundingClientRect().toJSON();
+      return {intro:box('.overview-intro'),stats:box('.stats'),form:box('.new-run'),recent:box('.recent')};
+    });
+    assert.ok(positions.stats.top>=positions.intro.bottom&&positions.form.top>=positions.stats.bottom);
+    assert.ok(Math.abs(positions.form.top-positions.recent.top)<2,'overview panels must share a baseline');
+    await screenshot('overview-'+theme);
+  }
+
+  stage('archive navigation into real run');
+  await page.locator('a[data-page="history"]').click();
+  await page.waitForSelector('#run-archive-list');
+  await page.locator(`[data-action="select"][data-id="${ids[0]}"]`).first().click();
+  await readyRun();
+  await page.waitForFunction(id=>window.__layoutOpens.some(url=>url.includes('/'+id+'/events')),ids[0]);
+  const viewportSizes=[{width:1440,height:1000},{width:1100,height:900},{width:768,height:1024},{width:390,height:844}];
+  for(const viewport of viewportSizes){
+    await page.setViewportSize(viewport);
+    for(const theme of Object.keys(themes)){
+      const label=viewport.width+'-'+theme;stage(label);
+      await page.selectOption('#theme-select',theme);await resetScroll();
+      const observation=await layout();checkLayout(observation,label);
+      assert.equal(observation.background,themes[theme]);
+      report.views.push(observation);
+      await screenshot('run-'+label);
+    }
+  }
+
+  stage('right composer drafts, attachments and real queued receipt');
+  await page.setViewportSize({width:1440,height:1000});await page.selectOption('#theme-select','paper');
+  await resetScroll();
+  const draft='Frontend layout draft '+ids[0];
+  await page.locator('#message-content').fill(draft);
+  await page.selectOption('#message-kind','follow-up');
+  await page.locator('#input-files').setInputFiles({name:'layout-input.txt',mimeType:'text/plain',buffer:Buffer.from('layout attachment draft')});
+  await page.locator('#task-tab-planner').click();
+  await page.waitForSelector('[data-task-group="pending"]');
+  assert.equal(await page.locator('#message-form').count(),0,'non-activity tabs must not mount a second composer');
+  await page.locator('#task-tab-activity').click();await readyRun();
+  assert.equal(await page.locator('#message-content').inputValue(),draft);
+  assert.equal(await page.locator('#message-kind').inputValue(),'follow-up');
+  assert.match(await page.locator('[data-input-draft]').innerText(),/layout-input\.txt/);
+  stage('attachment focus survives a structural Store/SSE refresh');
+  await page.locator('[data-action="remove-input"]').focus();
+  const planLabel=await page.locator('#task-tab-planner').innerText();
+  await page.evaluate(()=>{window.__layoutAttachmentButton=document.activeElement});
+  const reportCount=await page.evaluate(async()=>{const {state}=await import('/app.js');return state.snap.child_reports.length});
+  const settled=await fetch(base+'/_p0/report?id='+encodeURIComponent(ids[0]),{method:'POST'});
+  assert.equal(settled.status,204);
+  await page.waitForFunction(async count=>{const {state}=await import('/app.js');return state.snap.child_reports.length===count+1},reportCount);
+  await page.waitForFunction(label=>document.getElementById('task-tab-planner').textContent!==label,planLabel);
+  await frame(page);
+  assert.equal(await page.locator('#message-content').inputValue(),draft);
+  assert.equal(await page.locator('#message-kind').inputValue(),'follow-up');
+  assert.match(await page.locator('[data-input-draft]').innerText(),/layout-input\.txt/);
+  assert.equal(await page.evaluate(()=>document.activeElement?.dataset.action),'remove-input','structural SSE refresh lost attachment keyboard focus');
+  assert.equal(await page.evaluate(()=>document.activeElement===window.__layoutAttachmentButton),true,'unchanged attachment button was recreated');
+  report.checks.push({kind:'attachment-sse',structuralReport:true,draft:true,messageKind:true,focus:true});
+  await page.locator('[data-action="remove-input"]').click();
+  assert.equal(await page.locator('[data-input-draft] [data-action="remove-input"]').count(),0);
+  await page.selectOption('#message-kind','steer');
+  const receipt=page.waitForResponse(response=>response.url()===base+'/api/runs/'+ids[0]+'/steer'&&response.request().method()==='POST');
+  await page.locator('#message-form button.primary').click();
+  const response=await receipt;assert.equal(response.status(),200);
+  const ack=await response.json();
+  assert.ok(ack.accepted&&ack.operation_id&&ack.message_id&&ack.status==='queued','real queued receipt expected');
+  await page.waitForFunction(()=>document.querySelector('#message-content').value==='');
+  await page.locator('#run-mailbox>summary').click();
+  await page.locator('#run-mailbox .queue-message').filter({hasText:draft}).waitFor();
+  assert.equal(await page.locator('#run-mailbox .queue-message').filter({hasText:draft}).count(),1);
+  await resetScroll();await screenshot('composer-queue');
+  report.checks.push({kind:'composer',draftAcrossTabs:true,attachmentAcrossTabs:true,operation:ack.operation_id,queued:true});
+
+  stage('notice flow, SSE identity and independent reader height');
+  await page.locator('.task-file-actions [data-action="copy-link"]').click();
+  await page.waitForFunction(()=>!document.getElementById('notice').hidden);
+  const before=await page.evaluate(()=>{
+    window.__layoutNotice=document.getElementById('notice');
+    const owner=document.getElementById('workspace'),pane=document.querySelector('.conversation');
+    return {outer:owner.scrollTop,notice:window.__layoutNotice.getBoundingClientRect().top,height:pane.getBoundingClientRect().height};
+  });
+  await page.locator('#workspace').evaluate(el=>{el.scrollTop+=72});await frame(page);
+  const moved=await page.evaluate(()=>({outer:document.getElementById('workspace').scrollTop,notice:document.getElementById('notice').getBoundingClientRect().top,height:document.querySelector('.conversation').getBoundingClientRect().height}));
+  assert.ok(moved.outer-before.outer>=40,'fixture must allow outer scrolling');
+  assert.ok(Math.abs(before.notice-moved.notice-(moved.outer-before.outer))<=2,'notice must scroll away with the reader');
+  assert.ok(Math.abs(before.height-moved.height)<=1,'outer scroll resized transcript');
+  const batch='layout-'+Date.now();
+  await page.evaluate(async({id,batch})=>{
+    const response=await fetch('/_p0/stream?id='+encodeURIComponent(id)+'&batch='+encodeURIComponent(batch),{method:'POST'});
+    if(!response.ok)throw Error('fixture stream failed: '+response.status);
+  },{id:ids[0],batch});
+  await page.waitForFunction(batch=>document.querySelector('.conversation').textContent.includes('P0FRAME_'+batch+'_7'),batch);
+  assert.ok(await page.evaluate(()=>document.getElementById('notice')===window.__layoutNotice&&document.querySelectorAll('#notice').length===1));
+  await page.waitForFunction(()=>document.getElementById('notice').hidden);
+  assert.deepEqual(await page.locator('#workspace-notice').evaluate(el=>({host:el.offsetHeight,notice:el.firstElementChild.offsetHeight})),{host:0,notice:0});
+  report.checks.push({kind:'notice',flow:true,stableReaderHeight:true,sseIdentity:true,hiddenNoSpace:true});
+
+  stage('compact directions and complete graph entry');
+  await page.locator('.exploration-preview').scrollIntoViewIfNeeded();
+  for(const id of ['goal','task:todo-ready','task:task-running']){
+    assert.equal(await page.locator(`.exploration-preview [data-chain-node="${id}"]`).count(),1,'known current direction missing: '+id);
+  }
+  assert.ok(await page.locator('.exploration-preview .exploration-edge').count()>0);
+  await page.locator('.task-exploration [data-action="task-tab"]').click();
+  await page.waitForSelector('.exploration-view');
+  await screenshot('full-exploration');
+  stage('long report dialog keeps its close action reachable after scrolling');
+  await page.locator('.exploration-legend [data-command="kind"][data-kind=""]').click();
+  for(const width of [1440,390]){
+    await page.setViewportSize({width,height:width===1440?1000:844});
+    await page.locator('.exploration-view .exploration-node.child_report').first().click();
+    await page.locator('#detail-dialog summary').filter({hasText:'回执原始记录'}).click();
+    await page.locator('#detail-dialog').evaluate(dialog=>{dialog.scrollTop=dialog.scrollHeight});await frame(page);
+    const dialog=await page.locator('#detail-dialog').evaluate(element=>{
+      const close=element.querySelector('#close-dialog'),button=close.getBoundingClientRect(),bounds=element.getBoundingClientRect();
+      return {top:element.scrollTop,button:button.toJSON(),bounds:bounds.toJSON(),height:innerHeight,hit:close.contains(document.elementFromPoint(button.x+button.width/2,button.y+button.height/2))};
+    });
+    assert.ok(dialog.top>80,'report fixture did not exercise dialog scrolling: '+JSON.stringify(dialog));
+    assert.ok(dialog.hit&&dialog.button.top>=Math.max(0,dialog.bounds.top)&&dialog.button.bottom<=Math.min(dialog.height,dialog.bounds.bottom),'dialog close button scrolled out of reach: '+JSON.stringify(dialog));
+    await screenshot('report-dialog-scrolled-'+width);
+    await page.mouse.click(dialog.button.x+dialog.button.width/2,dialog.button.y+dialog.button.height/2);
+    assert.equal(await page.locator('#detail-dialog').evaluate(element=>element.open),false);
+  }
+  report.checks.push({kind:'long-dialog',widths:[1440,390],realReport:true,scrolled:true,closeHit:true});
+  stage('narrow tab remount reveals the selected tab without vertical scrolling');
+  for(const tab of ['events','planner']){
+    await page.locator('#task-tab-activity').click();await readyRun();await resetScroll();
+    await page.locator('.task-tabs').evaluate(element=>{element.scrollLeft=element.scrollWidth});await frame(page);
+    const scrollBefore=await page.evaluate(()=>({page:window.scrollY,workspace:document.getElementById('workspace').scrollTop}));
+    await page.locator('#task-tab-'+tab).click();
+    await page.waitForFunction(async tab=>{const {state}=await import('/app.js');return state.taskTab===tab},tab);await frame(page);
+    const selected=await page.locator('#task-tab-'+tab).evaluate(element=>{
+      const bounds=element.getBoundingClientRect(),tabs=element.closest('.task-tabs').getBoundingClientRect();
+      return {visible:bounds.left>=tabs.left-1&&bounds.right<=tabs.right+1,current:element.getAttribute('aria-current'),left:element.closest('.task-tabs').scrollLeft,page:window.scrollY,workspace:document.getElementById('workspace').scrollTop};
+    });
+    assert.ok(selected.visible&&selected.left>0&&selected.current==='page','selected narrow tab is outside its viewport: '+JSON.stringify(selected));
+    assert.deepEqual({page:selected.page,workspace:selected.workspace},scrollBefore,'revealing a tab scrolled the page vertically');
+  }
+  report.checks.push({kind:'narrow-tabs',width:390,tabs:['events','planner'],currentVisible:true,noVerticalScroll:true});
+  await page.setViewportSize({width:1440,height:1000});
+  await page.locator('#task-tab-activity').click();await readyRun();await resetScroll();
+
+  stage('finite motion and reduced-motion dialog');
+  await page.locator('.task-file-actions [data-action="session-rename"]').click();
+  await page.waitForSelector('#session-title');
+  const normal=await page.locator('#detail-dialog').evaluate(el=>({name:getComputedStyle(el).animationName,duration:getComputedStyle(el).animationDuration}));
+  assert.equal(normal.name,'detail-enter');assert.ok(parseFloat(normal.duration)>0&&parseFloat(normal.duration)<=.2);
+  await page.locator('#close-dialog').click();
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.locator('.task-file-actions [data-action="session-rename"]').click();
+  await page.waitForSelector('#session-title');
+  const reduced=await page.evaluate(()=>({matches:matchMedia('(prefers-reduced-motion: reduce)').matches,dialog:getComputedStyle(document.getElementById('detail-dialog')).animationName,nav:getComputedStyle(document.querySelector('a[data-page="history"]')).transitionDuration}));
+  assert.ok(reduced.matches);assert.equal(reduced.dialog,'none');assert.ok(reduced.nav.split(',').every(duration=>parseFloat(duration)===0));
+  await screenshot('reduced-motion-dialog');await page.locator('#close-dialog').click();
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  report.checks.push({kind:'motion',normal,reduced});
+
+  stage('capability navigation and return to reader');
+  for(const [tab,title,selector]of [['provider','模型与 API','.provider-settings-page'],['tools','MCP 管理','.mcp-management'],['skills','Skill 管理','#skill-root-config']]){
+    await page.locator('a[data-tab="'+tab+'"]').click();
+    await page.waitForSelector(selector,{state:'attached'});
+    assert.equal(await page.locator('#page-title').innerText(),title);
+    assert.equal(await page.locator('a[data-tab="'+tab+'"]').getAttribute('aria-current'),'page');
+    assert.equal(await page.evaluate(()=>document.getElementById('notice')===window.__layoutNotice&&document.getElementById('notice').parentElement.id==='notice-home'),true);
+    await screenshot('settings-'+tab);
+  }
+  await page.locator('a[data-page="history"]').click();
+  await page.waitForSelector('#run-archive-list');
+  await page.locator(`[data-action="select"][data-id="${ids[0]}"]`).first().click();
+  await readyRun();
+  assert.equal(await page.evaluate(()=>document.getElementById('notice')===window.__layoutNotice&&document.getElementById('notice').parentElement.id==='workspace-notice'),true);
+  stage('long titles remain readable beside session actions');
+  const longTitle='布局验收长标题：'+('continuous-worker-settlement-'.repeat(5));
+  await page.locator('a[data-page="overview"]').click();
+  const renameRow=page.locator('.recent .session-row').first();
+  const renameID=await renameRow.locator('.run-card').getAttribute('data-id');
+  await renameRow.locator('[data-action="session-rename"]').click();
+  await page.locator('#session-title').fill(longTitle);
+  const renameResponse=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/runs/'+renameID&&response.request().method()==='PATCH');
+  await page.locator('#session-name-form button').click();
+  assert.equal((await renameResponse).status(),200);
+  await page.waitForFunction(async({id,title})=>{const {state}=await import('/app.js');return state.runs.find(run=>run.id===id)?.title===title},{id:renameID,title:longTitle});
+  await page.locator('#close-dialog').click();
+  for(const width of [1440,390]){
+    await page.setViewportSize({width,height:width===1440?1000:844});
+    for(const view of ['overview','history']){
+      await page.locator('a[data-page="'+view+'"]').click();
+      await page.waitForFunction(async view=>{const {state}=await import('/app.js');return state.page===view&&!state.historyDetail&&location.hash==='#'+view},view);
+      await frame(page);
+      const card=page.locator('.run-card[data-id="'+renameID+'"]');
+      await card.evaluate(element=>element.scrollIntoView({block:'center'}));await frame(page);
+      assert.equal(await card.locator('.session-name').innerText(),longTitle);
+      const titleLayout=await card.evaluate(element=>{
+        const title=element.querySelector('.session-name').getBoundingClientRect(),row=element.closest('.session-row');
+        const card=element.getBoundingClientRect(),actions=row.querySelector('.session-actions').getBoundingClientRect();
+        const owner=document.getElementById('workspace');
+        return {titleWidth:title.width,titleHeight:title.height,separate:card.right<=actions.left+1||card.bottom<=actions.top+1,documentWidth:document.documentElement.scrollWidth,width:innerWidth,workspaceWidth:owner.clientWidth,workspaceScrollWidth:owner.scrollWidth};
+      });
+      assert.ok(titleLayout.titleWidth>=120&&titleLayout.titleHeight>=18,'long title collapsed: '+JSON.stringify(titleLayout));
+      assert.ok(titleLayout.separate&&titleLayout.documentWidth<=width+2,'session actions overlap long title: '+JSON.stringify(titleLayout));
+      assert.ok(titleLayout.workspaceScrollWidth<=titleLayout.workspaceWidth+2,'long title overflows the workspace: '+JSON.stringify(titleLayout));
+      await screenshot('long-title-'+view+'-'+width);
+    }
+  }
+  report.checks.push({kind:'long-title',realRename:true,overview:true,archive:true,widths:[1440,390]});
+  const runtimeErrors=await page.evaluate(()=>window.__layoutErrors);
+  report.errors.push(...runtimeErrors);assert.deepEqual(report.errors,[],'browser runtime errors');
+  report.checks.push({kind:'navigation',archive:true,models:true,mcp:true,skills:true,returnToReader:true});
+  report.passed=true;
+  console.log('Frontend layout: '+report.views.length+' real theme/viewport views, navigation, drafts/attachments, queued receipt, notice/SSE and reduced motion passed.');
+}catch(error){
+  report.passed=false;report.failure=error.stack||String(error);
+  if(page)await screenshot('failure').catch(screenshotError=>{report.screenshotError=String(screenshotError)});
+  throw error;
+}finally{
+  fs.writeFileSync(path.join(output,'frontend-layout-browser.json'),JSON.stringify(report,null,2));
+  await browser.close();
+}

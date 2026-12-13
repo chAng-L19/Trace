@@ -17,7 +17,7 @@ const outerScope=s=>s.page==='history'&&s.historyDetail!==false&&!s.runLoading&&
 const fieldKey=(s,el)=>`${el.form?.id==='message-form'?'message:'+s.selected:viewScope(s)}:${el.dataset.toolId?s.selected+':':''}${el.id}`;
 // Keep keyed messages, disclosures, and scroll containers alive during SSE paints.
 // Native details.open belongs to the reader once mounted, not to the renderer.
-const nodeKey=node=>node.nodeType===1&&(node.id||node.getAttribute('data-scroll'));
+const nodeKey=node=>node.nodeType===1&&(node.id||node.getAttribute('data-scroll')||(node.hasAttribute('data-input-draft')?'input-draft':null));
 function restoreSelectValue(element,value,config=element.hasAttribute('data-config-base')){
   if([...element.options].some(option=>option.value===value))element.value=value;
   else if(config){const missing=element.ownerDocument.createElement('option');missing.value=value;missing.textContent=(value||'空值')+'（选项已移除，请重新选择）';missing.disabled=true;missing.dataset.configMissing='true';element.appendChild(missing);element.value=value;element.dataset.configConflict='true'}
@@ -41,7 +41,8 @@ function reconcile(parent,next,first=parent.firstChild,end=null){
         for(const attr of [...old.attributes])if(!fresh.hasAttribute(attr.name)&&attr.name!=='data-config-conflict'&&!(old.tagName==='DETAILS'&&attr.name==='open'))old.removeAttribute(attr.name);
         for(const attr of fresh.attributes)if(!(old.tagName==='DETAILS'&&attr.name==='open')&&old.getAttribute(attr.name)!==attr.value)old.setAttribute(attr.name,attr.value);
         if(phaseChanged)old.open=fresh.open;
-        if(!['INPUT','TEXTAREA','SELECT'].includes(old.tagName))reconcile(old,fresh);
+        // Attachment rows belong to paintAttachments, not the empty page template.
+        if(!['INPUT','TEXTAREA','SELECT'].includes(old.tagName)&&!old.hasAttribute('data-input-draft'))reconcile(old,fresh);
         else if(old.tagName==='SELECT'){
           // A new baseline may not exist in the old option list. Apply the
           // chosen baseline/draft only after installing the current options.
@@ -156,7 +157,14 @@ export function acknowledgeWorkerForm(s,form,revision){
 export function setField(s,id,value){const el=document.getElementById(id);if(!el)return;el.value=value;rememberInput(s,el)}
 function syncDialogueTabs(){
   const tabs=document.querySelector('.task-tabs');
-  if(tabs)document.getElementById('workspace').style.setProperty('--dialogue-tabs',tabs.getBoundingClientRect().height+'px');
+  if(!tabs)return;
+  const rect=tabs.getBoundingClientRect();
+  document.getElementById('workspace').style.setProperty('--dialogue-tabs',rect.height+'px');
+  const active=tabs.querySelector('[aria-current="page"]');if(!active)return;
+  const selected=active.getBoundingClientRect(),left=rect.left+tabs.clientLeft,right=left+tabs.clientWidth;
+  // Reveal only within the tab strip; scrollIntoView would also move its ancestors.
+  if(selected.left<left)tabs.scrollLeft+=selected.left-left;
+  else if(selected.right>right)tabs.scrollLeft+=selected.right-right;
 }
 if(typeof window!=='undefined')window.addEventListener('resize',syncDialogueTabs);
 export function redraw(s,html,force=false){

@@ -300,7 +300,7 @@ func TestWorkerWaitRecoveredOriginalRequestKeepsQuietUnreadRange(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			call := ToolCall{ID: "recover-wait", Name: "worker_wait", Arguments: `{"seconds":30}`}
+			call := ToolCall{ID: "recover-wait", Name: "worker_wait", Arguments: `{"seconds":15}`}
 			recordWorkerWaitResponse(t, store, id, request, "", call)
 			saveWorkerWaitFacts(t, store, w, "quiet-unique-A", "quiet-unique-B", "quiet-unique-C")
 			reopened, err := NewStore(store.root)

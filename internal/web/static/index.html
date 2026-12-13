@@ -12,46 +12,59 @@
 </head>
 <body>
 <a class="skip" href="#workspace">跳至工作区</a>
-<header class="masthead">
-  <a class="brand" href="#overview" aria-label="Trace 研究终端首页"><img src="/mark.svg" alt="" width="45" height="45"><span>TRACE<small>RESEARCH SYSTEMS</small></span></a>
-  <div class="mast-center">研究工作台</div>
-  <div class="mast-controls">
-    <label class="theme-control">
-      <svg class="theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/>
-      </svg>
-      <span>主题</span>
-      <select id="theme-select" aria-label="界面配色">
-        <option value="paper">纸色</option>
-        <option value="white">白色</option>
-        <option value="black">黑色</option>
-      </select>
-    </label>
+<div class="shell">
+  <a class="brand" href="#overview" aria-label="Trace 研究终端首页">
+    <img src="/mark.svg" alt="" width="32" height="32">
+    <span>TRACE<small>RESEARCH SYSTEMS</small></span>
+  </a>
+  <header class="masthead">
+    <div class="mast-center">研究工作台<span id="day"></span><time id="clock"></time></div>
     <div class="connection" aria-label="连接状态">
       <span id="connection-status" class="connection-badge" data-status="connecting" role="status"><i id="connection-dot" aria-hidden="true"></i><span id="connection">正在连接</span></span>
       <span id="model-connection" class="model-connection">模型：读取配置…</span>
-      <time id="clock"></time>
     </div>
-  </div>
-</header>
-<div class="shell">
-  <aside class="rail">
-    <div class="rail-top"><span class="eyebrow">CONTROL INDEX</span></div>
+    <label class="theme-control">
+      <svg class="theme-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>
+      <select id="theme-select" aria-label="界面配色"><option value="paper">纸色</option><option value="white">白色</option><option value="black">黑色</option></select>
+    </label>
+  </header>
+  <aside class="rail" aria-label="应用导航">
     <nav aria-label="主导航">
-      <a href="#overview" data-page="overview"><span>任务中枢<small>OPERATIONS</small></span><i>↗</i></a>
-      <a href="#history" data-page="history"><span>运行档案<small>RUN ARCHIVE</small></span><i>↗</i></a>
-      <a href="#evidence" data-page="evidence"><span>关联证据<small>EVIDENCE MANAGER</small></span><i>↗</i></a>
-      <a href="#models" data-page="settings" data-tab="provider"><span>模型与 API<small>MODEL CONNECTION</small></span><i>↗</i></a>
-      <a href="#mcp" data-page="settings" data-tab="tools"><span>MCP 管理<small>MCP</small></span><i>↗</i></a>
-      <a href="#skills" data-page="settings" data-tab="skills"><span>Skill 管理<small>SKILLS</small></span><i>↗</i></a>
+      <div class="nav-group" role="group" aria-labelledby="nav-workspace">
+        <div class="rail-top" id="nav-workspace">工作区</div>
+        <a href="#overview" data-page="overview">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>任务中枢
+        </a>
+        <a href="#history" data-page="history">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v14H4zM3 3h18v4H3zM9 11h6"/></svg>运行档案
+        </a>
+        <a href="#evidence" data-page="evidence">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m10 13 4-4m-7 2-2 2a4.2 4.2 0 0 0 6 6l2-2m-2-10 2-2a4.2 4.2 0 0 1 6 6l-2 2"/></svg>关联证据
+        </a>
+      </div>
+      <div class="nav-group" role="group" aria-labelledby="nav-capabilities">
+        <div class="rail-top" id="nav-capabilities">能力配置</div>
+        <a href="#models" data-page="settings" data-tab="provider">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>模型与 API
+        </a>
+        <a href="#mcp" data-page="settings" data-tab="tools">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3v5M16 3v5M5 8h14v3a7 7 0 0 1-14 0V8zM12 18v4"/></svg>MCP 管理
+        </a>
+        <a href="#skills" data-page="settings" data-tab="skills">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h5a3 3 0 0 1 3 3 3 3 0 0 1 3-3h5v15h-5a3 3 0 0 0-3 2 3 3 0 0 0-3-2H4zM12 7v14"/></svg>Skill 管理
+        </a>
+      </div>
     </nav>
-    <div class="rail-bottom"><div class="scan-lines"></div><span>TRACE / RESEARCH WORKSPACE</span><small id="provider-label">读取运行配置…</small></div>
+    <div class="rail-bottom">模型配置<small id="provider-label">读取运行配置…</small></div>
   </aside>
   <main id="workspace" tabindex="-1">
-    <div class="page-heading"><div class="heading-title"><p class="eyebrow" id="section-code">OPERATIONS</p><h1 id="page-title">任务中枢</h1></div><div class="heading-meta"><span id="day"></span><span id="running-count" class="running-count">正在读取任务</span></div></div>
+    <div class="page-heading">
+      <h1 id="page-title">任务中枢</h1><span id="section-code" class="eyebrow">OPERATIONS</span>
+      <span id="running-count" class="running-count">正在读取任务</span>
+    </div>
     <div id="notice-home"><div id="notice" role="status" aria-live="polite" hidden></div></div>
     <div id="page"></div>
-  <footer class="footer"><span>TRACE RESEARCH SYSTEMS / AGENT WORKSPACE</span><span>持久事件序列 <b id="event-seq">—</b><i class="cross">+</i></span></footer>
+    <footer class="footer"><span>TRACE RESEARCH SYSTEMS / AGENT WORKSPACE</span><span>持久事件序列 <b id="event-seq">—</b><i class="cross" aria-hidden="true">+</i></span></footer>
   </main>
 </div>
 <dialog id="detail-dialog" aria-labelledby="dialog-title"><div class="dialog-head"><h2 id="dialog-title">记录详情</h2><button id="close-dialog" aria-label="关闭详情">✕</button></div><div id="dialog-content"></div></dialog>

@@ -636,6 +636,8 @@ func (a *Agent) RecoverWorkers(id string) (Snapshot, error) {
 	return a.recoverWorkersLocked(id, map[string]bool{})
 }
 
+var errWorkerRecoveryUnchanged = errors.New("worker recovery unchanged")
+
 // Locks follow the durable worker tree from parent to child. Recursion runs
 // outside Store transactions; every application below rechecks current identity.
 func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snapshot, error) {
@@ -700,8 +702,10 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 			}
 		}
 	}
-	var attempted []AgentWorker
+	var attempted, confirmed []AgentWorker
+	var unchanged *Snapshot
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
+		through := s.Run.EventSeq
 		for i := range s.Plan.Tasks {
 			t := &s.Plan.Tasks[i]
 			if !taskAwaitingWorkerSettlement(s, *t) {
@@ -745,9 +749,36 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 				addEvent(s, "worker_lease_expired", "过期 worker 待核对，未重放", map[string]string{"task_id": t.ID, "worker_id": t.WorkerID})
 			}
 		}
+		// Settlement and expiry append events; a descendant alone may change.
+		if s.Run.EventSeq == through {
+			unchanged = s
+			for _, w := range s.Workers {
+				pending := a.workerSettlementError(id, w)
+				if pending == nil {
+					continue
+				}
+				if !errors.Is(pending, ErrSnapshotPublished) {
+					return &workerSettlementPendingError{err: pending}
+				}
+				confirmed = append(confirmed, w)
+			}
+			if err := a.store.confirmSnapshotPublicationLocked(); err != nil {
+				return err
+			}
+			return errWorkerRecoveryUnchanged
+		}
 		refreshFrontier(&s.Plan)
 		return nil
 	})
+	if err == errWorkerRecoveryUnchanged {
+		for _, w := range confirmed {
+			a.recordWorkerSettlementError(id, w, nil)
+		}
+		return *unchanged, nil
+	}
+	if unchanged != nil {
+		return *unchanged, err
+	}
 	for _, w := range attempted {
 		a.recordWorkerSettlementError(id, w, err)
 	}

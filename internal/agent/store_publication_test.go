@@ -569,3 +569,179 @@ func TestStoreDiagnosticsConcurrentReadDoesNotWaitForStore(t *testing.T) {
 		})
 	}
 }
+
+func TestPublicationPendingSyncConfirmedWithoutRepublishing(t *testing.T) {
+	for _, publication := range []string{"semantic", "telemetry", "streamed", "direct"} {
+		t.Run(publication, func(t *testing.T) {
+			store, id := optimisticFixture(t)
+			defer store.Close()
+			// Bare Create leaves Result unmaterialized; verify it before arming faults.
+			if _, err := store.Load(id); err != nil {
+				t.Fatal(err)
+			}
+			a := &Agent{store: store}
+			original := errors.New("original publication directory sync failure")
+			current := original
+			writes, syncs := 0, 0
+			store.beforePersist = func(string) { writes++ }
+			store.syncDirectory = func(path string) error {
+				syncs++
+				if current != nil {
+					return current
+				}
+				return syncStoreDirectory(path)
+			}
+			t.Cleanup(func() { store.beforePersist = nil; store.syncDirectory = nil })
+			if _, err := a.commitExecResourceObservations(id, nil); err != nil || writes != 0 || syncs != 0 {
+				t.Fatalf("fixture still has a derived write or pending directory sync: writes=%d syncs=%d err=%v", writes, syncs, err)
+			}
+			publish := func() error {
+				if publication == "semantic" {
+					_, err := store.Update(id, func(s *Snapshot) error { addEvent(s, "task_completed", "published", nil); return nil })
+					return err
+				}
+				if publication == "telemetry" {
+					return store.AppendEvents(id, []Event{{Type: "task_completed", Summary: "published"}})
+				}
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				unlock, err := store.acquireStoreLock()
+				if err != nil {
+					return err
+				}
+				defer unlock()
+				snap, err := store.loadLocked(id)
+				if err != nil {
+					return err
+				}
+				addEvent(&snap, "task_completed", "published", nil)
+				if publication == "streamed" {
+					return store.saveLargeSnapshotLocked(snap)
+				}
+				raw, err := json.Marshal(snap)
+				if err != nil {
+					return err
+				}
+				staged, err := store.stageSnapshotLocked(id, raw)
+				if err != nil {
+					return err
+				}
+				defer os.Remove(staged.path)
+				_, err = store.publishSnapshotLocked(id, staged)
+				return err
+			}
+			if err := publish(); !errors.Is(err, original) || !errors.Is(err, ErrSnapshotPublished) || writes != 1 || syncs != 1 {
+				t.Fatalf("publication did not retain its real directory failure: %v writes=%d syncs=%d", err, writes, syncs)
+			}
+			before, err := os.ReadFile(filepath.Join(store.root, id+".json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			view, err := store.Observe(id)
+			if err != nil || view.Run.EventSeq != 1 {
+				t.Fatalf("pending durability hid the published generation: %+v %v", view.Run, err)
+			}
+			rejected := errors.New("mutation rejected before publication")
+			callbackReached := false
+			_, err = store.Update(id, func(*Snapshot) error { callbackReached = true; return rejected })
+			if !callbackReached || !errors.Is(err, rejected) {
+				t.Fatalf("pending sync replaced an unrelated callback error: reached=%t err=%v", callbackReached, err)
+			}
+			current = errors.New("later directory confirmation failure")
+			for range 4 {
+				_, err := a.commitExecResourceObservations(id, nil)
+				if !errors.Is(err, original) || !errors.Is(err, current) || !errors.Is(err, ErrSnapshotPublished) {
+					t.Fatalf("no-change confirmation hid the original error: %v", err)
+				}
+			}
+			if writes != 1 || syncs != 5 {
+				t.Fatalf("confirmation republished or skipped synchronization: writes=%d syncs=%d", writes, syncs)
+			}
+			current = nil
+			if _, err := a.commitExecResourceObservations(id, nil); err != nil {
+				t.Fatal(err)
+			}
+			for range 4 {
+				if _, err := a.commitExecResourceObservations(id, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			after, err := os.ReadFile(filepath.Join(store.root, id+".json"))
+			if err != nil || string(before) != string(after) || writes != 1 || syncs != 6 {
+				t.Fatalf("confirmed publication kept syncing or changed bytes: writes=%d syncs=%d err=%v", writes, syncs, err)
+			}
+		})
+	}
+}
+
+func TestPublicationSuccessfulSyncConfirmsEarlierRuns(t *testing.T) {
+	store, id := optimisticFixture(t)
+	defer store.Close()
+	other, err := store.Create("other", "prompt", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Normalize both bare Creates before counting publication syncs.
+	for _, runID := range []string{id, other.Run.ID} {
+		if _, err := store.Load(runID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original := errors.New("earlier run directory sync failure")
+	failing, syncs := true, 0
+	store.syncDirectory = func(path string) error {
+		syncs++
+		if failing {
+			return original
+		}
+		return syncStoreDirectory(path)
+	}
+	defer func() { store.syncDirectory = nil }()
+	if _, err := store.Update(id, func(s *Snapshot) error { s.Run.Title = "published"; return nil }); !errors.Is(err, original) || !errors.Is(err, ErrSnapshotPublished) {
+		t.Fatalf("missing initial publication failure: %v", err)
+	}
+	before, err := store.Load(id)
+	if err != nil || before.Run.Title != "published" {
+		t.Fatalf("sync injection did not reach the requested mutation: title=%q err=%v", before.Run.Title, err)
+	}
+	failing = false
+	if _, err := store.Update(other.Run.ID, func(s *Snapshot) error { s.Run.Title = "later publication"; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{store: store}
+	for range 4 {
+		after, err := a.commitExecResourceObservations(id, nil)
+		if err != nil || valueHash(before) != valueHash(after) || syncs != 2 {
+			t.Fatalf("successful root sync did not confirm the earlier run: syncs=%d err=%v", syncs, err)
+		}
+	}
+}
+
+func TestPublicationRenameFailureCreatesNoSyncObligation(t *testing.T) {
+	store, id := optimisticFixture(t)
+	defer store.Close()
+	// The failed rename must target the mutation, not first-load derivation.
+	if _, err := store.Load(id); err != nil {
+		t.Fatal(err)
+	}
+	syncs := 0
+	store.syncDirectory = func(string) error { syncs++; return errors.New("unexpected directory sync") }
+	defer func() { store.syncDirectory = nil }()
+	restore, failed := settlementRenameFailure(t, store, id)
+	callbackReached := false
+	_, err := store.Update(id, func(s *Snapshot) error { callbackReached = true; s.Run.Title = "not published"; return nil })
+	restore()
+	var rename *os.LinkError
+	if !callbackReached || !*failed || !errors.As(err, &rename) || errors.Is(err, ErrSnapshotPublished) {
+		t.Fatalf("pre-publication mutation rename failure was misclassified: reached=%t err=%v", callbackReached, err)
+	}
+	a := &Agent{store: store}
+	for range 4 {
+		if _, err := a.commitExecResourceObservations(id, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if syncs != 0 {
+		t.Fatalf("failed rename created a directory sync obligation: %d", syncs)
+	}
+}

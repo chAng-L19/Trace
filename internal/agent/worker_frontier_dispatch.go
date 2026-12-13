@@ -114,6 +114,12 @@ func (a *Agent) startContinuedDispatch(parent context.Context, id string) (func(
 				return
 			default:
 			}
+			// A child receipt can outlive a failed parent commit, with no
+			// scheduling hint or ready frontier until the receipt is applied.
+			if err := a.reconcileWorkerSettlements(id); err != nil {
+				done <- err
+				return
+			}
 			current, err := a.store.Observe(id)
 			if err != nil {
 				done <- err

@@ -83,7 +83,11 @@ func TestBuiltinSchedulingSchemasAndDispatchReceipt(t *testing.T) {
 	}
 	for name, field := range map[string]string{"worker_wait": "seconds", "task_claim": "lease_seconds"} {
 		schema := props(name)[field].(map[string]any)
-		if schema["maximum"] != maxBudgetSeconds || schema["type"] != "integer" {
+		maximum := maxBudgetSeconds
+		if name == "worker_wait" {
+			maximum = workerWaitMaxSeconds
+		}
+		if schema["maximum"] != maximum || schema["type"] != "integer" {
 			t.Fatalf("%s.%s: %v", name, field, schema)
 		}
 	}
@@ -107,5 +111,43 @@ func TestBuiltinSchedulingSchemasAndDispatchReceipt(t *testing.T) {
 	got, ok := value.(FrontierDispatchResult)
 	if !ok || got.State != "blocked" || len(got.Workers) != 0 || len(got.Blockers) != 1 || got.Blockers[0].TaskID != "review" || got.Blockers[0].Kind != "dependency" {
 		t.Fatalf("lost frontier state: %+v", value)
+	}
+}
+
+func TestBuiltinWorkerWaitSchemaIsEnforcedByAgentLoop(t *testing.T) {
+	for _, tc := range []struct {
+		args  string
+		valid bool
+	}{
+		{`{}`, true},
+		{`{"seconds":15}`, true},
+		{`{"seconds":16}`, false},
+		{`{"seconds":300}`, false},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			args := tc.args
+			p := manualProvider(ToolCall{ID: "wait-limit", Name: "worker_wait", Arguments: args})
+			a, _ := newTestAgent(t, p)
+			snap, err := a.Run(piMigrationContext(t), createTestRun(t, a))
+			if err != nil || snap.Run.Status != StatusCompleted || len(snap.Requests) != 2 || len(pendingToolCalls(&snap)) != 0 {
+				t.Fatalf("wait did not return through the agent loop: status=%s requests=%d err=%v", snap.Run.Status, len(snap.Requests), err)
+			}
+			if len(snap.Evidence) != 1 {
+				t.Fatalf("missing wait or validation result: %+v", snap.Evidence)
+			}
+			var result ToolResult
+			if err := json.Unmarshal([]byte(snap.Evidence[0].Content), &result); err != nil {
+				t.Fatal(err)
+			}
+			if tc.valid {
+				if result.Error != "" || len(snap.Actions) != 1 || snap.Actions[0].Arguments != args || !strings.Contains(result.Stdout, `"wait_reason":"idle"`) {
+					t.Fatalf("valid idle wait did not execute and return immediately: actions=%+v result=%+v", snap.Actions, result)
+				}
+				return
+			}
+			if len(snap.Actions) != 0 || result.ExitCode != -1 || !strings.Contains(result.Error, "must be <= 15") || !strings.Contains(result.Error, args) || snap.Evidence[0].Type != "manual_observation" || snap.Evidence[0].Verification == "verified" {
+				t.Fatalf("over-limit wait crossed the builtin boundary: actions=%+v result=%+v", snap.Actions, result)
+			}
+		})
 	}
 }

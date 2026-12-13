@@ -20,6 +20,8 @@ const stage=name=>{const line=new Date().toISOString()+' '+name+String.fromCharC
 const browser=await launch({headless:false,args:['--no-sandbox','--window-size=1440,1000']});
 const contexts=[];let current;
 const frame=page=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
+const mainlineNodes=['goal','task:todo-ready','task:todo-dependent','task:todo-capability','task:task-running','task:dispatch-pending','task:task-paused'].sort();
+const mainlineEdges=[...mainlineNodes.filter(id=>id!=='goal').map(id=>['goal',id,'计划方向']),['task:todo-ready','task:todo-dependent','依赖']].map(edge=>JSON.stringify(edge)).sort();
 const getTraffic=async()=>{const response=await fetch(base+'/_p0/traffic');assert.ok(response.ok);return response.json()};
 async function instrument(context){
  await context.addInitScript(()=>{
@@ -64,20 +66,19 @@ async function layout(page,label){
  }
  await preview.scrollIntoViewIfNeeded();await frame(page);
  assert.ok(await preview.evaluate(el=>{const r=el.getBoundingClientRect();return Math.min(r.bottom,innerHeight)-Math.max(r.top,0)>=100}),label+': exploration preview is not reachable');
- assert.ok(await preview.locator('svg a').count()>=10,label+': inline graph nodes missing');
- assert.equal(await preview.locator('a.child_report').count(),1,label+': child report absent from workspace graph');
- assert.equal(await preview.locator('a.source').count(),1,label+': fixed source absent from workspace graph');
- assert.ok(await preview.locator('.exploration-edge').count()>=9,label+': persisted graph edges missing');
+ assert.deepEqual(await preview.locator('svg a').evaluateAll(nodes=>nodes.map(node=>node.dataset.chainNode).sort()),mainlineNodes,label+': current mainline identities changed');
+ assert.equal(await preview.locator('a.child_report,a.source').count(),0,label+': receipt details must be disclosed on demand');
+ assert.deepEqual(await preview.locator('.exploration-edge').evaluateAll(edges=>edges.map(edge=>JSON.stringify([edge.dataset.from,edge.dataset.to,edge.dataset.relation])).sort()),mainlineEdges,label+': persisted mainline relations changed');
  const graphBox=await preview.locator('.graph-shell').evaluate(el=>({height:el.getBoundingClientRect().height,width:el.clientWidth,scrollWidth:el.scrollWidth,overflow:getComputedStyle(el).overflow}));
  assert.ok(graphBox.height>=200&&graphBox.height<=245,label+': preview height is unstable');
  assert.equal(graphBox.overflow,'auto',label+': graph has no independent scroll owner');
  const graphClick={label};(report.graphClicks??=[]).push(graphClick);
- const childReport=preview.locator('a.child_report');
- await childReport.evaluate(el=>{
+ const activeTask=preview.locator('[data-chain-node="task:task-running"]');
+ await activeTask.evaluate(el=>{
   window.__p0.graphPointer=null;
   el.addEventListener('pointerdown',event=>{window.__p0.graphPointer={x:event.clientX,y:event.clientY,onNode:el.contains(document.elementFromPoint(event.clientX,event.clientY))}},{once:true});
  });
- try{await childReport.click();graphClick.clicked=true}
+ try{await activeTask.click();graphClick.clicked=true}
  finally{graphClick.geometry=await page.evaluate(()=>{
   const box=selector=>{const r=document.querySelector(selector).getBoundingClientRect();return {top:r.top,bottom:r.bottom,left:r.left,right:r.right,height:r.height}};
   const workspace=box('#workspace'),tabs=box('.task-tabs'),head=box('.workspace-dialogue-head'),pane=box('.conversation');
@@ -85,7 +86,7 @@ async function layout(page,label){
  })}
  assert.ok(graphClick.geometry.pointer?.onNode,label+': native pointer did not hit the graph node');
  await page.waitForSelector('.exploration-detail');
- assert.match(await page.locator('.exploration-detail').textContent(),/P0 inline child report/);
+ assert.match(await page.locator('.exploration-detail').textContent(),/P0 active task/);
  await page.keyboard.press('Escape');
  const result=await page.evaluate(()=>{
   const box=selector=>{const el=document.querySelector(selector),r=el.getBoundingClientRect(),s=getComputedStyle(el);return {x:r.x,y:r.y,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height,position:s.position,overflow:s.overflowY,scrollHeight:el.scrollHeight,clientHeight:el.clientHeight}};
@@ -133,17 +134,37 @@ async function middleAnchor(page){
 async function inlineExpansion(page,id){
  const preview=page.locator('.exploration-preview'),pane=preview.locator('.graph-shell');
  await preview.scrollIntoViewIfNeeded();
- const task=preview.locator('a.child_report').first();
+ const task=preview.locator('[data-chain-node="task:task-running"]');
  await task.focus();
  const before=await pane.evaluate(el=>{el.scrollTop=el.scrollHeight;el.scrollLeft=180;return {top:el.scrollTop,left:el.scrollLeft,height:el.getBoundingClientRect().height,focused:document.activeElement.dataset.id}});
  const response=await fetch(base+'/_p0/report?id='+id,{method:'POST'});assert.equal(response.status,204);
- await page.waitForFunction(()=>document.querySelectorAll('.exploration-preview a.child_report').length===2);await frame(page);
+ await page.waitForFunction(async()=>{const {state}=await import('/app.js');return state.snap.child_reports.length===2});await frame(page);
  const after=await pane.evaluate(el=>({top:el.scrollTop,left:el.scrollLeft,height:el.getBoundingClientRect().height,focused:document.activeElement.dataset.id}));
  assert.deepEqual(after,before,'new report changed graph viewport or focused identity');
- assert.equal(await preview.locator('a.source').count(),2,'new report did not expand a fixed source node');
- await preview.locator('a.child_report').last().click();
- assert.match(await page.locator('.exploration-detail').textContent(),/P0 second inline report/);
- await page.keyboard.press('Escape');
+ assert.deepEqual(await preview.locator('svg a').evaluateAll(nodes=>nodes.map(node=>node.dataset.chainNode).sort()),mainlineNodes,'historical receipts changed the current mainline');
+ assert.equal(await preview.locator('a.child_report,a.source').count(),0,'historical details leaked into the compact preview');
+ await page.locator('.task-exploration [data-action="task-tab"]').click();
+ await page.waitForSelector('.exploration-view');
+ await page.locator('.exploration-legend [data-command="kind"][data-kind=""]').click();
+ const full=page.locator('.exploration-view');
+ const receipts=await page.evaluate(async()=>{const {state}=await import('/app.js');return state.snap.child_reports});
+ assert.deepEqual(receipts.map(receipt=>[receipt.task_id,receipt.source_hash]),[['task-completed','p0-preview-source'],['task-second-report','p0-preview-new-source']]);
+ const expectedNodes=[...mainlineNodes,'task:task-completed','task:task-second-report'],expectedEdges=[...mainlineEdges,JSON.stringify(['goal','task:task-completed','计划方向']),JSON.stringify(['goal','task:task-second-report','计划方向'])];
+ for(const receipt of receipts){
+  const key=JSON.stringify([receipt.source_run_id,receipt.task_id,receipt.worker_id,receipt.visit]);
+  const reportID='child-report:'+key,sourceID='child-source:'+key;
+  expectedNodes.push(reportID,sourceID);
+  expectedEdges.push(JSON.stringify(['task:'+receipt.task_id,reportID,'子结算报告']),JSON.stringify([reportID,sourceID,'固定来源指针']));
+  await full.locator('[data-id='+JSON.stringify(reportID)+']').click();
+  assert.ok((await page.locator('.exploration-detail').textContent()).includes(receipt.task_id==='task-completed'?'P0 inline child report':'P0 second inline report'));
+  await page.keyboard.press('Escape');
+  await full.locator('[data-id='+JSON.stringify(sourceID)+']').click();
+  assert.ok((await page.locator('.exploration-detail').textContent()).includes(receipt.source_hash));
+  await page.keyboard.press('Escape');
+ }
+ assert.deepEqual(await full.locator('.exploration-node').evaluateAll(nodes=>nodes.map(node=>node.dataset.id).sort()),expectedNodes.sort(),'complete graph lost task/receipt/source identities');
+ assert.deepEqual(await full.locator('.exploration-edge').evaluateAll(edges=>edges.map(edge=>JSON.stringify([edge.dataset.from,edge.dataset.to,edge.dataset.relation])).sort()),expectedEdges.sort(),'complete graph misbound a receipt or fixed source');
+ await page.locator('#task-tab-activity').click();await waitWorkspace(page,id);
  return {before,after,reports:2,sources:2};
 }
 async function stream(page,id,batch){

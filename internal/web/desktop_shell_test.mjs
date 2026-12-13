@@ -173,7 +173,7 @@ assert.ok(redraw.includes("workspace.scrollTo({top:0,left:0,behavior:'instant'})
 assert.ok(redraw.includes('input.focus({preventScroll:true})'));
 assert.doesNotMatch(redraw,/window[.](?:scrollY|scrollTo)/);
 const desktop=liveCSS.slice(liveCSS.lastIndexOf('@media(min-width:701px)'));
-assert.match(desktop,/html,body[{][^}]*height:100%[^}]*overflow:hidden/);
+assert.match(desktop,/html,body(?:,[.]shell)?[{][^}]*height:100%[^}]*overflow:hidden/);
 assert.match(desktop,/[.]rail[{][^}]*overflow-y:auto/);
 assert.match(desktop,/#workspace[{][^}]*overflow:auto/);
 console.log('Desktop shell checks passed: saved-model status, readable API errors, inactive MCP fields, stable archive identity, and workspace scroll contracts.');

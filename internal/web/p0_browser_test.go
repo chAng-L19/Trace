@@ -34,6 +34,14 @@ func TestWorkspaceBrowserInteractions(t *testing.T) {
 	runP0Browser(t, "p0_browser.mjs", "workspace")
 }
 
+func TestFrontendLayoutBrowserAcceptance(t *testing.T) {
+	if os.Getenv("TRACE_FRONTEND_BROWSER") != "1" {
+		t.Skip("server-only frontend layout acceptance with fixed headed CloakBrowser")
+	}
+	t.Setenv("TRACE_P0_BROWSER", "1")
+	runP0Browser(t, "frontend_layout_browser.mjs")
+}
+
 func runP0Browser(t *testing.T, script string, args ...string) {
 	t.Helper()
 	if os.Getenv("TRACE_P0_BROWSER") != "1" {

@@ -66,7 +66,7 @@ func (a *Agent) reconcileExecResourcesWithIdentityLocked(id string, rootIdentity
 		}
 		observed = append(observed, execResourceObservation{action.RequestID, action.CallID, action.ResourceOwner, action.ResourceRoot, action.ResourceRootIdentity, cleanupErr})
 	}
-	if len(observed) == 0 && !missingResult && (snap.WorkerSettlement == nil || snap.WorkerSettlement.CleanupVersion != 1 || snap.WorkerSettlement.CleanupStatus == "completed" && !snap.WorkerSettlement.DescendantCleanupPending) {
+	if len(observed) == 0 && !missingResult && (snap.WorkerSettlement == nil || snap.WorkerSettlement.CleanupVersion != 1 || snap.WorkerSettlement.CleanupStatus == "completed" && !snap.WorkerSettlement.DescendantCleanupPending) && a.store.pendingSnapshotSync.Load() == nil {
 		return snap, nil
 	}
 	return a.commitExecResourceObservations(id, observed)
@@ -119,15 +119,21 @@ func (a *Agent) commitExecResourceObservations(id string, observed []execResourc
 			if action.RequestID != observation.request || action.CallID != observation.call || action.ResourceOwner != observation.owner || action.ResourceRoot != observation.root || action.ResourceRootIdentity != observation.rootIdentity || !execResourceUnresolved(*action) {
 				continue
 			}
-			if action.Status != "resolved_manually" {
-				action.Status = "uncertain"
+			status := action.Status
+			if status != "resolved_manually" {
+				status = "uncertain"
 				unresolved = true
 			}
-			action.ResourceCleanupStatus, action.ResourceCleanupError = "completed", ""
+			cleanupStatus, cleanupError := "completed", ""
 			if observation.err != nil {
-				action.ResourceCleanupStatus, action.ResourceCleanupError = "uncertain", observation.err.Error()
+				cleanupStatus, cleanupError = "uncertain", observation.err.Error()
 				unresolved = true
 			}
+			if action.Status == status && action.ResourceCleanupStatus == cleanupStatus && action.ResourceCleanupError == cleanupError {
+				continue
+			}
+			action.Status = status
+			action.ResourceCleanupStatus, action.ResourceCleanupError = cleanupStatus, cleanupError
 			changed = true
 			addEvent(&snap, "exec_resource_reconciled", "执行资源已核对；业务观测保持原状态，未重放", map[string]string{"request_id": observation.request, "call_id": observation.call, "resource_owner": observation.owner, "cleanup_status": action.ResourceCleanupStatus, "cleanup_error": action.ResourceCleanupError})
 		}
@@ -136,10 +142,11 @@ func (a *Agent) commitExecResourceObservations(id string, observed []execResourc
 		// Cleanup is not business completion. Leave explicit control pauses intact;
 		// pending calls are delivered by the existing model loop without replay.
 		snap.Run.Status = StatusWaitingTool
+		changed = true
 	}
 	changed = a.refreshWorkerCleanupReceiptLocked(&snap) || changed
 	if !changed {
-		return snap, nil
+		return snap, s.confirmSnapshotPublicationLocked()
 	}
 	snap.Run.UpdatedAt = time.Now().UTC()
 	s.refreshDerivedLocked(&snap, map[string]bool{id: true})
