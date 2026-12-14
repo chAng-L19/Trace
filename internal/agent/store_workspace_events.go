@@ -1,95 +1,179 @@
 package agent
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"slices"
+)
+
+type workspaceEventRecord struct {
+	Event
+	Data snapshotJSON `json:"data"`
+}
+
+// Decoder-owned bytes live only until the next Decode. Copy them only if
+// the frame survives the ownership and archived-stream checks.
+func (r workspaceEventRecord) event() Event {
+	if len(r.Data) > 0 {
+		r.Event.Data = r.Data
+	}
+	return r.Event
+}
+
+// Keep only the candidates that can survive the existing display limits.
+// Even a cold projection must still visit every frame for request ownership.
+type workspaceEventTail struct {
+	rows []Event
+	next int
+}
+
+func (t *workspaceEventTail) push(e Event, limit int) {
+	if raw, borrowed := e.Data.(snapshotJSON); borrowed {
+		e.Data = append(json.RawMessage(nil), raw...)
+	}
+	if len(t.rows) < limit {
+		t.rows = append(t.rows, e)
+		return
+	}
+	t.rows[t.next] = e
+	t.next = (t.next + 1) % limit
+}
+
+func (t workspaceEventTail) ordered() []Event {
+	if t.next == 0 {
+		return t.rows
+	}
+	return slices.Concat(t.rows[t.next:], t.rows[:t.next])
+}
+
+type workspaceEventWindow struct {
+	metadata, live    workspaceEventTail
+	current           string
+	owners, unique    map[string]string
+	pending           map[[2]string]bool
+	settled, archived map[string]bool
+}
+
+func workspaceEventOwners(snap *Snapshot) *workspaceEventWindow {
+	settled, archived := map[string]bool{}, map[string]bool{}
+	for _, response := range snap.Responses {
+		settled[response.RequestID] = response.Error == ""
+	}
+	for _, message := range snap.Messages {
+		if message.Role == "assistant" && message.RequestID != "" {
+			archived[message.RequestID] = true
+		}
+	}
+	return newWorkspaceEventWindow(snap.Actions, settled, archived)
+}
+
+func newWorkspaceEventWindow(actions []Action, settled, archived map[string]bool) *workspaceEventWindow {
+	w := &workspaceEventWindow{
+		owners: map[string]string{}, unique: map[string]string{}, pending: map[[2]string]bool{},
+		settled: settled, archived: archived,
+	}
+	for i := range actions {
+		a := &actions[i]
+		if _, exists := w.unique[a.CallID]; exists {
+			w.unique[a.CallID] = ""
+		} else {
+			w.unique[a.CallID] = a.RequestID
+		}
+		if a.Result == nil {
+			w.pending[[2]string{a.RequestID, a.CallID}] = true
+		}
+	}
+	return w
+}
 
 // WorkspaceEvents preserves request/call ownership before trimming metadata.
 // The same projection is used for lightweight and provenance-checked reads.
 func WorkspaceEvents(snap Snapshot, settled, archived map[string]bool) []Event {
-	callKey := func(request, call string) string { return request + "\x00" + call }
-	pending := map[string]bool{}
-	unique := map[string]string{}
-	for _, a := range snap.Actions {
-		if _, exists := unique[a.CallID]; exists {
-			unique[a.CallID] = ""
-		} else {
-			unique[a.CallID] = a.RequestID
-		}
-		if a.Result == nil {
-			pending[callKey(a.RequestID, a.CallID)] = true
-		}
+	if len(snap.Events) == 0 {
+		return []Event{}
 	}
-	var metadata, live []Event
-	current := ""
-	owners := map[string]string{}
+	w := newWorkspaceEventWindow(snap.Actions, settled, archived)
 	for _, e := range snap.Events {
-		if e.Type == "task_claimed" {
-			continue
-		}
-		raw, ok := e.Data.(json.RawMessage)
-		if !ok {
-			raw, _ = json.Marshal(e.Data)
-		}
-		var identity struct {
-			Request string `json:"request_id"`
-			Call    string `json:"call_id"`
-		}
+		w.add(e)
+	}
+	return w.events()
+}
+
+func (w *workspaceEventWindow) add(e Event) {
+	if e.Type == "task_claimed" {
+		return
+	}
+	var raw json.RawMessage
+	switch data := e.Data.(type) {
+	case nil:
+	case json.RawMessage:
+		raw = data
+	case snapshotJSON:
+		raw = json.RawMessage(data)
+	default:
+		raw, _ = json.Marshal(data)
+	}
+	var identity struct {
+		Request string `json:"request_id"`
+		Call    string `json:"call_id"`
+	}
+	if len(raw) != 0 {
+		// Data can also be scalar or contain non-identity fields.
 		_ = json.Unmarshal(raw, &identity)
-		request, call := identity.Request, identity.Call
-		if e.Type == "model_request" {
-			current = request
+	}
+	request, call := identity.Request, identity.Call
+	if e.Type == "model_request" {
+		w.current = request
+	}
+	if e.Type == "action_started" {
+		if request == "" {
+			request = w.current
 		}
-		if e.Type == "action_started" {
-			if request == "" {
-				request = current
-			}
-			owners[call] = request
-		}
-		if request == "" && call != "" {
-			request = owners[call]
-			if request == "" {
-				request = unique[call]
-			}
-		}
-		if request == "" && e.Type == "model_error" {
-			request = current
-		}
-		if e.Type == "model_stream" && (settled[request] || archived[request]) {
-			continue
-		}
-		if (e.Type == "tool_output" || e.Type == "tool_progress" || e.Type == "mcp_progress") && (request == "" || !pending[callKey(request, call)]) {
-			continue
-		}
-		// Annotate the projection before trimming metadata so repeated call IDs keep
-		// their original request owner even when action_started leaves the tail.
-		if request != "" && request != identity.Request {
-			var data map[string]json.RawMessage
-			if json.Unmarshal(raw, &data) == nil && len(data) > 0 {
-				data["request_id"], _ = json.Marshal(request)
-				e.Data = data
-			}
-		}
-		switch e.Type {
-		case "task_claimed":
-			continue
-		case "model_stream":
-			if !settled[request] && !archived[request] {
-				live = append(live, e)
-			}
-		case "tool_output", "tool_progress", "mcp_progress":
-			if request != "" && pending[callKey(request, call)] {
-				live = append(live, e)
-			}
-		default:
-			metadata = append(metadata, e)
+		w.owners[call] = request
+	}
+	if request == "" && call != "" {
+		request = w.owners[call]
+		if request == "" {
+			request = w.unique[call]
 		}
 	}
-	if len(metadata) > 200 {
-		metadata = metadata[len(metadata)-200:]
+	if request == "" && e.Type == "model_error" {
+		request = w.current
 	}
+	live := false
+	switch e.Type {
+	case "model_stream":
+		if w.settled[request] || w.archived[request] {
+			return
+		}
+		live = true
+	case "tool_output", "tool_progress", "mcp_progress":
+		if request == "" || !w.pending[[2]string{request, call}] {
+			return
+		}
+		live = true
+	}
+	// Annotate before trimming so a retained output still identifies its
+	// request after action_started has left the metadata window.
+	if request != "" && request != identity.Request {
+		var data map[string]json.RawMessage
+		if json.Unmarshal(raw, &data) == nil && len(data) > 0 {
+			data["request_id"], _ = json.Marshal(request)
+			e.Data = data
+		}
+	}
+	if live {
+		w.live.push(e, 500)
+	} else {
+		w.metadata.push(e, 200)
+	}
+}
+
+func (w *workspaceEventWindow) events() []Event {
+	metadata, live := w.metadata.ordered(), w.live.ordered()
 	// Live display is a bounded tail, not a second ledger. The original events
 	// remain available through event history/export and provenance uses Load.
 	bytes, start := 0, len(live)
-	for start > 0 && len(live)-start < 500 {
+	for start > 0 {
 		raw, _ := json.Marshal(live[start-1])
 		if bytes+len(raw) > 256*1024 {
 			break

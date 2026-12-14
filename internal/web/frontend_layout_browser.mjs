@@ -33,6 +33,31 @@ async function screenshot(name){
   await page.screenshot({path:path.join(output,filename)});
   report.screenshots.push(filename);
 }
+// Use the same native disclosure and reconciliation path as a keyboard/touch user.
+async function menuAction(container,name){
+  const action=container.locator('[data-action="'+name+'"]').first();
+  const menu=action.locator('xpath=ancestor::details[1]');
+  assert.equal(await menu.count(),1,'secondary action must live in a native disclosure: '+name);
+  const id=await menu.getAttribute('id');assert.ok(id,'action menu requires stable identity');
+  if(!await menu.evaluate(element=>element.open))await menu.locator(':scope > summary').click();
+  await page.evaluate(async()=>{
+    const [{state},{renderPage},{redraw}]=await Promise.all([import('/app.js'),import('/views.js'),import('/interactions.js')]);
+    redraw(state,renderPage(state),true);
+  });
+  assert.equal(await page.locator('[id="'+id+'"]').evaluate(element=>element.open),true,'render closed an expanded action menu');
+  await action.click();
+}
+async function overviewMetrics(){
+  return page.evaluate(()=>{
+    const rect=selector=>document.querySelector(selector).getBoundingClientRect().toJSON();
+    const rows=[...document.querySelectorAll('.recent .session-row')];
+    return {theme:document.documentElement.dataset.theme,form:rect('.new-run'),goal:rect('#new-goal'),
+      rows:rows.map(element=>element.getBoundingClientRect().height),
+      goalResize:getComputedStyle(document.getElementById('new-goal')).resize,
+      disclosures:rows.map(element=>({id:element.querySelector('details')?.id,open:element.querySelector('details')?.open})),
+      fileInput:document.getElementById('input-files')?.type};
+  });
+}
 async function readyRun(){
   await page.waitForFunction(async id=>{
     const {state}=await import('/app.js');
@@ -40,12 +65,12 @@ async function readyRun(){
   },ids[0]);
   await frame(page);
 }
-async function resetScroll(){
-  await page.evaluate(()=>{
+async function resetScroll(resetTabs=true){
+  await page.evaluate(resetTabs=>{
     document.getElementById('workspace').scrollTo({top:0,left:0,behavior:'instant'});
     window.scrollTo({top:0,left:0,behavior:'instant'});
-    document.querySelector('.task-tabs')?.scrollTo({left:0,behavior:'instant'});
-  });
+    if(resetTabs)document.querySelector('.task-tabs')?.scrollTo({left:0,behavior:'instant'});
+  },resetTabs);
   await frame(page);
 }
 async function layout(){
@@ -131,6 +156,15 @@ try{
     });
     assert.ok(positions.stats.top>=positions.intro.bottom&&positions.form.top>=positions.stats.bottom);
     assert.ok(Math.abs(positions.form.top-positions.recent.top)<2,'overview panels must share a baseline');
+    const density=await overviewMetrics();
+    assert.ok(density.form.height<=550,'creation form remains unnecessarily tall: '+JSON.stringify(density));
+    assert.ok(density.goal.height>=100&&density.goal.height<=120,'goal editor lost its balanced default size');
+    assert.equal(density.goalResize,'vertical','goal must retain native resize');
+    assert.ok(density.rows.length>0&&density.rows.every(height=>height>=60&&height<=84),'recent sessions are not compact: '+JSON.stringify(density));
+    assert.ok(density.disclosures.every(menu=>menu.id&&!menu.open),'recent actions must start collapsed with stable identity');
+    assert.equal(new Set(density.disclosures.map(menu=>menu.id)).size,density.disclosures.length,'recent menu identities collide');
+    assert.equal(density.fileInput,'file');
+    report.checks.push({kind:'overview-density',...density});
     await screenshot('overview-'+theme);
   }
 
@@ -148,10 +182,39 @@ try{
       await page.selectOption('#theme-select',theme);await resetScroll();
       const observation=await layout();checkLayout(observation,label);
       assert.equal(observation.background,themes[theme]);
+      if(viewport.width===390){
+        assert.ok(observation.pane.top<=390,'narrow first screen still loses too much reading space: '+JSON.stringify(observation));
+        assert.ok(observation.heading.height<=64,'reader tools still occupy two bulky rows');
+        const navigation=await page.locator('.rail nav').evaluate(element=>[...element.querySelectorAll('a')].map(link=>{
+          const bounds=link.getBoundingClientRect();return {text:link.textContent.trim(),width:link.clientWidth,scrollWidth:link.scrollWidth,left:bounds.left,right:bounds.right};
+        }));
+        assert.equal(navigation.length,6);assert.ok(navigation.every(link=>link.width+1>=link.scrollWidth&&link.left>=0&&link.right<=observation.width+1),'narrow navigation clips a label');
+        report.checks.push({kind:'narrow-reading',theme,paneTop:observation.pane.top,headerHeight:observation.heading.height,navigation});
+      }
       report.views.push(observation);
       await screenshot('run-'+label);
     }
   }
+
+  stage('single-character user message hover and keyboard action geometry');
+  await page.setViewportSize({width:1440,height:1000});await page.selectOption('#theme-select','paper');
+  const shortMessage=page.locator('.conversation .message[data-message-id="p0-history-118"]');
+  await shortMessage.scrollIntoViewIfNeeded();await shortMessage.hover();await frame(page);
+  const shortActions=shortMessage.locator('.message-actions button');assert.equal(await shortActions.count(),3);
+  for(let i=0;i<3;i++){
+    if(i===0)await shortActions.nth(0).focus();else await page.keyboard.press('Tab');
+    assert.equal(await shortActions.nth(i).evaluate(element=>element===document.activeElement),true,'message action is outside keyboard order');
+    const action=await shortActions.nth(i).evaluate(element=>{
+      const bounds=element.getBoundingClientRect(),body=element.closest('.message').querySelector('.markdown').getBoundingClientRect();
+      return {action:element.dataset.action,bounds:bounds.toJSON(),body:body.toJSON(),hit:element.contains(document.elementFromPoint(bounds.x+bounds.width/2,bounds.y+bounds.height/2))};
+    });
+    assert.ok(action.hit&&action.bounds.top>=action.body.bottom-1,'short message actions overlap its text or lose pointer access: '+JSON.stringify(action));
+  }
+  await shortActions.nth(0).click();assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),'好');
+  await shortActions.nth(1).click();assert.match(await page.evaluate(()=>navigator.clipboard.readText()),/message=p0-history-118/);
+  await page.waitForFunction(()=>document.getElementById('notice').hidden);
+  await screenshot('short-message-actions');
+  report.checks.push({kind:'short-message-actions',hoverHit:true,keyboardOrder:true,copyBody:true,copyLink:true});
 
   stage('right composer drafts, attachments and real queued receipt');
   await page.setViewportSize({width:1440,height:1000});await page.selectOption('#theme-select','paper');
@@ -199,7 +262,7 @@ try{
   report.checks.push({kind:'composer',draftAcrossTabs:true,attachmentAcrossTabs:true,operation:ack.operation_id,queued:true});
 
   stage('notice flow, SSE identity and independent reader height');
-  await page.locator('.task-file-actions [data-action="copy-link"]').click();
+  await menuAction(page.locator('.task-file-actions'),'copy-link');
   await page.waitForFunction(()=>!document.getElementById('notice').hidden);
   const before=await page.evaluate(()=>{
     window.__layoutNotice=document.getElementById('notice');
@@ -231,6 +294,23 @@ try{
   await page.locator('.task-exploration [data-action="task-tab"]').click();
   await page.waitForSelector('.exploration-view');
   await screenshot('full-exploration');
+  stage('native graph type disclosure survives local filtering and restores keyboard focus');
+  const types=page.locator('.exploration-view .exploration-types');
+  const typeID=await types.getAttribute('id');assert.ok(typeID);
+  assert.equal(await types.evaluate(element=>element.open),false);
+  await types.locator(':scope > summary').focus();await page.keyboard.press('Enter');
+  await page.locator('.exploration-type-list [data-command="kind"][data-kind="child_report"]').click();
+  assert.equal(await types.getAttribute('id'),typeID);
+  assert.equal(await types.evaluate(element=>element.open),true,'local graph replacement lost disclosure state');
+  assert.equal(await page.evaluate(()=>document.activeElement?.dataset.kind),'child_report','local graph filtering lost keyboard focus');
+  assert.equal(await page.locator('.exploration-type-list [data-kind="child_report"]').getAttribute('aria-pressed'),'true');
+  assert.match(await types.locator(':scope > summary').innerText(),/子报告/,'selected type is absent from the collapsed summary');
+  await types.locator(':scope > summary').focus();await page.keyboard.press('Enter');
+  assert.equal(await types.evaluate(element=>element.open),false);
+  await page.locator('.exploration-legend [data-command="kind"][data-kind=""]').click();
+  assert.equal(await types.evaluate(element=>element.open),false);
+  report.checks.push({kind:'graph-type-disclosure',stableIdentity:true,localOpenState:true,keyboardFocus:true,selectedSummary:true});
+
   stage('long report dialog keeps its close action reachable after scrolling');
   await page.locator('.exploration-legend [data-command="kind"][data-kind=""]').click();
   for(const width of [1440,390]){
@@ -268,19 +348,83 @@ try{
   await page.locator('#task-tab-activity').click();await readyRun();await resetScroll();
 
   stage('finite motion and reduced-motion dialog');
-  await page.locator('.task-file-actions [data-action="session-rename"]').click();
+  await menuAction(page.locator('.task-file-actions'),'session-rename');
   await page.waitForSelector('#session-title');
   const normal=await page.locator('#detail-dialog').evaluate(el=>({name:getComputedStyle(el).animationName,duration:getComputedStyle(el).animationDuration}));
   assert.equal(normal.name,'detail-enter');assert.ok(parseFloat(normal.duration)>0&&parseFloat(normal.duration)<=.2);
   await page.locator('#close-dialog').click();
   await page.emulateMedia({reducedMotion:'reduce'});
-  await page.locator('.task-file-actions [data-action="session-rename"]').click();
+  await menuAction(page.locator('.task-file-actions'),'session-rename');
   await page.waitForSelector('#session-title');
   const reduced=await page.evaluate(()=>({matches:matchMedia('(prefers-reduced-motion: reduce)').matches,dialog:getComputedStyle(document.getElementById('detail-dialog')).animationName,nav:getComputedStyle(document.querySelector('a[data-page="history"]')).transitionDuration}));
   assert.ok(reduced.matches);assert.equal(reduced.dialog,'none');assert.ok(reduced.nav.split(',').every(duration=>parseFloat(duration)===0));
   await screenshot('reduced-motion-dialog');await page.locator('#close-dialog').click();
   await page.emulateMedia({reducedMotion:'no-preference'});
   report.checks.push({kind:'motion',normal,reduced});
+
+  stage('inside-task panels at desktop and narrow widths');
+  for(const width of [1440,390]){
+    await page.setViewportSize({width,height:width===1440?1000:844});
+    for(const tab of ['planner','assets','evidence','artifacts','result','events']){
+      const previousRead=await page.evaluate(async()=>{const {state}=await import('/app.js');return state.workspaceReadAt});
+      const workspaceRead=page.waitForResponse(response=>{
+        const url=new URL(response.url());
+        return url.pathname==='/api/runs/'+ids[0]&&url.searchParams.get('view')==='workspace'&&url.searchParams.get('tab')===tab&&response.status()===200;
+      });
+      await page.locator('#task-tab-'+tab).click();await (await workspaceRead).finished();
+      await page.waitForFunction(async({tab,previousRead})=>{
+        const {state}=await import('/app.js');
+        return state.taskTab===tab&&state.workspaceReadAt!==previousRead&&!state.runLoading&&!state.eventsLoading&&!state.catalogLoading;
+      },{tab,previousRead});
+      await page.waitForSelector('.task-tab-panel[aria-labelledby="task-tab-'+tab+'"]');
+      await resetScroll(false);
+      const current=await page.locator('#task-tab-'+tab).evaluate(element=>{
+        const bounds=element.getBoundingClientRect(),tabs=element.closest('.task-tabs').getBoundingClientRect();
+        return {visible:bounds.left>=tabs.left-1&&bounds.right<=tabs.right+1,current:element.getAttribute('aria-current')};
+      });
+      assert.ok(current.visible&&current.current==='page','active task tab is not visible: '+tab);
+      const panel=await page.locator('.task-tab-panel').evaluate(element=>{
+        const owner=document.getElementById('workspace'),rect=element.getBoundingClientRect();
+        return {width:innerWidth,documentWidth:document.documentElement.scrollWidth,
+          workspaceWidth:owner.clientWidth,workspaceScrollWidth:owner.scrollWidth,panel:rect.toJSON(),text:element.innerText.length};
+      });
+      assert.ok(panel.text>0&&panel.panel.width>=240,'task panel content collapsed: '+tab);
+      assert.ok(panel.documentWidth<=width+2&&panel.workspaceScrollWidth<=panel.workspaceWidth+2,'task panel overflows: '+tab+' '+JSON.stringify(panel));
+      if(tab==='planner'){
+        const card=await page.locator('[data-plan-task="todo-ready"]').evaluate(element=>element.getBoundingClientRect().height);
+        assert.ok(card>=100&&card<=180,'ordinary planner task remains excessively tall: '+card);
+        const longGoalPresent=await page.locator('.plan-goal').filter({hasText:'continuous-dependency-goal-'}).count()>0;assert.ok(longGoalPresent,'long-goal fixture is missing');
+        report.checks.push({kind:'planner-density',width,cardHeight:card,longGoalPresent});
+      }
+      if(tab==='assets'){
+        const top=await page.locator('.exploration-view .exploration-canvas').evaluate(element=>element.getBoundingClientRect().top);
+        assert.ok(top<=(width===1440?600:780),'graph tools still displace the canvas: '+top);
+        assert.equal(await page.locator('.exploration-node[data-id="goal"] .exploration-node-state').innerText(),'记录状态：运行中','graph root must identify persisted state rather than imply live execution');
+        const recordedState=page.locator('.exploration-view > p.note').filter({hasText:/^记录状态：/});assert.equal(await recordedState.count(),1,'graph footer must expose one recorded-state summary');
+        assert.match(await recordedState.innerText(),/^记录状态：运行中 · 阶段验收：/,'graph footer must use the same recorded-state label');
+        report.checks.push({kind:'graph-density',width,canvasTop:top,recordedStateLabeled:true});
+      }
+      if(tab==='events'){
+        const details=page.locator('.timeline-source-details');
+        assert.equal(await details.evaluate(element=>element.open),false,'source identities should start collapsed');
+        assert.match(await details.locator(':scope > summary').innerText(),/联合来源[\s\S]*未核实/,'unconfirmed sources disappeared from the visible summary');
+        const read=await page.locator('[data-action="joint-history"]').evaluate(element=>element.getBoundingClientRect().toJSON());
+        assert.ok(read.bottom<=(width===390?560:400),'timeline reading remains buried under source metadata');
+        report.checks.push({kind:'timeline-density',width,readButton:read});
+      }
+      assert.equal(await page.locator('#message-form').count(),0,'non-reader panel mounted a second composer');
+      report.checks.push({kind:'task-panel',tab,...panel});
+      await screenshot('inside-'+tab+'-'+width);
+    }
+    await page.locator('#task-tab-activity').click();await readyRun();await resetScroll();
+    if(width===390){
+      await page.locator('.task-context [data-action="continue"]').click();await frame(page);
+      assert.equal(await page.evaluate(()=>document.activeElement?.id),'message-content','write shortcut did not focus the existing editor');
+      assert.equal(await page.locator('#message-content').count(),1,'write shortcut created a duplicate editor');
+      report.checks.push({kind:'narrow-write-shortcut',existingEditorFocused:true});
+    }
+  }
+  await page.setViewportSize({width:1440,height:1000});await resetScroll();
 
   stage('capability navigation and return to reader');
   for(const [tab,title,selector]of [['provider','模型与 API','.provider-settings-page'],['tools','MCP 管理','.mcp-management'],['skills','Skill 管理','#skill-root-config']]){
@@ -301,7 +445,7 @@ try{
   await page.locator('a[data-page="overview"]').click();
   const renameRow=page.locator('.recent .session-row').first();
   const renameID=await renameRow.locator('.run-card').getAttribute('data-id');
-  await renameRow.locator('[data-action="session-rename"]').click();
+  await menuAction(renameRow,'session-rename');
   await page.locator('#session-title').fill(longTitle);
   const renameResponse=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/runs/'+renameID&&response.request().method()==='PATCH');
   await page.locator('#session-name-form button').click();

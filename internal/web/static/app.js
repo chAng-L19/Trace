@@ -69,7 +69,15 @@ function modelConnection(result={}){
   el.textContent=text;el.dataset.status=status;el.title=text+'\n'+detail;
 }
 function renderRunCount(){
-  const running=$('#running-count');if(running){running.textContent=state.runsLoaded===false?'正在读取任务':state.listError?'任务状态待更新':state.runs.filter(r=>r.status==='running').length+' 正在运行'+(state.runs.some(r=>r.status==='waiting_tool')?' · '+state.runs.filter(r=>r.status==='waiting_tool').length+' 等待结果':'');running.dataset.active=String(state.runs.some(r=>r.status==='running'))}
+  const running=$('#running-count');if(!running)return;
+  // The overview already has primary-session counts. Keep list failures and
+  // loading visible here, but don't repeat a differently scoped global total.
+  const pendingText=state.runsLoaded===false?'正在读取任务':state.listError?'任务状态待更新':'';
+  running.hidden=state.page==='overview'&&!pendingText;
+  if(running.hidden)return;
+  const executing=state.runs.filter(r=>r.status==='running').length,waiting=state.runs.filter(r=>r.status==='waiting_tool').length;
+  running.textContent=pendingText||executing+' 正在运行'+(waiting?' · '+waiting+' 等待结果':'');
+  running.dataset.active=String(!pendingText&&executing>0);
 }
 function render(force=false){
   const info=state.page==='settings'?{provider:['模型与 API','07 / MODEL CONNECTION'],tools:['MCP 管理','08 / MCP'],local:['MCP 管理','08 / MCP'],skills:['Skill 管理','09 / SKILLS']}[state.settingTab]:pageInfo[state.page]||pageInfo.overview;$('#page-title').textContent=info[0];$('#section-code').textContent=info[1].split(' / ').slice(1).join(' / ')||info[1];

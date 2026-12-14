@@ -35,8 +35,25 @@ for(const [totals,count,reads] of [
     assert.ok(reads,'task tabs must not read actions when artifacts total is present');
     actionReads++;return tabActions;
   }}});
-  assert.equal(html.match(/id="task-tab-artifacts"[^>]*>报告与文件 · (\d+)<\/button>/)?.[1],String(count),JSON.stringify(totals));
+  assert.equal(html.match(/id="task-tab-artifacts"[^>]*>报告与文件<span class="tab-count">(\d+)<\/span><\/button>/)?.[1],String(count),JSON.stringify(totals));
   assert.equal(actionReads,reads);
+}
+
+// An explicit inactive execution changes only presentation, never durable run state.
+for(const recorded of ['running','waiting_tool']){
+  for(const execution of [false,true,undefined]){
+    const current=Object.freeze({...run,status:recorded,...(execution===undefined?{}:{execution_active:execution})});
+    const detail=renderPage({...state,page:'history',snap:{...snap,run:current}});
+    const heading=detail.slice(detail.indexOf('class="task-title-row"'),detail.indexOf('class="task-context"'));
+    if(execution===false){
+      assert.match(heading,/class="status dormant"/);assert.match(heading,/当前未执行，可恢复/);
+      assert.match(heading,/data-action="resume"[^>]*>恢复运行/);
+    }else{
+      assert.doesNotMatch(heading,/status dormant/);assert.match(heading,new RegExp('class="status '+recorded+'"'));
+      assert.match(heading,/data-action="resume"[^>]*disabled/);
+    }
+    assert.equal(current.status,recorded);
+  }
 }
 
 const history=renderPage({...state,page:'history'});

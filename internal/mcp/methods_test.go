@@ -92,6 +92,39 @@ func TestDiscoverCapabilitiesAndMethodIDs(t *testing.T) {
 	}
 }
 
+func TestDiscoverBridgeLifecycle(t *testing.T) {
+	resourcesOnly := func(t *testing.T) *Client {
+		t.Helper()
+		return methodClient(t, map[string]any{"resources": map[string]any{}}, func(http.ResponseWriter, *http.Request, request) {
+			t.Error("resource-only discovery sent an RPC")
+		})
+	}
+	t.Run("cancel", func(t *testing.T) {
+		c := resourcesOnly(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		tools, err := c.Discover(ctx)
+		if !errors.Is(err, context.Canceled) || tools != nil || c.Status().InterfaceCount != 0 {
+			t.Fatalf("cancelled discovery: count=%d err=%v", len(tools), err)
+		}
+		tools, err = c.Discover(context.Background())
+		if err != nil || len(tools) != 3 || c.Status().InterfaceCount != 3 {
+			t.Fatalf("fresh discovery after cancellation: count=%d err=%v", len(tools), err)
+		}
+	})
+	t.Run("close", func(t *testing.T) {
+		c := resourcesOnly(t)
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+		tools, err := c.Discover(context.Background())
+		status := c.Status()
+		if err == nil || tools != nil || status.InterfaceCount != 0 || status.State != "closed" {
+			t.Fatal("closed client published a bridge catalog or changed status")
+		}
+	})
+}
+
 func TestMethodPaginationArgumentsAndRawResults(t *testing.T) {
 	var calls []string
 	c := methodClient(t, map[string]any{"resources": map[string]any{}, "prompts": map[string]any{}}, func(w http.ResponseWriter, _ *http.Request, rpc request) {

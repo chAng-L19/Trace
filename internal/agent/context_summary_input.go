@@ -85,10 +85,7 @@ func summaryInput(s *Snapshot, previous string, start int, ends []int, target, l
 	}
 	// Call IDs may be reused later: bind each result to its preceding call, not
 	// a final map of all calls. Keep projected receipt provenance for paged reads.
-	sources := make(map[string]*Message, len(s.Messages))
-	for i := range s.Messages {
-		sources[s.Messages[i].ID] = &s.Messages[i]
-	}
+	var sources map[string]*Message
 	type readBinding struct {
 		source   *Message
 		paged    bool
@@ -123,6 +120,14 @@ func summaryInput(s *Snapshot, previous string, start int, ends []int, target, l
 				Offset, Limit *int
 			}
 			if json.Unmarshal([]byte(call.Arguments), &args) == nil {
+				// Only session_read starts a source chain. Its first lookup may
+				// refer to a message from before the previous summary.
+				if sources == nil {
+					sources = make(map[string]*Message, len(s.Messages))
+					for j := range s.Messages {
+						sources[s.Messages[j].ID] = &s.Messages[j]
+					}
+				}
 				reads[call.ID] = readBinding{source: sources[args.MessageID], paged: args.Offset != nil || args.Limit != nil}
 			}
 		}
@@ -133,7 +138,6 @@ func summaryInput(s *Snapshot, previous string, start int, ends []int, target, l
 			if binding.artifact != nil {
 				m.Content = summaryArtifactReadContent(m.Content, *binding.artifact)
 				if m.Content != original {
-					sources[m.ID] = &m
 					projected[m.ID] = true
 					roots[m.ID] = binding.artifact.source.root
 					rootHashes[m.ID] = binding.artifact.source.rootHash
@@ -154,13 +158,16 @@ func summaryInput(s *Snapshot, previous string, start int, ends []int, target, l
 				// Preserve the source chain even before start. Direct pages of
 				// assistant Content and ordinary tool data remain ordinary bytes.
 				if m.Content != original {
-					sources[m.ID] = &m
 					projected[m.ID] = binding.source.Thinking != "" || projected[binding.source.ID]
 					if projected[m.ID] {
 						roots[m.ID] = root
 						rootHashes[m.ID] = rootHashes[binding.source.ID]
 					}
 				}
+			}
+			if m.Content != original {
+				view := m
+				sources[m.ID] = &view
 			}
 			if projected[m.ID] {
 				var result ToolResult

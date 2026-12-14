@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import {createWorkerCapacity} from './static/worker-capacity.js';
 import {createSearchSourceProbe} from './static/search-source-probe.js';
 
-let run='root',requests=[],el={};
+function capacityElement(){
+ const readAt={textContent:''};
+ return {textContent:'',readAt,closest(selector){
+  assert.equal(selector,'dl');return {querySelector(selector){assert.equal(selector,'[data-worker-tree-read-at]');return readAt}};
+ }};
+}
+let run='root',requests=[],el=capacityElement();
 const capacity=createWorkerCapacity({api:(...args)=>new Promise(resolve=>requests.push({args,resolve})),getRun:()=>run,getElement:()=>el,schedule:()=>0,cancel:()=>{}});
 const first=capacity.refresh();capacity.refresh();assert.equal(requests.length,1);
 requests[0].resolve({root_run_id:'root',active:5,capacity:5});await new Promise(resolve=>setTimeout(resolve,0));
@@ -10,11 +16,17 @@ assert.equal(requests.length,2,'in-flight invalidation coalesces');
 run='next';const next=capacity.refresh();requests[2].resolve({root_run_id:'next',active:1,capacity:7});await next;
 requests[1].resolve({root_run_id:'root',active:3,capacity:5});await first;
 assert.match(el.textContent,/1 \/ 7/,'stale run cannot paint');
+assert.match(el.readAt.textContent,/\d{1,2}:\d{2}:\d{2}/,'last read time has its own field');
+// The planner owns the existing inline span, not the workspace definition list.
+const workspaceElement=el;
+el={closest(selector){assert.equal(selector,'dl');return null}};
+capacity.paint();assert.match(el.textContent,/整树 Worker 1 \/ 7 · 最近读取/,'planner inline capacity remains renderable');
+el=workspaceElement;capacity.paint();assert.equal(el.textContent,'1 / 7','returning to workspace keeps a separate count');
 assert.equal(requests[0].args[0],'/runs/root/worker-capacity');
 // Foreground reads release the server display gate from a background scan;
 // late abort completion and old navigation must not clear a newer owner.
 {
- let selected='root',calls=[],timers=[],view={},finishFirst,finishSecond,finishOld;
+ let selected='root',calls=[],timers=[],view=capacityElement(),finishFirst,finishSecond,finishOld;
  const capacity=createWorkerCapacity({api:(...args)=>new Promise(resolve=>calls.push({args,resolve})),getRun:()=>selected,getElement:()=>view,schedule:fn=>{const timer={fn};timers.push(timer);return timer},cancel:timer=>{if(timer)timer.cancelled=true}});
  const seed=capacity.refresh();calls[0].resolve({root_run_id:'root',active:2,capacity:5});await seed;
  const old=capacity.refresh();

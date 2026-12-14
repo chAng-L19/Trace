@@ -3,6 +3,7 @@ package web
 import (
 	"encoding/json"
 	"testing"
+	"time"
 
 	"trace/internal/agent"
 )
@@ -183,5 +184,47 @@ func TestWorkspaceProjectionDoesNotExposeRequestMessageReferences(t *testing.T) 
 	}
 	if len(got.Requests) != 1 || len(got.Requests[0].MessageRefs) != 0 {
 		t.Fatalf("internal message references leaked to workspace: %s", raw)
+	}
+}
+
+func TestWorkspaceHistoricalBoundariesBeforePaging(t *testing.T) {
+	at := time.Unix(10, 0)
+	snap := agent.Snapshot{
+		Messages: []agent.Message{
+			{ID: "q", Role: "user"},
+			{ID: "dup", Role: "user"},
+			{ID: "first", Role: "assistant", Content: "same", CreatedAt: at},
+			{ID: "dup", Role: "user"},
+			{ID: "context", Role: "system"},
+			{ID: "second", Role: "assistant", Content: "same", CreatedAt: at},
+			{ID: "reply", Role: "tool"},
+		},
+		Requests: []agent.ModelRequest{
+			{ID: "one", Messages: []agent.Message{{ID: "q"}}},
+			{ID: "two", Messages: []agent.Message{{ID: "dup"}, {ID: "q"}}},
+			{ID: "late", CreatedAt: at.Add(time.Second)},
+			{ID: "after", Messages: []agent.Message{{ID: "second"}}},
+		},
+	}
+	for _, id := range []string{"two", "one", "after", "late"} {
+		snap.Responses = append(snap.Responses, agent.ResponseRecord{RequestID: id, Response: agent.ModelResponse{Content: "same"}})
+	}
+	for _, tc := range []struct{ target, want string }{{"first", "one"}, {"second", "two"}, {"reply", "two"}} {
+		projected, err := workspaceSnapshotPage(snap, agent.MessagePageQuery{Around: tc.target, Limit: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		view := projected.(workspaceView)
+		if len(view.Messages) != 1 || view.Messages[0].ID != tc.target || view.Messages[0].RequestID != tc.want || view.MessagesPage.Total != len(snap.Messages) {
+			t.Fatalf("wrong page for %s: %+v", tc.target, view.Messages)
+		}
+	}
+	if snap.Messages[2].RequestID != "" || snap.Messages[5].RequestID != "" || snap.Messages[6].RequestID != "" || len(snap.Requests[1].Messages) != 2 {
+		t.Fatal("historical binding mutated the source")
+	}
+	// A candidate with no known boundary competes with the bounded one.
+	snap.Requests[2].CreatedAt = at
+	if view := workspaceSnapshot(snap).(workspaceView); view.Messages[2].RequestID != "" || view.Messages[5].RequestID != "" || view.Messages[6].RequestID != "" {
+		t.Fatal("guessed an ambiguous owner")
 	}
 }

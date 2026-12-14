@@ -4,7 +4,9 @@ package agent
 // derive accounting after projection, not by reselecting original sections.
 // This is an index into the single archived request, never a second ledger.
 import (
+	"bytes"
 	"encoding/json"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,8 +59,8 @@ func buildContextManifest(s *Snapshot, request ModelRequest, registered ...[]Too
 		Messages []requestWireMessage `json:"messages"`
 		Tools    []ToolDefinition     `json:"tools,omitempty"`
 	}{wire, request.Tools})
-	out := &ContextManifest{Boundary: "provider_messages_tools", Hash: promptHash(string(payload)), Bytes: len(payload), MessageCount: len(wire), ToolCount: len(request.Tools), CompactionID: request.CompactionID, PlannerThrough: request.PlannerThrough}
-	projected := map[string]Message{}
+	out := &ContextManifest{Boundary: "provider_messages_tools", Hash: contextJSONHash(payload), Bytes: len(payload), MessageCount: len(wire), ToolCount: len(request.Tools), CompactionID: request.CompactionID, PlannerThrough: request.PlannerThrough}
+	projected := make(map[string]*Message, len(wire))
 	summarySources := map[string]bool{}
 	if request.Purpose == "context_summary" {
 		for _, c := range s.Compactions {
@@ -71,44 +73,62 @@ func buildContextManifest(s *Snapshot, request ModelRequest, registered ...[]Too
 	}
 	for i, message := range request.Messages {
 		data, _ := json.Marshal(wire[i])
-		out.Parts = append(out.Parts, ContextManifestPart{Kind: "message", Index: i, ID: message.ID, Bytes: len(data), Hash: promptHash(string(data))})
+		out.Parts = append(out.Parts, ContextManifestPart{Kind: "message", Index: i, ID: message.ID, Bytes: len(data), Hash: contextJSONHash(data)})
 		for _, attachment := range message.Attachments {
 			if attachment.Delivery == "native_image" && attachment.dataURL == "" {
 				out.Boundary = "canonical_messages_tools_before_image_hydration"
 			}
 		}
 		if message.ID != "" {
-			projected[message.ID] = message
+			projected[message.ID] = &request.Messages[i]
 		}
-		out.Sections = append(out.Sections, manifestMessageSections(s, message, i)...)
 	}
 	selected := map[string]bool{}
 	for i, tool := range request.Tools {
 		data, _ := json.Marshal(tool)
-		out.Parts = append(out.Parts, ContextManifestPart{Kind: "tool_schema", Index: i, ID: tool.Function.Name, Bytes: len(data), Hash: promptHash(string(data))})
+		out.Parts = append(out.Parts, ContextManifestPart{Kind: "tool_schema", Index: i, ID: tool.Function.Name, Bytes: len(data), Hash: contextJSONHash(data)})
 		selected[tool.Function.Name] = true
 	}
 	out.FramingBytes = out.Bytes
 	for _, part := range out.Parts {
 		out.FramingBytes -= part.Bytes
 	}
-	for _, source := range s.Messages {
+	firstUser, lastUser := "", ""
+	for i := range s.Messages {
+		source := &s.Messages[i]
+		if source.Role == "user" {
+			if firstUser == "" {
+				firstUser = source.ID
+			}
+			lastUser = source.ID
+		}
 		got, present := projected[source.ID]
-		if present && valueHash(source) == valueHash(got) {
+		if present && reflect.DeepEqual(source, got) {
 			continue
 		}
 		data, _ := json.Marshal(source)
-		omission := ContextOmission{Kind: "history_message", ID: source.ID, Reason: "history_not_in_request", SourceBytes: len(data), SourceHash: promptHash(string(data))}
+		// Both sides are typed Messages. Compare their persisted JSON, which
+		// ignores hydrated image URLs and omits empty slices, not their wire view.
+		var view []byte
+		if present {
+			view, _ = json.Marshal(got)
+			if bytes.Equal(data, view) {
+				continue
+			}
+		}
+		omission := ContextOmission{Kind: "history_message", ID: source.ID, Reason: "history_not_in_request", SourceBytes: len(data), SourceHash: contextJSONHash(data)}
 		if summarySources[source.ID] {
 			omission.Reason = "summary_source_not_individual_message"
 		} else if request.CompactionID != "" {
 			omission.Reason = "history_represented_by_compaction"
 		}
 		if present {
-			data, _ = json.Marshal(got)
-			omission.Reason, omission.ProjectedBytes, omission.ProjectedHash = "message_projected", len(data), promptHash(string(data))
+			omission.Reason, omission.ProjectedBytes, omission.ProjectedHash = "message_projected", len(view), contextJSONHash(view)
 		}
 		out.Omissions = append(out.Omissions, omission)
+	}
+	for i, message := range request.Messages {
+		out.Sections = append(out.Sections, manifestMessageSections(s, message, i, firstUser, lastUser)...)
 	}
 	for _, definitions := range registered {
 		for _, tool := range definitions {
@@ -190,7 +210,7 @@ func buildContextManifest(s *Snapshot, request ModelRequest, registered ...[]Too
 	return out
 }
 
-func manifestMessageSections(s *Snapshot, message Message, index int) []ContextManifestSection {
+func manifestMessageSections(s *Snapshot, message Message, index int, firstUser, lastUser string) []ContextManifestSection {
 	type start struct {
 		offset   int
 		name     string
@@ -216,18 +236,9 @@ func manifestMessageSections(s *Snapshot, message Message, index int) []ContextM
 		name, required = "completion_correction", true
 	}
 	if message.Role == "user" && message.ID != "" {
-		first, last := "", ""
-		for _, source := range s.Messages {
-			if source.Role == "user" {
-				if first == "" {
-					first = source.ID
-				}
-				last = source.ID
-			}
-		}
-		if message.ID == first {
+		if message.ID == firstUser {
 			name, required = "original_objective", true
-		} else if message.ID == last {
+		} else if message.ID == lastUser {
 			name, required = "latest_instruction", true
 		}
 	}

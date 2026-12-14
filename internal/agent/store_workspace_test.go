@@ -3,9 +3,12 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -314,5 +317,123 @@ func TestWorkspaceConcurrentDisplayReadsDetachAndRelease(t *testing.T) {
 	}
 	if _, ok := s.eventViews.Load(id); ok {
 		t.Fatal("unheld workspace retained full history")
+	}
+}
+
+func TestWorkspaceIndexedColdTailMatchesHeldReplay(t *testing.T) {
+	s := activityCacheStore(t, "json")
+	snap, err := s.Create("cold tail", "prompt", "hash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := snap.Run.ID
+	_, err = s.Update(id, func(v *Snapshot) error {
+		v.Messages = []Message{{ID: "answer", Role: "assistant", RequestID: "archived"}}
+		v.Responses = []ResponseRecord{{RequestID: "settled"}}
+		v.Actions = []Action{{RequestID: "old", CallID: "shared", Result: &ToolResult{}}, {RequestID: "new", CallID: "shared"}}
+		addEvent(v, "model_request", "", map[string]string{"request_id": "new"})
+		addEvent(v, "action_started", "", map[string]string{"call_id": "shared"})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var frames []Event
+	for i := 0; i < 555; i++ {
+		frames = append(frames,
+			Event{Type: "note", Data: i},
+			Event{Type: "model_stream", Data: map[string]string{"request_id": "active", "text": fmt.Sprint(i)}},
+		)
+	}
+	frames = append(frames,
+		Event{Type: "model_stream", Data: map[string]string{"request_id": "settled"}},
+		Event{Type: "model_stream", Data: map[string]string{"request_id": "archived"}},
+		Event{Type: "tool_output", Data: map[string]string{"request_id": "old", "call_id": "shared"}},
+		Event{Type: "tool_output", Data: map[string]string{"call_id": "shared", "text": "latest"}},
+	)
+	if err := s.AppendEvents(id, frames); err != nil {
+		t.Fatal(err)
+	}
+	cold, indexed, err := s.indexedWorkspace(id, true)
+	if err != nil || !indexed || len(cold.Events) != 700 {
+		t.Fatalf("cold index=%t events=%d err=%v", indexed, len(cold.Events), err)
+	}
+	// Both rings wrapped. Verify exact original data after Decoder buffer reuse.
+	var metadata, live int
+	last := 0
+	for _, event := range cold.Events {
+		if event.Sequence <= last {
+			t.Fatal("display tails are not in ledger order")
+		}
+		last = event.Sequence
+		switch event.Type {
+		case "note":
+			if string(event.Data.(json.RawMessage)) != fmt.Sprint(355+metadata) {
+				t.Fatalf("wrong metadata at %d", metadata)
+			}
+			metadata++
+		case "model_stream":
+			var data map[string]string
+			if err := json.Unmarshal(event.Data.(json.RawMessage), &data); err != nil || data["request_id"] != "active" || data["text"] != fmt.Sprint(56+live) {
+				t.Fatalf("wrong stream at %d: %v", live, err)
+			}
+			live++
+		case "tool_output":
+			if !bytes.Contains(event.Data.(json.RawMessage), []byte(`"request_id":"new"`)) || event.Sequence != cold.Run.EventSeq {
+				t.Fatal("output crossed a reused call ID or lost its original start")
+			}
+		default:
+			t.Fatalf("unexpected frame %q", event.Type)
+		}
+	}
+	if metadata != 200 || live != 499 {
+		t.Fatalf("metadata=%d live=%d", metadata, live)
+	}
+	release := s.HoldEventView(id)
+	defer release()
+	held, err := s.Workspace(id)
+	if err != nil || !reflect.DeepEqual(held.Events, cold.Events) {
+		t.Fatalf("held projection differs from indexed read: %v", err)
+	}
+	_, all, err := s.EventBatch(id, 0)
+	if err != nil || len(all) != len(frames)+2 {
+		t.Fatalf("SSE lost committed frames: %d %v", len(all), err)
+	}
+}
+
+func TestWorkspaceColdReadRejectsInvalidEventDespiteValidatedSequence(t *testing.T) {
+	s := activityCacheStore(t, "json")
+	snap, err := s.Create("bad header", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := snap.Run.ID
+	raw := `{"events":[{"sequence":1,"type":42}],"run":{"id":"` + id + `","event_seq":1}}`
+	if err := os.WriteFile(filepath.Join(s.root, id+".json"), []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ActivityWorkspace(id); err != nil {
+		t.Fatal(err)
+	}
+	var invalid *json.UnmarshalTypeError
+	if _, err := s.Workspace(id); !errors.As(err, &invalid) {
+		t.Fatalf("workspace skipped malformed event type: %v", err)
+	}
+}
+
+func TestWorkspaceEventTailKeepsByteLimitAndCompositeIdentity(t *testing.T) {
+	snap := Snapshot{
+		Actions: []Action{{RequestID: "a", CallID: "b\x00c"}},
+		Events: []Event{
+			{Sequence: 1, Type: "model_stream", Data: "before large frame"},
+			{Sequence: 2, Type: "model_stream", Data: strings.Repeat("x", 256<<10)},
+			{Sequence: 3, Type: "note"},
+			{Sequence: 4, Type: "tool_output", Data: map[string]string{"request_id": "a\x00b", "call_id": "c"}},
+			{Sequence: 5, Type: "tool_output", Data: map[string]string{"request_id": "a", "call_id": "b\x00c"}},
+		},
+	}
+	got := WorkspaceEvents(snap, nil, nil)
+	if len(got) != 2 || got[0].Sequence != 3 || got[1].Sequence != 5 {
+		t.Fatal("live tail crossed the byte boundary or conflated request/call identities")
 	}
 }

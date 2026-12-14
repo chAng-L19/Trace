@@ -125,6 +125,10 @@ func runP0Browser(t *testing.T, script string, args ...string) {
 				{ID: "task-completed", Goal: "P0 historical task", Status: "completed"},
 				{ID: "task-paused", Goal: "P0 paused task", Status: "paused"},
 			}
+			if script == "frontend_layout_browser.mjs" && n == 0 {
+				s.Messages[118].Content = "好"
+				s.Plan.Tasks[1].Goal = strings.Repeat("continuous-dependency-goal-", 14)
+			}
 			s.ChildReports = []agent.ChildReport{{ParentRunID: s.Run.ID, TaskID: "task-completed", WorkerID: workers[0].ID, SourceRunID: workers[0].RunID, Visit: 1, SourceHash: "p0-preview-source", RunStatus: agent.StatusCompleted, ResultStatus: "incomplete", CleanupStatus: "completed", Summary: "P0 inline child report", ReportPath: "/api/runs/" + workers[0].RunID + "/reports/p0-preview-source", SourceStatus: "available", Current: true}}
 			return nil
 		})

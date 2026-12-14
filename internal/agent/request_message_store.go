@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -48,6 +49,9 @@ func (s *Store) hydrateRequestMessages(snap *Snapshot) error {
 	if snap == nil {
 		return nil
 	}
+	// Like pi's session entry index, resolve a saved identity once per read.
+	// Keep only pointers into this snapshot; later loads must recheck CAS bytes.
+	decoded := make(map[string]*Message)
 	for i := range snap.Requests {
 		request := &snap.Requests[i]
 		if len(request.MessageRefs) == 0 {
@@ -55,6 +59,12 @@ func (s *Store) hydrateRequestMessages(snap *Snapshot) error {
 		}
 		messages := make([]Message, len(request.MessageRefs))
 		for j, hash := range request.MessageRefs {
+			if previous, ok := decoded[hash]; ok {
+				messages[j] = *previous
+				messages[j].ToolCalls = slices.Clone(previous.ToolCalls)
+				messages[j].Attachments = slices.Clone(previous.Attachments)
+				continue
+			}
 			raw, err := s.readRequestMessage(snap.Run.ID, hash)
 			if err != nil {
 				return fmt.Errorf("load request %s message %d: %w", request.ID, j, err)
@@ -62,6 +72,7 @@ func (s *Store) hydrateRequestMessages(snap *Snapshot) error {
 			if err = json.Unmarshal(raw, &messages[j]); err != nil {
 				return fmt.Errorf("decode request %s message %d: %w", request.ID, j, err)
 			}
+			decoded[hash] = &messages[j]
 		}
 		request.Messages = messages
 		request.MessageRefs = nil

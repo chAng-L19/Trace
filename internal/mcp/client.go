@@ -2,6 +2,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -158,7 +159,7 @@ func Dial(ctx context.Context, config Config) (*Client, error) {
 }
 
 func (c *Client) Tools(ctx context.Context) ([]Tool, error) {
-	tools := []Tool{}
+	var tools []Tool
 	cursor := ""
 	seenCursors, seenTools := map[string]bool{}, map[string]bool{}
 	for {
@@ -180,20 +181,26 @@ func (c *Client) Tools(ctx context.Context) ([]Tool, error) {
 		if page.Tools == nil {
 			return nil, errors.New("MCP tools/list omitted tools array")
 		}
-		for _, tool := range page.Tools {
+		for i := range page.Tools {
+			tool := &page.Tools[i]
 			if tool.Name == "" || seenTools[tool.Name] {
 				return nil, fmt.Errorf("invalid or duplicate MCP tool name %q", tool.Name)
 			}
-			// Shape check only: RawMessage values keep numbers such as 1e400 unparsed.
-			var schema map[string]json.RawMessage
-			if json.Unmarshal(tool.InputSchema, &schema) != nil || schema == nil {
+			// Unmarshaling the page already validated each raw JSON value.
+			// Check only its shape, without decoding or copying the schema again.
+			trimmedSchema := bytes.TrimSpace(tool.InputSchema)
+			if len(trimmedSchema) == 0 || trimmedSchema[0] != '{' {
 				return nil, fmt.Errorf("MCP tool %q has no object inputSchema", tool.Name)
 			}
 			seenTools[tool.Name] = true
 			// Routing metadata belongs to Trace, never to a tools/list response.
 			tool.Method = ""
 			tool.ID = ToolID(c.name, tool.Name)
-			tools = append(tools, tool)
+		}
+		if tools == nil {
+			tools = page.Tools
+		} else {
+			tools = append(tools, page.Tools...)
 		}
 		if page.NextCursor == "" {
 			return tools, nil
@@ -235,6 +242,13 @@ func (c *Client) call(ctx context.Context, method string, params any) (json.RawM
 	return c.exchange(ctx, method, params, true)
 }
 
+func (c *Client) checkActive(ctx context.Context) error {
+	if c.lifetime.Err() != nil {
+		return errors.New("MCP client is closed")
+	}
+	return ctx.Err()
+}
+
 func (c *Client) exchange(ctx context.Context, method string, params any, response bool) (json.RawMessage, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(c.lifetime, cancel)
@@ -246,10 +260,7 @@ func (c *Client) exchange(ctx context.Context, method string, params any, respon
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if c.lifetime.Err() != nil {
-		return nil, errors.New("MCP client is closed")
-	}
-	if err := ctx.Err(); err != nil {
+	if err := c.checkActive(ctx); err != nil {
 		return nil, err
 	}
 	req := request{JSONRPC: "2.0", Method: method, Params: params}

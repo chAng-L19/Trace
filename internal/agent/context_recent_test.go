@@ -125,3 +125,67 @@ func TestContextProjectionArtifactsComeFromExactResult(t *testing.T) {
 		t.Fatal("projection lost exact artifact references or mixed a reused call ID")
 	}
 }
+
+func compactedToolHistory(size int) (Snapshot, []ToolDefinition) {
+	read := ToolDefinition{Type: "function"}
+	read.Function.Name = "session_read"
+	s := Snapshot{Run: Run{ID: "resume", Context: ContextConfig{WindowTokens: 12000, OutputReserve: 500, KeepRecentTokens: 1800}}, Prompt: "system"}
+	s.Messages = []Message{
+		{Role: "user", Content: "original objective"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "same", Name: "read", Arguments: "{}"}}},
+		{Role: "tool", ToolCallID: "same", Content: `{"exit_code":0,"stdout":"old-body` + strings.Repeat("x", size) + `"}`},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "same", Name: "read", Arguments: `{"path":"middle"}`}}},
+		{Role: "tool", ToolCallID: "same", Content: `{"exit_code":0,"stdout":"middle observation"}`},
+		{Role: "user", Content: "new constraint"},
+		{Role: "assistant", ToolCalls: []ToolCall{{ID: "same", Name: "read", Arguments: `{ "path": "latest" }`}}},
+		{Role: "tool", ToolCallID: "same", Content: `{"exit_code":-1,"outcome_uncertain":true,"stdout":"` + strings.Repeat("y", 10000) + `"}`},
+	}
+	assignMessageIDs(&s)
+	s.Compactions = []Compaction{{ID: "prior", Status: "completed", Method: "llm_semantic", Summary: "previous findings",
+		SourceMessageIDs: []string{s.Messages[0].ID, s.Messages[1].ID, s.Messages[2].ID}, SourceHash: messageHash(s.Messages[:3]), FirstKeptMessageID: s.Messages[3].ID}}
+	return s, []ToolDefinition{read}
+}
+
+func TestContextRecentSecondCutUsesArchiveOffsets(t *testing.T) {
+	s, tools := compactedToolHistory(64 << 10)
+	s.Messages[3].Thinking = strings.Repeat("t", 16000)
+	original := string(mustSummaryJSON(t, s.Messages))
+	_, _, _, err := projectContext(&s, tools, "", "budget")
+	plan, ok := err.(*summaryNeeded)
+	if !ok || len(plan.record.SourceMessageIDs) != 5 || plan.record.FirstKeptMessageID != s.Messages[5].ID || plan.record.SourceHash != promptHash(string(mustSummaryJSON(t, s.Messages[:5]))) || plan.recovery.SourceHash != promptHash(original) {
+		t.Fatalf("second cut did not bind the exact original prefix and recovery source: %v", err)
+	}
+	text := plan.messages[1].Content
+	if !strings.Contains(text, "previous findings") || !strings.Contains(text, "middle observation") || strings.Contains(text, "old-body") || strings.Contains(text, "new constraint") {
+		t.Fatal("second summary duplicated old results or crossed the new tail")
+	}
+	plan.record.ID, plan.record.Status, plan.record.Summary = "second", "completed", "updated findings"
+	s.Compactions = append(s.Compactions, plan.record)
+	live, estimate, id, err := projectContext(&s, tools, "", "budget")
+	if err != nil || id != "second" || len(live) != 7 || estimate != EstimateContextTokens(live, tools) || messageHash(s.Messages) != promptHash(original) {
+		t.Fatalf("reused id=%q length=%d estimate=%d err=%v", id, len(live), estimate, err)
+	}
+	if live[2].ID != s.Messages[0].ID || live[3].ID != s.Messages[5].ID || len(live[4].ToolCalls) != 1 || live[4].ToolCalls[0] != s.Messages[6].ToolCalls[0] || live[5].ToolCallID != live[4].ToolCalls[0].ID || live[6].Content != "budget" {
+		t.Fatal("lost instruction, original arguments, tool pair or runtime observations")
+	}
+	for _, field := range []string{`"outcome_uncertain":true`, `"message_id":"` + s.Messages[7].ID + `"`, promptHash(s.Messages[7].Content)} {
+		if !strings.Contains(live[5].Content, field) {
+			t.Fatalf("latest receipt lost %s", field)
+		}
+	}
+}
+
+func BenchmarkSemanticReusedToolPrefix(b *testing.B) {
+	for _, size := range []int{64 << 10, 1 << 20} {
+		b.Run(fmt.Sprint(size), func(b *testing.B) {
+			s, tools := compactedToolHistory(size)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, id, err := projectContext(&s, tools, "", "budget"); err != nil || id != "prior" {
+					b.Fatalf("reused id=%q err=%v", id, err)
+				}
+			}
+		})
+	}
+}

@@ -162,6 +162,95 @@ func TestHTTPRejectsWrongResponseIDAndRepeatedCursor(t *testing.T) {
 	}
 }
 
+// Return the RPC result directly to isolate discovery from transport timing.
+type listReply func() json.RawMessage
+
+func (reply listReply) roundTrip(_ context.Context, rpc request) (json.RawMessage, error) {
+	if rpc.Method != "tools/list" {
+		return nil, fmt.Errorf("unexpected RPC %s", rpc.Method)
+	}
+	return reply(), nil
+}
+
+func (listReply) setProtocol(string)          {}
+func (listReply) close(context.Context) error { return nil }
+
+func listClient(t testing.TB, reply listReply) *Client {
+	t.Helper()
+	lifetime, cancel := context.WithCancel(context.Background())
+	c := &Client{
+		name:         "fixture",
+		capabilities: map[string]json.RawMessage{"tools": json.RawMessage(`{}`)},
+		transport:    reply,
+		gate:         make(chan struct{}, 1),
+		lifetime:     lifetime,
+		cancel:       cancel,
+	}
+	t.Cleanup(func() {
+		if err := c.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return c
+}
+
+func TestDiscoverRefreshesAndChecksRawSchemas(t *testing.T) {
+	const schema = ` {"enum":[9007199254740993,1e400], "type":"object"} `
+	page := json.RawMessage(`{"tools":[{"name":"first","inputSchema":  ` + schema + `}]}`)
+	c := listClient(t, func() json.RawMessage { return page })
+	ctx := context.Background()
+	tools, err := c.Discover(ctx)
+	if err != nil || len(tools) != 1 || string(tools[0].InputSchema) != strings.TrimSpace(schema) {
+		t.Fatalf("raw schema changed: count=%d err=%v", len(tools), err)
+	}
+	for _, invalid := range []string{
+		``, `,"inputSchema":null`, `,"inputSchema":[]`, `,"inputSchema":"{}"`,
+		`,"inputSchema":true`, `,"inputSchema":1`, `,"inputSchema":{,}`,
+	} {
+		page = json.RawMessage(`{"tools":[{"name":"valid","inputSchema":{}},{"name":"bad"` + invalid + `}]}`)
+		if tools, err := c.Discover(ctx); err == nil || tools != nil {
+			t.Errorf("returned a stale or partial catalog for %q", invalid)
+		}
+	}
+	page = json.RawMessage(`{"tools":[]}`)
+	if tools, err := c.Discover(ctx); err != nil || tools == nil || len(tools) != 0 || c.Status().InterfaceCount != 0 {
+		t.Fatalf("empty refresh: count=%d err=%v", len(tools), err)
+	}
+}
+
+func TestDiscoverDropsFinalPageAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	c := listClient(t, func() json.RawMessage {
+		cancel()
+		return json.RawMessage(`{"tools":[{"name":"late","inputSchema":{}}]}`)
+	})
+	tools, err := c.Discover(ctx)
+	if !errors.Is(err, context.Canceled) || tools != nil || c.Status().InterfaceCount != 0 {
+		t.Fatalf("late catalog: count=%d err=%v", len(tools), err)
+	}
+}
+
+func BenchmarkMCPDiscover(b *testing.B) {
+	schema := json.RawMessage(`{"type":"object","properties":{"text":{"type":"string","description":"` + strings.Repeat("x", 512) + `"}}}`)
+	tools := make([]Tool, 128)
+	for i := range tools {
+		tools[i] = Tool{Name: fmt.Sprintf("tool-%d", i), InputSchema: schema}
+	}
+	page, err := json.Marshal(map[string][]Tool{"tools": tools})
+	if err != nil {
+		b.Fatal(err)
+	}
+	c := listClient(b, func() json.RawMessage { return page })
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if got, err := c.Discover(context.Background()); err != nil || len(got) != len(tools) {
+			b.Fatalf("discovery: count=%d err=%v", len(got), err)
+		}
+	}
+}
+
 func TestHTTPContextCancellationAndClose(t *testing.T) {
 	for _, closeClient := range []bool{false, true} {
 		t.Run(fmt.Sprint(closeClient), func(t *testing.T) {

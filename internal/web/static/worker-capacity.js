@@ -4,7 +4,15 @@ export function createWorkerCapacity({api,getRun,getElement,schedule=setTimeout,
  let selected='',flight=null,controller=null,dirty=false,value=null,receivedAt='',timer,epoch=0,foregrounds=0;
  const paint=()=>{
   const el=getElement();if(!el)return;
-  el.textContent=value?`整树 Worker ${value.active} / ${value.capacity} · 最近读取 ${receivedAt}`:'整树 Worker · 待读取';
+  // Workspace metrics have a separate time cell; the planner uses one inline span.
+  const time=el.closest('dl')?.querySelector('[data-worker-tree-read-at]');
+  const count=value?`${value.active} / ${value.capacity}`:'待读取';
+  if(time){
+   el.textContent=count;
+   time.textContent=value?receivedAt:'—';
+  }else{
+   el.textContent=value?`整树 Worker ${count} · 最近读取 ${receivedAt}`:'整树 Worker · 待读取';
+  }
   el.title=value?`根会话 ${value.root_run_id}；未确认清理仍占用名额`:'整树并发状态独立读取';
  };
  function reset(){epoch++;foregrounds=0;cancel(timer);controller?.abort();controller=null;selected=getRun();flight=null;dirty=false;value=null;paint()}

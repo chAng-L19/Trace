@@ -36,6 +36,22 @@ function section(text,start,end){
   return text.slice(from,to);
 }
 
+// Overview statistics own main-session counts; shell errors/loading remain visible.
+{
+  const element={dataset:{}},state={page:'overview',runsLoaded:true,runs:[
+    {status:'running'},{status:'waiting_tool',parent_task_id:'worker-task'}
+  ]};
+  const context=vm.createContext({state,$:()=>element});
+  vm.runInContext(section(source,'function renderRunCount(','function render('),context);
+  const paint=()=>vm.runInContext('renderRunCount()',context);
+  paint();assert.equal(element.hidden,true,'overview must not repeat global counts');
+  state.runsLoaded=false;paint();assert.equal(element.hidden,false);assert.equal(element.textContent,'正在读取任务');
+  state.runsLoaded=true;state.listError='fixture failure';paint();assert.equal(element.hidden,false);assert.equal(element.textContent,'任务状态待更新');
+  state.listError='';state.page='history';paint();assert.equal(element.hidden,false);
+  assert.equal(element.textContent,'1 正在运行 · 1 等待结果','other pages preserve the global stored-status scope');
+  state.runs=[];paint();assert.equal(element.dataset.active,'false');assert.equal(element.textContent,'0 正在运行');
+}
+
 // Exercise the actual theme function, including normalization and persistence.
 {
   const select={},root={dataset:{}},saved=new Map();

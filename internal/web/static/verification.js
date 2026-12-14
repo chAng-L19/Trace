@@ -1,6 +1,6 @@
 import {esc,json,status,evidenceLinks,btn} from './ui.js';
 
-export function requirementsEditor(){return `<details class="section-gap"><summary>高级：可执行验收谓词（可选）</summary><p class="note">运行开始前固定验收条件；全部通过后才结束。支持完整文本、正则及 JSON 字段；复杂结论可启用独立审阅。清理需要明确的验证工具和参数哈希。</p><label>条件 JSON 数组<textarea id="new-requirements" spellcheck="false" placeholder='[{"id":"result","description":"返回完整结果","category":"goal","predicate":{"kind":"json_equals","pointer":"/complete","expected":true},"require_review":true}]'></textarea></label></details>`}
+export function requirementsEditor(){return `<details class="section-gap"><summary>可执行验收谓词（可选）</summary><p class="note">运行开始前固定验收条件；全部通过后才结束。支持完整文本、正则及 JSON 字段；复杂结论可启用独立审阅。清理需要明确的验证工具和参数哈希。</p><label>条件 JSON 数组<textarea id="new-requirements" spellcheck="false" placeholder='[{"id":"result","description":"返回完整结果","category":"goal","predicate":{"kind":"json_equals","pointer":"/complete","expected":true},"require_review":true}]'></textarea></label></details>`}
 export function readRequirements(element){const text=element?.value?.trim();if(!text)return [];let value;try{value=JSON.parse(text)}catch{throw new Error('验收条件必须是有效 JSON 数组')}if(!Array.isArray(value))throw new Error('验收条件必须是数组');return value}
 
 function verificationSummary(snap){

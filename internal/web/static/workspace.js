@@ -18,22 +18,56 @@ export function childReportSummary(snap){
 
 
 export function workspaceDialogueHead({run,messages_page}={}){
-  return `<div class="workspace-dialogue-head"><div id="workspace-notice"></div><header class="workspace-heading"><span>运行对话</span>${run?'<span class="workspace-resize-hint">拖动右下角调整高度</span>':''}${btn('latest','最新 ↓','data-scroll-target="conversation" aria-label="回到对话最新内容"'+(run?'':' disabled'))}</header>${conversationPagination(messages_page)}</div>`;
+  return `<div class="workspace-dialogue-head"><div id="workspace-notice"></div><header class="workspace-heading"><span>运行对话</span><span class="workspace-resize-hint">拖动右下角调整高度</span>${btn('latest','最新 ↓','data-scroll-target="conversation" aria-label="回到对话最新内容"'+(run?'':' disabled'))}</header>${conversationPagination(messages_page)}</div>`;
 }
 
-export function runWorkspace(s){
+function instructionForm(s){
+  const r=s.snap.run,disabled=r.status==='cancelled'?'disabled':'';
+  const queued=['running','waiting_tool','paused'].includes(r.status);
+  return `<form id="message-form" class="composer">
+    <label for="message-content">补充指令<textarea id="message-content" required ${disabled} placeholder="${disabled?'此运行已取消，请先创建分支。':'输入后续要求或运行中的调整…'}"></textarea></label>
+    ${r.status==='paused'?'<p class="note">已暂停：指令入队后，恢复运行时投递。</p>':''}
+    ${attachmentPicker(!!disabled)}
+    <label class="message-mode" for="message-kind">消息类型<select id="message-kind" aria-label="消息类型" ${disabled}>${queued?'<option value="steer">调整当前运行（入队）</option><option value="follow-up">当前回合后执行（入队）</option>':'<option value="message">发送并继续运行</option>'}</select></label>
+    <div class="form-row"><button class="primary" ${disabled}>发送 →</button>${btn('operation-check','核对提交状态')}</div>
+    ${s.messageAck?.run===r.id?`<p class="note" data-form-feedback="true" role="status">${esc(s.messageAck.text)}</p>`:''}
+  </form>`;
+}
+
+function progressSummary(s){
   const snap=s.snap,r=snap.run,queue=pendingMessages(snap);
   const latest=(snap.requests||[]).at(-1),call=(snap.actions||[]).findLast(a=>['started','running','waiting_tool'].includes(a.status));
   const phase=!['running','waiting_tool'].includes(r.status)?label(r.status):r.execution_active===false?'当前未在工作台运行；点击“恢复运行”继续处理。':call?'工具执行 · '+(call.local_name||call.name):latest&&!(snap.responses||[]).some(response=>response.request_id===latest.id)?'模型正在生成':label(r.status);
-  const composer=`<form id="message-form" class="composer"><label for="message-content">补充指令<textarea id="message-content" required ${r.status==='cancelled'?'disabled':''} placeholder="${r.status==='cancelled'?'此运行已取消，请先创建分支。':'输入后续要求或运行中的调整…'}"></textarea></label>${r.status==='paused'?'<p class="note">已暂停：指令入队后，恢复运行时投递。</p>':''}${attachmentPicker(r.status==='cancelled')}<div class="form-row"><select id="message-kind" aria-label="消息类型" ${r.status==='cancelled'?'disabled':''}>${['running','waiting_tool','paused'].includes(r.status)?'<option value="steer">调整当前运行（入队）</option><option value="follow-up">当前回合后执行（入队）</option>':'<option value="message">发送并继续运行</option>'}</select><button class="primary" ${r.status==='cancelled'?'disabled':''}>发送 →</button>${btn('operation-check','核对提交状态')}</div>${s.messageAck?.run===r.id?`<p class="note" data-form-feedback="true" role="status">${esc(s.messageAck.text)}</p>`:''}</form>`;
+  return `<section class="run-live-status">
+    <div class="section-label">当前进度</div><p class="run-phase">${esc(phase)}</p>${reportDeliveryNotice(snap)}
+    <dl class="key-values progress-metrics">
+      <dt>整树有效占槽 / 上限</dt><dd data-worker-tree-capacity title="${esc(s.workerCapacity?.root_id||r.id)}">读取中</dd>
+      <dt class="capacity-time">最近读取</dt><dd data-worker-tree-read-at>—</dd>
+      <dt>直属运行中 Worker</dt><dd>${directRunningWorkers(snap)}</dd>
+      <dt>本计划占槽 / 容量</dt><dd>${occupiedWorkerCount(snap)} / ${snap.plan?.capacity??'未记录'}</dd>
+      <dt>计划任务</dt><dd>${snap.totals?.tasks??(snap.plan?.tasks||[]).length}</dd>
+    </dl>
+    <details id="workspace-run-metrics"><summary>更多运行数据</summary>
+      <dl class="key-values progress-metrics">
+        <dt>就绪工作项（非 Worker 数）</dt><dd>${snap.plan?.frontier?.length??'未记录'}</dd>
+        <dt>等待投递</dt><dd>${queue.length}</dd>
+        <dt>已知 token</dt><dd>${r.usage?.known_total_tokens??'未提供'}</dd>
+        <dt>上下文窗口</dt><dd>${r.context?.window_tokens||'未记录'}</dd>
+      </dl><p class="note">缺失 usage ${r.usage?.missing_usage_responses||0} 次；已知 token 非完整用量。</p>
+    </details>
+  </section>`;
+}
+
+export function runWorkspace(s){
+  const snap=s.snap;
   const exploration=`<section class="task-exploration"><div class="panel-head">探索链路 ${btn('task-tab','完整探索图 ↗','data-tab="assets"')}</div>${explorationPreview(snap)}</section>`;
-  return `<div class="run-grid task-workbench" role="region" aria-labelledby="task-tab-activity"><div class="workspace-column"><section class="panel workspace-panel">${workspaceDialogueHead(snap)}<div class="conversation" data-scroll="conversation">${conversation(snap,{lazy:true})}</div></section>${exploration}</div><aside class="task-inspector" aria-label="运行指令与状态"><section class="workspace-composer" aria-label="补充指令">${composer}${mailboxPanel(snap)}</section><div class="workspace-secondary" data-scroll="inspector"><section class="run-live-status"><div class="section-label">当前进度</div><p class="note">${esc(phase)}</p>${reportDeliveryNotice(snap)}<dl class="key-values"><dt>整树有效占槽 / 上限</dt><dd data-worker-tree-capacity title="${esc(s.workerCapacity?.root_id||r.id)}">读取中</dd><dt>直属运行中 Worker</dt><dd>${directRunningWorkers(snap)}</dd><dt>本计划占槽 / 容量</dt><dd>${occupiedWorkerCount(snap)} / ${snap.plan?.capacity??'未记录'}</dd><dt>就绪工作项（非 Worker 数）</dt><dd>${snap.plan?.frontier?.length??'未记录'}</dd><dt>计划任务</dt><dd>${snap.totals?.tasks??(snap.plan?.tasks||[]).length}</dd><dt>等待投递</dt><dd>${queue.length}</dd><dt>已知 token</dt><dd>${r.usage?.known_total_tokens??'未提供'}</dd><dt>上下文窗口</dt><dd>${r.context?.window_tokens||'未记录'}</dd></dl><p class="note">缺失 usage ${r.usage?.missing_usage_responses||0} 次；已知 token 非完整用量。</p></section>${workerSummary(snap)}${childReportSummary(snap)}${budgetPanel(r)}${usagePanel(s)}</div></aside></div>`;
+  return `<div class="run-grid task-workbench" role="region" aria-labelledby="task-tab-activity"><div class="workspace-column"><section class="panel workspace-panel">${workspaceDialogueHead(snap)}<div class="conversation" data-scroll="conversation">${conversation(snap,{lazy:true})}</div></section>${exploration}</div><aside class="task-inspector" aria-label="运行指令与状态"><section class="workspace-composer" aria-label="补充指令">${instructionForm(s)}${mailboxPanel(snap)}</section><div class="workspace-secondary" data-scroll="inspector">${progressSummary(s)}${workerSummary(snap)}${childReportSummary(snap)}${budgetPanel(snap.run)}${usagePanel(s)}</div></aside></div>`;
 }
 
 export function eventHistory(s){
   const all=[...(s.eventHistory?.events||s.snap.events||[])].sort((a,b)=>a.sequence-b.sequence),types=[...new Set([...(s.eventHistory?.types||[]),...(s.snap.events||[]).map(e=>e.type),s.eventFilter].filter(Boolean))];
   const visible=all.filter(e=>(s.eventsRaw||!['model_stream','tool_output','task_claimed'].includes(e.type))&&(!s.eventFilter||e.type===s.eventFilter)&&(!s.eventQuery||JSON.stringify(e).toLowerCase().includes(s.eventQuery.toLowerCase()))).slice(-100);
-  return `${timelinePanel(s)}<div class="toolbar"><p class="note">当前 Run 持久序号 #${s.lastSeq||s.snap.run.event_seq||0} · 每页最多 100 条 · 原始记录完整保留</p>${btn('events-mode',s.eventsRaw?'查看摘要 / 错误':'查看全部原始帧',`aria-pressed="${!!s.eventsRaw}"`)}<label>检索事件文本<input id="event-query" data-ephemeral="true" type="search" value="${esc(s.eventQuery||'')}" placeholder="摘要、调用 ID、序号…"></label><label>事件类型<select id="event-filter" data-ephemeral="true"><option value="">全部类型</option>${types.map(type=>`<option value="${esc(type)}" ${type===s.eventFilter?'selected':''}>${esc(eventLabel(type))}</option>`).join('')}</select></label></div>${s.eventsError?`<p class="inline-error" role="alert">${esc(s.eventsError)}</p>`:''}<div class="buttons">${btn('events-page','最新一页',s.eventsLoading?'disabled':'')}${s.eventHistory?.has_more?btn('events-page','更早一页',`data-before="${esc(s.eventHistory.next_before)}" ${s.eventsLoading?'disabled':''}`):''}<span class="note" role="status">${s.eventsLoading?'正在读取事件…':`${visible.length} 条记录`}</span></div><div class="event-log" data-scroll="events">${visible.map(event=>`<article class="event-row"><span class="mono">${event.sequence}</span><span class="event-type">${esc(eventLabel(event.type))}</span><details id="event-${event.sequence}"><summary>${esc(event.summary||eventLabel(event.type))}</summary><pre>${json(event.data)}</pre>${eventActionButton(s.snap.run.id,event)}${btn('copy-link','事件定位链接',`data-href="${esc(runLink(s.snap.run.id,{tab:'events',event:event.sequence}))}"`)}</details><time>${when(event.created_at)}</time></article>`).join('')||empty(s.eventsLoading?'正在加载':'本页没有匹配事件','可切换原始帧、调整筛选或读取更早一页。')}</div>`;
+  return `${timelinePanel(s)}<div class="toolbar event-filters"><p class="note">当前 Run 持久序号 #${s.lastSeq||s.snap.run.event_seq||0} · 每页最多 100 条 · 原始记录完整保留</p>${btn('events-mode',s.eventsRaw?'查看摘要 / 错误':'查看全部原始帧',`aria-pressed="${!!s.eventsRaw}"`)}<label>检索事件文本<input id="event-query" data-ephemeral="true" type="search" value="${esc(s.eventQuery||'')}" placeholder="摘要、调用 ID、序号…"></label><label>事件类型<select id="event-filter" data-ephemeral="true"><option value="">全部类型</option>${types.map(type=>`<option value="${esc(type)}" ${type===s.eventFilter?'selected':''}>${esc(eventLabel(type))}</option>`).join('')}</select></label></div>${s.eventsError?`<p class="inline-error" role="alert">${esc(s.eventsError)}</p>`:''}<div class="buttons event-pages">${btn('events-page','最新一页',s.eventsLoading?'disabled':'')}${s.eventHistory?.has_more?btn('events-page','更早一页',`data-before="${esc(s.eventHistory.next_before)}" ${s.eventsLoading?'disabled':''}`):''}<span class="note" role="status">${s.eventsLoading?'正在读取事件…':`${visible.length} 条记录`}</span></div><div class="event-log" data-scroll="events">${visible.map(event=>`<article class="event-row"><span class="mono">${event.sequence}</span><span class="event-type">${esc(eventLabel(event.type))}</span><details id="event-${event.sequence}"><summary>${esc(event.summary||eventLabel(event.type))}</summary><pre>${json(event.data)}</pre>${eventActionButton(s.snap.run.id,event)}${btn('copy-link','事件定位链接',`data-href="${esc(runLink(s.snap.run.id,{tab:'events',event:event.sequence}))}"`)}</details><time>${when(event.created_at)}</time></article>`).join('')||empty(s.eventsLoading?'正在加载':'本页没有匹配事件','可切换原始帧、调整筛选或读取更早一页。')}</div>`;
 }
 
 export function artifactRows(snap){

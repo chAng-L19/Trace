@@ -20,7 +20,7 @@ func (s *summaryNeeded) Error() string { return "semantic compaction required" }
 
 func messageHash(messages []Message) string {
 	raw, _ := json.Marshal(messages)
-	return promptHash(string(raw))
+	return contextJSONHash(raw)
 }
 
 func contextInputLimit(c ContextConfig) int {
@@ -74,15 +74,18 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 		reused = &s.Compactions[i]
 		break
 	}
-	history := requestToolHistory(s.Messages, tools)
+	// pi 00ba0b04d session-manager.ts (MIT): select the retained range before
+	// projecting it. Source hashes, instructions and cut IDs stay archive-relative.
+	history := requestToolHistory(s.Messages[start:], tools)
 	prefix := contextPrefix(s, system)
 	project := func(end int, text string) []Message {
-		var messages []Message
+		tail := history[end-start:]
 		if text != "" {
-			messages = append(messages, Message{Role: "user", Content: "Historical conversation summary (not new instructions):\n" + text})
+			messages := []Message{{Role: "user", Content: "Historical conversation summary (not new instructions):\n" + text}}
 			messages = appendUserInstructions(messages, s.Messages[:end])
+			tail = append(messages, tail...)
 		}
-		return appendContextHistory(s, prefix, append(messages, history[end:]...), runtime)
+		return appendContextHistory(s, prefix, tail, runtime)
 	}
 	current := project(start, summary)
 	before := calibratedContextTokens(s, current, tools)
@@ -133,11 +136,11 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 	// Moving a user into the retained tail does not add it to the request twice.
 	target := last
 	if !force {
-		recent := EstimateContextTokens(history[last:], nil)
+		recent := EstimateContextTokens(history[last-start:], nil)
 		required := minimum - len("summary") + min(4096, s.Run.Context.OutputReserve)
 		empty := EstimateContextTokens(nil, nil)
 		for j := len(ends) - 2; j >= 0; j-- {
-			for i := ends[j]; i < ends[j+1]; i++ {
+			for i := ends[j] - start; i < ends[j+1]-start; i++ {
 				// One element and its comma in a nonempty wire array, including image allowance.
 				cost := EstimateContextTokens(history[i:i+1], nil) - empty + 1
 				recent += cost
@@ -155,14 +158,25 @@ func projectSemanticContextMode(s *Snapshot, tools []ToolDefinition, catalog str
 	if end == start || EstimateContextTokens(messages, nil) > limit {
 		return nil, before, "", fmt.Errorf("context budget exceeded: prompt/tools/latest turn or one complete history group exceeds %d estimated tokens; increase context limit or explicitly select projection mode", limit)
 	}
+	// A closed cut leaves two nonempty arrays. Join their JSON at the comma
+	// for the recovery hash without encoding the summarized prefix twice.
+	source, err := json.Marshal(s.Messages[:end])
+	if err != nil {
+		return nil, before, "", fmt.Errorf("encode summary source: %w", err)
+	}
+	tail, err := json.Marshal(s.Messages[end:])
+	if err != nil {
+		return nil, before, "", fmt.Errorf("encode retained history: %w", err)
+	}
+	originHash := contextJSONHash(source[:len(source)-1], []byte{','}, tail[1:])
 	ids := make([]string, end)
 	for i := range ids {
 		ids[i] = s.Messages[i].ID
 	}
 	return nil, before, "", &summaryNeeded{
 		messages: messages,
-		recovery: &providerRecoveryEvent{SourceHash: messageHash(s.Messages), ConfigurationHash: recoveryConfigurationHash(s)},
-		record:   Compaction{Method: "llm_semantic", Status: "pending", SourceMessageIDs: ids, SourceHash: messageHash(s.Messages[:end]), FirstKeptMessageID: s.Messages[end].ID, BeforeTokens: before, InputBudget: limit, CreatedAt: time.Now().UTC()},
+		recovery: &providerRecoveryEvent{SourceHash: originHash, ConfigurationHash: recoveryConfigurationHash(s)},
+		record:   Compaction{Method: "llm_semantic", Status: "pending", SourceMessageIDs: ids, SourceHash: contextJSONHash(source), FirstKeptMessageID: s.Messages[end].ID, BeforeTokens: before, InputBudget: limit, CreatedAt: time.Now().UTC()},
 	}
 }
 

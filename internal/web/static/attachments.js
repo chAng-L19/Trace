@@ -3,7 +3,9 @@ import {esc} from './ui.js';
 // File objects stay in tab memory across SSE redraws; never browser storage.
 const drafts=new Map(),rowItems=new WeakMap();
 const scope=(s,form)=>form==='new-run-form'?'new':s.selected;
-export function attachmentPicker(disabled=false){return `<label>输入附件（每个最多 20 MiB）<input type="file" id="input-files" multiple data-ephemeral="true" ${disabled?'disabled':''}></label><div data-input-draft></div>`}
+export function attachmentPicker(disabled=false){
+  return `<label class="attachment-picker"><input type="file" id="input-files" multiple data-ephemeral="true" ${disabled?'disabled':''}><span>添加附件</span><small>每个最多 20 MiB</small></label><div data-input-draft></div>`;
+}
 export function attachmentRecords(items=[]){return items.map(a=>`<article class="input-attachment"><a href="/api/inputs/${esc(a.id)}" download>${esc(a.name)} ↓</a><small>${esc(a.mime_type)} · ${Number(a.bytes).toLocaleString()} 字节 · 用户输入 · ${a.delivery==='native_image'?'原生图像':a.delivery==='workspace_file'?'文件路径交付':'上传已保存，待交付'}</small><details><summary>输入来源与 SHA256</summary><pre>${esc(a.hash)}\n来源运行 ${esc(a.source_run_id||'待绑定')}\n来源消息 ${esc(a.source_message_id||'待绑定')}</pre></details>${['image/png','image/jpeg','image/gif','image/webp'].includes(a.mime_type)?`<img class="input-image" src="/api/inputs/${esc(a.id)}?preview=1" alt="${esc(a.name)}" loading="lazy">`:''}</article>`).join('')}
 export function chooseAttachments(s,input){
   const key=scope(s,input.form.id),items=drafts.get(key)||[];

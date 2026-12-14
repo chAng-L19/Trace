@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -222,13 +223,65 @@ func TestP2RequiredContractIsExactOrBudgetError(t *testing.T) {
 }
 
 func TestP2ContextManifestHydratedImageBoundary(t *testing.T) {
-	message := Message{Role: "user", Content: "image input", Attachments: []InputAttachment{{ID: "image", Hash: "identity", Delivery: "native_image"}}}
-	request := ModelRequest{Messages: []Message{message}}
-	before := buildContextManifest(&Snapshot{}, request)
+	s := Snapshot{Messages: []Message{
+		{ID: "goal", Role: "user", Content: "image input", Attachments: []InputAttachment{{ID: "image", Hash: "identity", Delivery: "native_image"}}},
+		{ID: "middle", Role: "user", Content: "keep"},
+		{ID: "latest", Role: "user", Content: "continue"},
+	}}
+	request := ModelRequest{Messages: append([]Message(nil), s.Messages...)}
+	request.Messages[0].Attachments = []InputAttachment{s.Messages[0].Attachments[0]}
+	request.Messages[1].ToolCalls = []ToolCall{}
+	before := buildContextManifest(&s, request)
 	request.Messages[0].Attachments[0].dataURL = "data:image/png;base64,AAAA"
-	after := buildContextManifest(&Snapshot{}, request)
+	after := buildContextManifest(&s, request)
 	if before.Boundary != "canonical_messages_tools_before_image_hydration" || after.Boundary != "provider_messages_tools" || before.Hash == after.Hash {
 		t.Fatal("hydrated wire identity was misreported")
+	}
+	if len(after.Omissions) != 0 || len(after.Sections) != 3 || after.Sections[0].Name != "original_objective" || after.Sections[1].Required || after.Sections[2].Name != "latest_instruction" {
+		t.Fatal("hydration or empty slices changed stored history or instruction boundaries")
+	}
+	request.Messages[1].ParentID = "changed"
+	edited := buildContextManifest(&s, request)
+	if edited.Hash != after.Hash || len(edited.Omissions) != 1 {
+		t.Fatal("archive-only edit was confused with provider wire identity")
+	}
+	source, view := mustSummaryJSON(t, s.Messages[1]), mustSummaryJSON(t, request.Messages[1])
+	want := ContextOmission{Kind: "history_message", ID: "middle", Reason: "message_projected", SourceBytes: len(source), SourceHash: promptHash(string(source)), ProjectedBytes: len(view), ProjectedHash: promptHash(string(view))}
+	if edited.Omissions[0] != want {
+		t.Fatalf("wrong archive bytes: %+v", edited.Omissions[0])
+	}
+}
+
+func BenchmarkContextHistory(b *testing.B) {
+	for _, n := range []int{128, 1024} {
+		s := Snapshot{Run: Run{ID: "history"}}
+		for i := 0; i < n; i++ {
+			s.Messages = append(s.Messages, Message{Role: "user", Content: strings.Repeat("goal ", 32)}, Message{Role: "assistant", Content: strings.Repeat("response ", 32)})
+		}
+		assignMessageIDs(&s)
+		prior := append([]Message{{Role: "system", Content: "system"}}, s.Messages...)
+		request := ModelRequest{ID: "prior", Messages: prior}
+		input := int64(500)
+		s.Requests = []ModelRequest{request}
+		s.Responses = []ResponseRecord{{RequestID: "prior", Response: ModelResponse{Usage: &TokenUsage{InputTokens: &input}}}}
+		current := append(append([]Message(nil), prior...), Message{Role: "user", ID: "history-runtime-observations", Content: "current"})
+		want := int(input) + EstimateContextTokens(current[len(prior):], nil)
+		b.Run(fmt.Sprintf("usage/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if calibratedContextTokens(&s, current, nil) != want {
+					b.Fatal("usage anchor lost")
+				}
+			}
+		})
+		b.Run(fmt.Sprintf("manifest/%d", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for i := 0; i < b.N; i++ {
+				if m := buildContextManifest(&s, request); len(m.Omissions) != 0 || len(m.Sections) != len(prior) {
+					b.Fatal("history accounting changed")
+				}
+			}
+		})
 	}
 }
 

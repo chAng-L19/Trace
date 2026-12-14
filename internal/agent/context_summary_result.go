@@ -84,9 +84,12 @@ func summaryResultFact(key string, value any) bool {
 // Bound the JSON-encoded preview, not only its unescaped characters. Tail text
 // wins over the head so a final diagnostic survives even a small allocation.
 func summaryResultText(text string, budget int) (string, int) {
-	raw, _ := json.Marshal(text)
-	if len(raw) <= budget {
-		return text, len(raw)
+	// JSON quoting adds at least two bytes, even before escaping.
+	if len(text) <= budget-2 {
+		raw, _ := json.Marshal(text)
+		if len(raw) <= budget {
+			return text, len(raw)
+		}
 	}
 	const omitted = "\n[... omitted ...]\n"
 	for n := min(len(text), budget-len(omitted)-2); n > 0; n /= 2 {
@@ -98,7 +101,7 @@ func summaryResultText(text string, budget int) (string, int) {
 			tail++
 		}
 		view := text[:head] + omitted + text[tail:]
-		raw, _ = json.Marshal(view)
+		raw, _ := json.Marshal(view)
 		if len(raw) <= budget {
 			return view, len(raw)
 		}
@@ -136,8 +139,11 @@ func summaryResultValue(value any, field string, budget *int, preview bool) (any
 		*budget = max(0, *budget-2)
 		for _, key := range keys {
 			before := *budget
-			raw, _ := json.Marshal(key)
-			*budget = max(0, before-len(raw)-2)
+			*budget = 0
+			if len(key)+4 < before {
+				raw, _ := json.Marshal(key)
+				*budget = max(0, before-len(raw)-2)
+			}
 			item, keep := summaryResultValue(v[key], key, budget, preview || field == "preview")
 			if keep {
 				out[key] = item
@@ -194,6 +200,9 @@ func summaryResultValue(value any, field string, budget *int, preview bool) (any
 	default:
 		if summaryResultFact(field, value) && (field != "lines" || preview) {
 			return value, true
+		}
+		if *budget == 0 {
+			return nil, false
 		}
 		raw, _ := json.Marshal(value)
 		if len(raw) > *budget {

@@ -51,7 +51,9 @@ func contextSystem(s *Snapshot, catalog string) Message {
 }
 
 func appendContextHistory(s *Snapshot, prefix, history []Message, runtime []string) []Message {
-	messages := append([]Message{prefix[0]}, history...)
+	messages := make([]Message, 1, len(prefix)+len(history)+1)
+	messages[0] = prefix[0]
+	messages = append(messages, history...)
 	messages = append(messages, prefix[1:]...)
 	if len(runtime) > 0 && runtime[0] != "" {
 		messages = append(messages, Message{ID: s.Run.ID + "-runtime-observations", Role: "user", Content: runtime[0]})
@@ -60,11 +62,16 @@ func appendContextHistory(s *Snapshot, prefix, history []Message, runtime []stri
 }
 
 func splitContextObservations(runID string, messages []Message) ([]Message, []Message) {
-	var history, observations []Message
-	for _, message := range messages {
+	// The usual layout is history followed by observations. Cap the borrowed
+	// prefix so appending interleaved legacy history never overwrites the request.
+	history := messages[:0:0]
+	var observations []Message
+	for i, message := range messages {
 		synthetic := message.Role == "user" && (message.ID == runID+"-runtime-observations" || message.ID == runID+"-worker-context" || message.ID == runID+"-evidence-chains" || message.ID == runID+"-worker-method-candidates")
 		if synthetic {
 			observations = append(observations, message)
+		} else if len(observations) == 0 {
+			history = messages[: i+1 : i+1]
 		} else {
 			history = append(history, message)
 		}

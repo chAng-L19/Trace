@@ -2,8 +2,10 @@ package agent
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -280,6 +282,19 @@ func TestSQLiteStreamStateExactHistoryAndRollback(t *testing.T) {
 	}
 	state := snap
 	state.Run, state.Events = Run{}, nil
+	state.Requests = append([]ModelRequest(nil), snap.Requests...)
+	for i := range state.Requests {
+		request := &state.Requests[i]
+		request.MessageRefs = make([]string, len(request.Messages))
+		for j, message := range request.Messages {
+			raw, err := json.Marshal(message)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.MessageRefs[j] = fmt.Sprintf("%x", sha256.Sum256(raw))
+		}
+		request.Messages = nil
+	}
 	want, err := json.Marshal(state)
 	if err != nil {
 		t.Fatal(err)
