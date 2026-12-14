@@ -21,7 +21,7 @@ import (
 	"trace/internal/mcp"
 )
 
-//go:embed static/*.js static/style-unified.css static/polish.css static/provider-settings.css static/index.html static/mark.svg
+//go:embed static/*.js static/style-unified.css static/polish.css static/provider-settings.css static/research-catalog.css static/graph-relations.css static/index.html static/mark.svg
 var static embed.FS
 
 type Options struct {

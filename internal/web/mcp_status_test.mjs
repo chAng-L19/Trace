@@ -35,3 +35,9 @@ assert.match(mcpStatusBody(connected),/启用配置不等于接口可用/);
   assert.match(html,/initialize · rpc/);assert.match(html,/主连接失败/);assert.match(html,/临时连接清理失败：清理响应异常 &lt;fixture&gt;/);assert.match(html,/候选连接清理失败：候选连接清理异常/);assert.doesNotMatch(html,/<fixture>/);
 }
 console.log('MCP status: one service per row, negotiated capability display, cancel/stale protection, status-only refresh and draft retention.');
+
+const failedCard=mcpForm(config,[],[{name:'one',enabled:true,connection:{state:'failed'},last_attempt:{state:'connected'}}]);
+assert.match(failedCard,/已启用/);assert.match(failedCard,/连接失败/);assert.doesNotMatch(failedCard,/协议连接已响应/);
+const disabledCard=mcpForm({mcp:[{...config.mcp[0],disabled:true}]},[],[connected]);
+assert.match(disabledCard,/已停用/);assert.match(disabledCard,/目录未加载/);assert.doesNotMatch(disabledCard,/协议连接已响应| checked/);
+assert.match(mcpForm(config),/尚无连接记录/);

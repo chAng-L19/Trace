@@ -38,10 +38,12 @@ func TestP1BrowserAcceptance(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	manifest := localtool.Manifest{Name: "p1-local-browser", Command: "python3", Mode: localtool.ModeStdio, Description: "本地浏览器接口 / Local browser interface", InputSchema: json.RawMessage(`{"type":"object"}`)}
+	skillRepository, skillURL := gitFixture(t)
+	mustGit(t, skillRepository, "remote", "add", "origin", skillURL)
+	manifest := localtool.Manifest{Name: "p1-local-browser", GitHubURL: "https://github.com/lightpanda-io/browser", Command: "python3", Mode: localtool.ModeStdio, Description: "本地浏览器接口 / Local browser interface", InputSchema: json.RawMessage(`{"type":"object"}`)}
 	config := Config{
 		Provider: ProviderConfig{URL: "https://fixture.invalid/v1", Model: "main", APIKey: "fixture-secret", ReasoningEfforts: []string{"high"}, ModelCapabilities: map[string]agent.ModelCapabilities{"old": {ReasoningEfforts: []string{"high"}}}},
-		Context:  agent.DefaultContextConfig(), SkillPaths: []string{skills},
+		Context:  agent.DefaultContextConfig(), SkillPaths: []string{skills, filepath.Join(skillRepository, "skills")},
 		MCP: []mcp.Config{{Name: "p1-mcp", URL: upstream.URL}}, LocalTools: []localtool.Manifest{manifest},
 	}
 	build := func(ctx context.Context, c Config) (*agent.Agent, error) {

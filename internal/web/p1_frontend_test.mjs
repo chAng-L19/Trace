@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
-import {modelSettings,readModelSettings,addModelRow,resetModelRows,modelChoices} from './static/model-settings.js';
+import {modelSettings,readModelSettings,addModelRow,resetModelRows,modelChoices,providerKey} from './static/model-settings.js';
 import {configRevision,rememberConfigRevision,forgetConfigRevision,configHeaders,mergeToolSelection} from './static/config-revision.js';
 import {settings} from './static/settings.js';
 import {settingsFields,createSettingsLoader} from './static/settings-loader.js';
@@ -12,8 +12,10 @@ import {messageDeliveryDetail,runDiagnosticsDetail} from './static/run-diagnosti
 import {runLink,parseRunRoute} from './static/run-management.js';
 import {createChainEvents} from './static/evidence-chain-events.js';
 import {performanceDiagnostics,performanceSample,uiNow} from './static/performance.js';
-import {captureScroll,restoreScroll} from './static/interactions.js';
+import {captureScroll,restoreScroll,rememberInput,redraw} from './static/interactions.js';
+import {createProviderProbe} from './static/provider-probe.js';
 
+const researchKey=providerKey('research');
 const config={revision:'r1',provider:{url:'https://provider.invalid',model:'main',api_key:'[stored secret]',reasoning_efforts:['low'],model_capabilities:{old:{image_input:true,reasoning_efforts:['high']}}},providers:{research:{url:'https://research.invalid',model:'research',api_key:'[stored secret]',reasoning_efforts:['high'],model_capabilities:{retained:{image_input:true}}}},role_models:{worker:{provider:'research',model:'research',reasoning_effort:'high',provider_id:'pinned-id',image_input:true},stage_routes:[{provider:'research',model:'research'}]},costs:{currency:'USD',rates:[{model:'main',input_per_million:'1.123456789123456789',output_per_million:'3',currency:'USD',source:'fixture-price',effective_at:'2026-11-10T00:00:00Z'}]},context:{},mcp:[{name:'mcp'}],local_tools:[{name:'local',command:'/env/bin/python',dir:'/tmp/task'}]};
 const decode=text=>text.replace(/&quot;/g,'"').replace(/&#39;/g,"'").replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&amp;/g,'&');
 function controls(html){
@@ -40,12 +42,12 @@ let saved=readModelSettings(config,form.get,form.query);
 assert.equal(saved.role_models.worker.reasoning_effort,'');assert.equal(saved.role_models.worker.provider_id,'pinned-id');assert.equal(saved.providers.research.api_key,'[stored secret]');
 form.nodes['model-role-worker-effort'].value='ultra';assert.throws(()=>readModelSettings(config,form.get,form.query),/未声明支持/);
 form.nodes['model-role-worker-effort'].value='high';form.nodes['model-role-worker-mode'].value='inherit';saved=readModelSettings(config,form.get,form.query);assert.equal(saved.role_models.worker,undefined);assert.deepEqual(saved.role_models.stage_routes,config.role_models.stage_routes);
-form.nodes['model-role-worker-mode'].value='custom';form.nodes['model-provider-0-key'].value='';saved=readModelSettings(config,form.get,form.query);assert.equal(saved.providers.research.api_key,'');assert.equal(config.providers.research.api_key,'[stored secret]');
-const renameForm=controls(initial),renameBaseline=JSON.stringify(config);renameForm.nodes['model-provider-0-name'].value='renamed';
+form.nodes['model-role-worker-mode'].value='custom';form.nodes[`model-provider-${researchKey}-key`].value='';saved=readModelSettings(config,form.get,form.query);assert.equal(saved.providers.research.api_key,'');assert.equal(config.providers.research.api_key,'[stored secret]');
+const renameForm=controls(initial),renameBaseline=JSON.stringify(config);renameForm.nodes[`model-provider-${researchKey}-name`].value='renamed';
 assert.throws(()=>readModelSettings(config,renameForm.get,renameForm.query),/更名后请重新填写 API Key/);
-assert.equal(JSON.stringify(config),renameBaseline);assert.equal(renameForm.nodes['model-provider-0-name'].value,'renamed');assert.equal(renameForm.nodes['model-provider-0-key'].value,'[stored secret]');
-for(const key of ['','replacement-fixture-key']){renameForm.nodes['model-provider-0-key'].value=key;const renamed=readModelSettings(config,renameForm.get,renameForm.query);assert.equal(renamed.providers.research,undefined);assert.equal(renamed.providers.renamed.api_key,key);assert.deepEqual(renamed.providers.renamed.model_capabilities,config.providers.research.model_capabilities)}
-const advancedRename=structuredClone(config);advancedRename.providers.research.api_key='advanced-fixture-key';renameForm.nodes['model-provider-0-key'].value='[stored secret]';
+assert.equal(JSON.stringify(config),renameBaseline);assert.equal(renameForm.nodes[`model-provider-${researchKey}-name`].value,'renamed');assert.equal(renameForm.nodes[`model-provider-${researchKey}-key`].value,'[stored secret]');
+for(const key of ['','replacement-fixture-key']){renameForm.nodes[`model-provider-${researchKey}-key`].value=key;const renamed=readModelSettings(config,renameForm.get,renameForm.query);assert.equal(renamed.providers.research,undefined);assert.equal(renamed.providers.renamed.api_key,key);assert.deepEqual(renamed.providers.renamed.model_capabilities,config.providers.research.model_capabilities)}
+const advancedRename=structuredClone(config);advancedRename.providers.research.api_key='advanced-fixture-key';renameForm.nodes[`model-provider-${researchKey}-key`].value='[stored secret]';
 assert.equal(readModelSettings(advancedRename,renameForm.get,renameForm.query).providers.renamed.api_key,'advanced-fixture-key','unchanged secret form preserves the explicit advanced JSON key');
 form.nodes['model-price-0-cache_read_per_million'].value='0.000000000000001';form.nodes['model-price-0-cache_write_per_million'].value='0';form.nodes['model-price-0-billing_basis'].value='disjoint_cache_v1';saved=readModelSettings(config,form.get,form.query);assert.equal(saved.costs.rates[0].input_per_million,'1.123456789123456789');assert.equal(saved.costs.rates[0].cache_write_per_million,'0');
 assert.deepEqual(modelChoices(config,'default','unlisted').efforts,[]);
@@ -60,6 +62,45 @@ priceRows.nodes['model-price-0-input_per_million'].value='99';assert.throws(()=>
 priceRows.nodes['model-price-0-input_per_million'].value=config.costs.rates[0].input_per_million;assert.equal(readModelSettings(reordered,priceRows.get,priceRows.query).costs.rates[0].model,'other','advanced-only price order is retained');
 const rerouted=structuredClone(config);rerouted.role_models.stage_routes[0].model='retained';mixed.nodes['model-route-0-model'].value='new-row-model';assert.throws(()=>readModelSettings(rerouted,mixed.get,mixed.query),/阶段路由 JSON 已改变行结构/);
 mixed.nodes['model-route-0-model'].value='research';assert.equal(readModelSettings(rerouted,mixed.get,mixed.query).role_models.stage_routes[0].model,'retained');
+
+// Restore the actual tab-only draft store against freshly rendered, reordered
+// provider forms. Neither existing nor unsaved rows may use array positions.
+{
+ const zKey=providerKey('z'),aKey=providerKey('a');
+ const before={...structuredClone(config),providers:{z:{url:'https://z.invalid',model:'z-model',api_key:'[stored secret]'}},role_models:{worker:{provider:'z',model:'z-model',provider_id:'bound-provider'}}};
+ const s={page:'settings',settingTab:'provider',providerEditor:zKey,config:before};
+ let rendered;
+ const fields=()=>Object.values(rendered.nodes);
+ const page={querySelectorAll:selector=>selector==='input[id],textarea[id],select[id]'?fields():[],
+  set innerHTML(html){rendered=controls(html);for(const [id,node]of Object.entries(rendered.nodes))Object.assign(node,{id,tagName:'INPUT',type:'text',readOnly:false})}};
+ const workspace={scrollTop:0,scrollTo({top}){this.scrollTop=top}},previous=globalThis.document;
+ globalThis.document={activeElement:null,getElementById:id=>id==='page'?page:id==='workspace'?workspace:rendered?.nodes[id],querySelectorAll:()=>[],querySelector:()=>null};
+ try{
+  redraw(s,settings(s),true);
+  const set=(key,value)=>{const node=rendered.nodes[key];node.value=value;rememberInput(s,node)};
+  set('model-provider-'+zKey+'-url','https://z-draft.invalid');set('model-provider-'+zKey+'-model','z-draft-model');
+  const temporary=addModelRow('providers');s.providerEditor=temporary;redraw(s,settings(s),true);
+  for(const [suffix,value]of Object.entries({name:'new-local',url:'https://new.invalid',model:'new-model',key:'fixture-key'}))set('model-provider-'+temporary+'-'+suffix,value);
+  const after={...structuredClone(before),revision:'r2',providers:{a:{url:'https://a.invalid',model:'a-model',api_key:'[stored secret]'},z:before.providers.z}};
+  s.config=after;s.providerEditor=zKey;redraw(s,settings(s),true);
+  assert.equal(rendered.nodes['provider-editor-selection'].value,zKey);
+  assert.equal(rendered.nodes['model-provider-'+zKey+'-model'].value,'z-draft-model');
+  assert.equal(rendered.nodes['model-provider-'+aKey+'-model'].value,'a-model');
+  assert.equal(rendered.nodes['model-provider-'+aKey+'-url'].value,'https://a.invalid');
+  assert.equal(rendered.nodes['model-provider-'+temporary+'-name'].value,'new-local');
+  assert.equal(rendered.nodes['model-provider-'+temporary+'-key'].value,'fixture-key');
+  const calls=[],probe=createProviderProbe({getState:()=>s,getElement:id=>rendered.nodes[id],api:async(...args)=>{calls.push(args);return {status:'success',detail:'fixture'}}});
+  await probe.start();
+  assert.deepEqual(calls[0].slice(0,3),['/provider/probe','POST',{provider:'z',url:'https://z-draft.invalid',model:'z-draft-model',api_key:'[stored secret]'}],'probe uses one profile identity, endpoint, model and stored credential owner');
+  const saved=readModelSettings(after,rendered.get,rendered.query);
+  assert.equal(saved.providers.z.model,'z-draft-model');assert.deepEqual(saved.providers.a,after.providers.a);
+  assert.equal(saved.providers['new-local'].model,'new-model');assert.deepEqual(saved.role_models,after.role_models);
+  assert.equal(after.providers.z.model,'z-model','reading drafts does not mutate the refreshed config');
+  resetModelRows();const replacement=addModelRow('providers');assert.notEqual(replacement,temporary,'discarded temporary identities are never reused');
+  s.providerEditor=replacement;redraw(s,settings(s),true);
+  assert.equal(rendered.nodes['model-provider-'+replacement+'-name'].value,'');assert.equal(rendered.nodes['model-provider-'+replacement+'-key'].value,'');
+ }finally{resetModelRows();if(previous===undefined)delete globalThis.document;else globalThis.document=previous}
+}
 
 const state={settingTab:'provider',config:structuredClone(config)},draft={id:'config-form',dataset:{configRevision:'r1'}};
 rememberConfigRevision(state,draft);state.config.revision='r2';draft.dataset.configRevision='r2';
@@ -101,7 +142,7 @@ const link=runLink('source',{tab:'evidence',chain:'chain',chain_run:'source',cha
 let detailPath='';const chain={id:'chain',content_hash:'fixed',steps:[]};const controller=createChainEvents({state:{selected:'run'},api:async path=>{detailPath=path;return {run_id:'source',chain}},beginDetail:()=>1,isCurrent:()=>true,showDetail(){},notice(){}});await controller.action({dataset:{action:'chain-detail',run:'source',id:'chain',hash:'fixed'}});assert.match(detailPath,/\?hash=fixed$/);
 // The actual asynchronous dispatcher rejects late dialog/run/navigation replies.
 const app=fs.readFileSync(new URL('./static/app.js',import.meta.url),'utf8'),dispatch=app.slice(app.indexOf('async function dispatch('),app.indexOf('async function submit('));
-for(const change of ['close','navigate','run','none']){let resolve,shown='';const context=vm.createContext({URLSearchParams,state:{selected:'run'},detailRevision:0,navigation:0,scopedNotice:()=>()=>{},messageDeliveryDetail,runDiagnosticsDetail,api:()=>new Promise(r=>resolve=r),showDetail:(_,body)=>shown=body});vm.runInContext(dispatch,context);const pending=vm.runInContext("dispatch('message-deliveries',{dataset:{}})",context);if(change==='close')context.detailRevision++;if(change==='navigate')context.navigation++;if(change==='run')context.state.selected='other';resolve({items:[receipt],total:1});await pending;assert.equal(!!shown,change==='none')}
+for(const change of ['close','native-close','navigate','run','none']){let resolve,shown='';const dialog={open:true};const context=vm.createContext({$:()=>dialog,URLSearchParams,state:{selected:'run'},detailRevision:0,navigation:0,scopedNotice:()=>()=>{},messageDeliveryDetail,runDiagnosticsDetail,api:()=>new Promise(r=>resolve=r),showDetail:(_,body)=>shown=body});vm.runInContext(dispatch,context);const pending=vm.runInContext("dispatch('message-deliveries',{dataset:{}})",context);if(change==='close')context.detailRevision++;if(change==='native-close')dialog.open=false;if(change==='navigate')context.navigation++;if(change==='run')context.state.selected='other';resolve({items:[receipt],total:1});await pending;assert.equal(!!shown,change==='none')}
 // Execute the app render entry and its real settings actions. Zero-argument
 // controller callbacks use ordinary reconciliation; only explicit resets force it.
 {

@@ -41,6 +41,9 @@ function reconcile(parent,next,first=parent.firstChild,end=null){
         for(const attr of [...old.attributes])if(!fresh.hasAttribute(attr.name)&&attr.name!=='data-config-conflict'&&!(old.tagName==='DETAILS'&&attr.name==='open'))old.removeAttribute(attr.name);
         for(const attr of fresh.attributes)if(!(old.tagName==='DETAILS'&&attr.name==='open')&&old.getAttribute(attr.name)!==attr.value)old.setAttribute(attr.name,attr.value);
         if(phaseChanged)old.open=fresh.open;
+        // Native dirty checkbox properties do not follow changes to checked attributes.
+        // These controls are projections of existing state, not editable form drafts.
+        if(old.tagName==='INPUT'&&(old.hasAttribute('data-switch')||old.id==='catalog-all'||old.hasAttribute('data-catalog-key')))old.checked=fresh.hasAttribute('checked');
         // Attachment rows belong to paintAttachments, not the empty page template.
         if(!['INPUT','TEXTAREA','SELECT'].includes(old.tagName)&&!old.hasAttribute('data-input-draft'))reconcile(old,fresh);
         else if(old.tagName==='SELECT'){
@@ -220,6 +223,13 @@ export function filterTools(){
 export function filterServiceTools(){
   const query=(document.getElementById('service-tool-filter')?.value||'').trim().toLowerCase(),cards=[...document.querySelectorAll('[data-service-search]')];
   for(const card of cards)card.hidden=!!(query&&!card.dataset.serviceSearch.includes(query));const count=document.getElementById('service-tool-count');if(count)count.textContent=`匹配 ${cards.filter(card=>!card.hidden).length} / ${cards.length} 个接口`;const empty=document.getElementById('service-tool-empty');if(empty)empty.hidden=!cards.length||cards.some(card=>!card.hidden);
+}
+// Capture the operation represented by newly painted controls, not a later config's inverse.
+export function bindMCPToggleTargets(root,config){
+ for(const el of root?.querySelectorAll?.('[data-action="mcp-toggle"]')||[]){
+  const service=config?.mcp?.find(m=>m.name===el.dataset.service);
+  if(service)el.dataset.targetDisabled=String(!service.disabled);
+ }
 }
 export function mcpTransport(){
   const source=document.getElementById('mcp-source'),editing=!!document.getElementById('mcp-original')?.value;if(source){source.disabled=editing;if(editing)source.value='connect';document.querySelectorAll('[data-mcp-source]').forEach(el=>el.hidden=el.dataset.mcpSource!==source.value)}

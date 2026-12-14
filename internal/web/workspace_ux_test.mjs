@@ -29,7 +29,7 @@ assert.match(history,/<select id="message-kind" aria-label="消息类型" disabl
 assert.match(renderPage({...state,page:'assets'}),/尚未登记资产。展开下方表单/);
 const asset={id:'asset',value:'host',kind:'host',coverage:'verified'};
 assert.match(assetGraph({...state,graphFilter:'negative',snap:{...snap,assets:[asset]}}),/没有匹配的资产/);
-assert.match(explorationGraph(state),/role="group" aria-label="研究目标、探索方向、观测与发现关系图"/);
+assert.match(explorationGraph(state),/role="group" aria-label="研究目标、探索方向、资产、观测与发现关系图"/);
 const task=recordDetail('task-detail',{id:'task',goal:'Check',mode:'reason',dependencies:['first'],priority:0,error:'needs <repair>'},snap);
 for(const text of ['依赖任务','first','优先级','分析','needs &lt;repair&gt;'])assert.ok(task.includes(text),text);
 console.log('Workspace UX checks passed: readable tool details, separate MCP entry, cancelled composer, record metadata and graph empty states.');

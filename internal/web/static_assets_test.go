@@ -22,6 +22,16 @@ func TestStaticAssetCompressionRevalidationAndIsolation(t *testing.T) {
 		h.ServeHTTP(w, r)
 		return w
 	}
+	for _, name := range []string{"research-catalog.css", "graph-relations.css", "research-catalog.js", "graph-relations.js"} {
+		want, err := static.ReadFile("static/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response := get("GET", "/"+name, nil)
+		if response.Code != http.StatusOK || !bytes.Equal(response.Body.Bytes(), want) {
+			t.Fatalf("research asset %s was not served exactly: %d", name, response.Code)
+		}
+	}
 	raw := get("GET", "/app.js", nil)
 	compressed := get("GET", "/app.js", map[string]string{"Accept-Encoding": "br, gzip"})
 	if raw.Code != 200 || compressed.Code != 200 || compressed.Header().Get("Content-Encoding") != "gzip" {

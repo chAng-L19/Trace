@@ -52,7 +52,8 @@ func (s *Server) localSource(path string) (root, origin string) {
 	if err != nil {
 		return "", ""
 	}
-	raw, err := git(s.ctx, path, "remote", "get-url", "origin")
+	// Read the recorded origin, not an insteadOf-rewritten transport URL.
+	raw, err := git(s.ctx, path, "config", "--get", "remote.origin.url")
 	if err != nil {
 		return root, ""
 	}
@@ -136,9 +137,19 @@ func (s *Server) configWithSources() Config {
 	return c
 }
 
-func (s *Server) skillsWithSources() []agent.Skill {
-	skills := s.a.Skills()
+type skillSource struct {
+	agent.Skill
+	UpdateSource string `json:"update_source"`
+}
+
+func (s *Server) skillsWithSources() []skillSource {
+	catalog := s.a.Skills()
+	skills := make([]skillSource, len(catalog))
+	for i, skill := range catalog {
+		skills[i] = skillSource{Skill: skill, UpdateSource: "local"}
+	}
 	roots := map[string][2]string{}
+	checkouts := map[string]bool{}
 	for i := range skills {
 		skill := &skills[i]
 		local := skill.LocalPath
@@ -149,6 +160,15 @@ func (s *Server) skillsWithSources() []agent.Skill {
 		for _, entry := range s.config.Integrations {
 			if withinPath(entry.LocalPath, skill.Path) || samePath(local, entry.LocalPath) || samePath(local, entry.SourcePath) {
 				skill.GitHubURL, skill.LocalPath, skill.IntegrationID = entry.GitHubURL, entry.LocalPath, entry.ID
+				skill.UpdateSource = "missing_checkout"
+				valid, checked := checkouts[entry.LocalPath]
+				if !checked {
+					valid = verifyCheckoutRoot(s.ctx, entry.LocalPath) == nil
+					checkouts[entry.LocalPath] = valid
+				}
+				if valid {
+					skill.UpdateSource = "git"
+				}
 				found = true
 				break
 			}
@@ -168,8 +188,11 @@ func (s *Server) skillsWithSources() []agent.Skill {
 		if skill.LocalPath == "" {
 			skill.LocalPath = filepath.Dir(skill.Path)
 		}
-		if source[0] != "" && skill.GitHubURL != "" {
+		// A homepage in frontmatter is not installation provenance. In particular,
+		// an adapter Skill must not update an unrelated enclosing Git project.
+		if source[0] != "" && source[1] != "" && strings.EqualFold(githubOrigin(skill.GitHubURL), source[1]) {
 			skill.LocalPath = source[0]
+			skill.UpdateSource = "git"
 		}
 	}
 	return skills
@@ -211,7 +234,10 @@ func (s *Server) findIntegration(in integrationRequest) (Integration, error) {
 			if skill.IntegrationID != "" {
 				return s.findIntegration(integrationRequest{ID: skill.IntegrationID})
 			}
-			entry.GitHubURL, entry.LocalPath = skill.GitHubURL, skill.LocalPath
+			if skill.UpdateSource != "git" {
+				return entry, fmt.Errorf("skill %s is maintained with its local installation; its project link is not an installed Git update source", in.Name)
+			}
+			entry.GitHubURL, entry.LocalPath = githubOrigin(skill.GitHubURL), skill.LocalPath
 			if withinPath(entry.LocalPath, skill.Path) {
 				entry.SkillPath = skill.Source
 				if !withinPath(entry.LocalPath, entry.SkillPath) {

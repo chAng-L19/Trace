@@ -1,0 +1,24 @@
+/* The palette lives in graph-relations.js. SVG presentation attributes work
+   under Trace’s self-only style policy. Focus changes weight, never hue. */
+.graph-relation-legend{display:flex;align-items:center;flex-wrap:wrap;gap:5px 16px;min-width:0;padding:6px 0;color:var(--muted);font-size:11px;line-height:1.5}
+.graph-relation-legend>span{display:inline-flex;align-items:center;gap:6px}
+.graph-relation-legend svg{flex:none}
+.graph-section>.graph-relation-legend{padding-inline:14px}
+.graph-shell marker[color] path{fill:currentColor}
+.graph-shell g[data-edge-kind] .edge-line{stroke:currentColor;fill:none}
+.graph-shell g[data-edge-kind]:not(.chain-active):not(.chain-selected):not(:focus-visible) .edge-line{stroke-width:1.8px}
+.graph-shell g[data-edge-kind] text{fill:currentColor;paint-order:stroke;stroke:var(--sheet);stroke-width:3px;stroke-linejoin:round;font:600 9px/1 var(--sans,sans-serif);pointer-events:none}
+.exploration-canvas g[data-edge-kind] text{font-size:10px}
+.graph-shell g[data-edge-kind].membership .edge-hit{stroke-dasharray:none}
+.exploration-node.asset{border-left:3px solid var(--muted)}
+.exploration-node.unknown{border-style:dashed}
+.exploration-cross-links{margin-block:14px;overflow-wrap:anywhere}
+.exploration-cross-links .buttons{flex-wrap:wrap;gap:6px}
+.exploration-cross-links button{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+
+.exploration-selection>.note,.exploration-relations>div{overflow-wrap:anywhere}
+.exploration-relations>div{flex-wrap:wrap}
+@media (prefers-reduced-motion:no-preference){
+  .graph-shell .membership[data-edge-live=true]:not(.chain-muted) .edge-line{animation:trace-branch 1.8s linear infinite}
+  @keyframes trace-branch{to{stroke-dashoffset:-8}}
+}

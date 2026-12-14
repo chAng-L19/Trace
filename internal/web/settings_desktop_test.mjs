@@ -56,6 +56,25 @@ assert.match(integrationImport('skill'),/项目下载到 Trace 服务所在机�
 assert.match(integrationFeedback({integrationFeedback:{message:'failure',error:true}}),/role="alert"/);
 assert.match(sourceLinks({path:'/srv/skills/example/SKILL.md'}),/aria-label="复制Skill 文件/);
 
+// A project link describes the tool, not necessarily an updatable Skill installation.
+const skill={name:'example',path:'/srv/skills/example/SKILL.md',github_url:'https://github.com/example/tool'};
+const skillCard=fields=>settings({...state,settingTab:'skills',skills:[{...skill,...fields}]}).match(/<article [^>]*class="skill-row">[\s\S]*?<\/article>/)[0];
+for(const source of ['local',undefined,'future']){
+  const card=skillCard({update_source:source});
+  assert.match(card,/项目主页/);assert.match(card,/href="https:\/\/github.com\/example\/tool"/);
+  assert.match(card,/data-action="skill-detail"/);assert.match(card,/data-action="skill-toggle"/);
+  assert.doesNotMatch(card,/integration-check|integration-update|检查更新|立即更新|已是最新|安装来源/);
+  if(source==='local')assert.match(card,/无独立 Git 更新来源/);
+}
+const missing=skillCard({update_source:'missing_checkout',integration_id:'managed"one'});
+assert.match(missing,/data-id="managed&quot;one"/);assert.match(missing,/Git 检出缺失/);
+assert.doesNotMatch(missing,/integration-check|integration-update|已是最新|无独立 Git 更新来源/);
+for(const github_url of [skill.github_url,'']){
+  const tracked=skillCard({update_source:'git',github_url,integration_id:'managed',disabled:true});
+  for(const action of ['check','update'])assert.ok(tracked.includes(`data-action="integration-${action}" data-id="managed" data-kind="skill" data-name="example"`));
+  assert.doesNotMatch(tracked,/项目主页|无独立 Git 更新来源/);
+}
+
 const elements=Object.fromEntries(['provider-url','provider-model','provider-key','provider-probe-status','provider-probe-button','provider-probe-cancel'].map(id=>[id,{value:'',dataset:{}}]));
 for(const [field,value]of Object.entries(config.provider))elements['provider-'+({api_key:'key'}[field]||field)].value=value;
 const notifications=[];let complete;

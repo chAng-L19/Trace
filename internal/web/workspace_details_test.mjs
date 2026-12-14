@@ -29,8 +29,8 @@ assert.equal(eventLabel('vendor_event'),'vendor_event');
 
 const task=renderPage(state);
 assert.match(task,/aria-label="当前任务内容"/);
-assert.doesNotMatch(task,/aria-label="研究目标、探索方向、观测与发现关系图"/,'activity defers graph mounting');
-assert.match(renderPage({...state,taskTab:'assets'}),/aria-label="研究目标、探索方向、观测与发现关系图"/,'graph remains accessible on demand');
+assert.doesNotMatch(task,/aria-label="研究目标、探索方向、资产、观测与发现关系图"/,'activity defers graph mounting');
+assert.match(renderPage({...state,taskTab:'assets'}),/aria-label="研究目标、探索方向、资产、观测与发现关系图"/,'graph remains accessible on demand');
 assert.doesNotMatch(task,/aria-label="实时轨迹"/,'hidden trajectory is not generated');
 assert.match(task,/id="message-form"/);
 assert.match(task,/<details id="run-goal" class="task-goal"><summary>/);

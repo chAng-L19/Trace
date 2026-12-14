@@ -4,6 +4,8 @@ package web
 // Run only on the designated server with fixed headed CloakBrowser + Xvfb.
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -137,6 +139,71 @@ func runP0Browser(t *testing.T, script string, args ...string) {
 		}
 		ids = append(ids, snap.Run.ID)
 		requests[snap.Run.ID] = request
+	}
+	if script == "research_catalog_browser.mjs" {
+		_, err := store.Update(ids[0], func(s *agent.Snapshot) error {
+			s.Run.Status = agent.StatusPaused
+			s.Messages = nil
+			s.Plan.Tasks = []agent.PlanTask{{ID: "catalog-task", Goal: "Review stored research records", Status: "pending"}}
+			s.Assets = []agent.Asset{
+				{ID: "host-a", Kind: "host", Value: "catalog.example", Coverage: "observed", SourceRunID: ids[0], SourceTaskID: "catalog-task", EvidenceIDs: []string{"catalog-observation"}},
+				{ID: "file-b", Kind: "file", Value: "notes.txt", Coverage: "uncertain", Scope: "excluded", ParentID: "host-a", EvidenceIDs: []string{"catalog-observation"}},
+				{ID: "child-a", Kind: "service", Value: "source.example", Coverage: "discovered", SourceRunID: ids[2], EvidenceIDs: []string{"catalog-observation"}},
+			}
+			s.Relations = []agent.AssetRelation{
+				{From: "host-a", To: "file-b", Kind: "contains", EvidenceIDs: []string{"catalog-observation"}},
+				{From: "file-b", To: "child-a", Kind: "depends_on"},
+			}
+			s.Requirements = []agent.VerificationRequirement{{ID: "catalog-check", Description: "Inspect stored reference"}}
+			s.Checks = []agent.VerificationCheck{{RequirementID: "catalog-check", Status: "unknown", Reason: "No verification claim", EvidenceIDs: []string{"catalog-observation"}}}
+			s.Findings = []agent.Finding{
+				{ID: "finding-a", Title: "Stored observation mapping", Severity: "high", Status: "needs_evidence", SourceStatus: "unknown", Triage: "open", RootCause: "Fixture mapping", Impact: "Shared reference does not establish causality", Remediation: "Inspect the original record", ReproductionSteps: []string{"Read the stored record"}, EvidenceIDs: []string{"catalog-observation"}},
+				{ID: "finding-b", Title: "External record", Severity: "info", Status: "submitted", SourceStatus: "unknown", Triage: "fixed", Impact: "Distinct source run", EvidenceIDs: []string{ids[2] + "/catalog-observation"}},
+			}
+			result := &agent.ToolResult{Stdout: "Stored catalog observation; no execution or verification claim."}
+			body, err := json.Marshal(result)
+			if err != nil {
+				return err
+			}
+			content := string(body)
+			digest := sha256.Sum256(body)
+			s.Run.EventSeq++
+			s.Events = append(s.Events, agent.Event{Sequence: s.Run.EventSeq, Type: "tool_result", CreatedAt: time.Now().UTC(), Data: map[string]string{"request_id": "catalog-request", "call_id": "catalog-call", "evidence_id": "catalog-observation"}})
+			s.Actions = append(s.Actions, agent.Action{RequestID: "catalog-request", CallID: "catalog-call", Adapter: "builtin", Name: "read", Arguments: "{}", Status: "completed", Result: result})
+			s.Evidence = []agent.Evidence{{ID: "catalog-observation", RequestID: "catalog-request", CallID: "catalog-call", Type: "tool_execution", Content: content, ContentHash: hex.EncodeToString(digest[:]), SourceEventSequence: s.Run.EventSeq}}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if script == "frontend_layout_browser.mjs" {
+		// Keep the conversation fixture untouched. A separate run owns a real
+		// unverified observation and chain, as in the P1 fixed-source fixture.
+		id := ids[3]
+		_, err := store.Update(id, func(s *agent.Snapshot) error {
+			for _, record := range []struct{ id, call, content string }{
+				{"ev-layout", "layout-observation", "布局验收：保留来源原文，不代表结论通过。"},
+				{"ev-selection", "selection-observation", "选择验收：手选与批量选择共享真实记录身份。"},
+			} {
+				digest := sha256.Sum256([]byte(record.content))
+				s.Run.EventSeq++
+				s.Events = append(s.Events, agent.Event{Sequence: s.Run.EventSeq, Type: "tool_result", CreatedAt: time.Now().UTC(), Data: map[string]string{"call_id": record.call, "evidence_id": record.id}})
+				s.Evidence = append(s.Evidence, agent.Evidence{ID: record.id, CallID: record.call, Type: "manual_observation", Content: record.content, ContentHash: hex.EncodeToString(digest[:]), SourceEventSequence: s.Run.EventSeq})
+				s.Messages = append(s.Messages, agent.Message{Role: "tool", ToolCallID: record.call, Content: record.content})
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		chain, err := store.CreateEvidenceChain(id, agent.EvidenceChain{Name: "手工记录与来源核对", Summary: "保留原始会话和事件序号，未被报告引用。", Steps: []agent.EvidenceChainStep{{RunID: id, EvidenceID: "ev-layout"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if chain.Verification != "unverified" {
+			t.Fatalf("expected intact manual source, got %s", chain.Verification)
+		}
 	}
 	if os.Getenv("TRACE_ENTRY_BROWSER") == "1" {
 		for _, id := range ids {

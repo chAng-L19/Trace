@@ -129,7 +129,7 @@ const form={querySelector:selector=>({value:taskValues[selector.slice(1)]}),quer
 const tasks=readTask(form,snap.plan.tasks);
 assert.equal(tasks[0],snap.plan.tasks[0]);
 assert.deepEqual(tasks[1],{id:'second',goal:'Verify result',completion_criteria:'',mode:'explore',priority:3,success_contains:'OK',input_attachment_ids:['input-1'],dependencies:['task-1']});
-const mcpValues={'mcp-original':JSON.stringify({name:'browser',command:'old'}),'mcp-name':'browser','mcp-description':'Local analysis','mcp-transport':'stdio','mcp-command':'node','mcp-args':'C:\\Program Files\\server.js\n--stdio','mcp-dir':'','mcp-env':'TOKEN=[stored secret]\nPAIR=a=b'};
+const mcpValues={'mcp-original':JSON.stringify({name:'browser',command:'old'}),'mcp-name':'browser','mcp-description':'Local analysis','mcp-transport':'stdio','mcp-command':'node','mcp-args':JSON.stringify(['C:\\Program Files\\server.js','--stdio']),'mcp-dir':'','mcp-env':'TOKEN=[stored secret]\nPAIR=a=b'};
 const next=readMCP({querySelector:selector=>({value:mcpValues[selector.slice(1)],checked:false})},{mcp:[{name:'other',command:'python'},{name:'browser',command:'old'}]});
 assert.equal(next.mcp.length,2);
 assert.deepEqual(next.mcp[1].args,['C:\\Program Files\\server.js','--stdio']);
@@ -195,6 +195,25 @@ assert.match(claim,/Readable claim/);
 assert.match(claim,/计划中仍有任务未完成/);
 assert.match(claim,/status incomplete/);
 assert.doesNotMatch(claim,/not verified/);
+// The catalog route must detach task ownership, and archive entries must
+// point at the clicked run rather than the most recently selected session.
+assert.deepEqual(resolveRoute('#overview',run.id),{page:'overview',historyDetail:false});
+for(const [hash,mode] of [['#evidence','chains'],['#evidence/records','records']]){
+  const route=resolveRoute(hash,run.id);
+  assert.deepEqual(route,{page:'evidence',historyDetail:false,catalogMode:mode});
+  const html=renderPage({...state,...route,chains:[],catalog:[]});
+  assert.ok(html.includes(`href="${hash}" aria-current="page"`));
+  assert.doesNotMatch(html,/id="task-tab-evidence"|id="run-selector"/);
+}
+{
+  const visible={...run,id:'source A'},hidden={...run,id:'hidden',deleted:true};
+  const archive={...state,page:'history',historyDetail:false,runs:[visible],hiddenRuns:[hidden]};
+  const html=renderPage(archive);
+  assert.match(html,/class="session-evidence" href="#history\/source%20A\?tab=evidence"/);
+  assert.doesNotMatch(renderPage({...archive,historyHidden:true}),/session-evidence/);
+  const target=resolveRoute('#history/source%20A?tab=evidence');
+  assert.equal(target.runID,visible.id);assert.equal(target.deepLink.tab,'evidence');
+}
 const archivePage=renderPage({...state,page:'history',taskTab:'evidence'});
 assert.match(archivePage,/data-action="task-tab" data-tab="artifacts"/);
 assert.doesNotMatch(archivePage,/id="record-panel-artifacts"/,'inactive artifact cards are not generated');
@@ -220,9 +239,15 @@ assert.doesNotMatch(sourceLinks({path:localPath}),/GitHub|href=/);
 assert.doesNotMatch(sourceLinks({url:'http://localhost:8080/mcp'}),/本地路径/);
 assert.doesNotMatch(sourceLinks({github_url:'javascript:alert(1)'}),/href=/);
 assert.doesNotMatch(sourceLinks({path:'<img src=x>'}),/<img/);
-assert.match(integrationActions({github_url:github},'skill','droid-asc'),/data-kind="skill" data-name="droid-asc"/);
+assert.match(integrationActions({github_url:github,update_source:'git'},'skill','droid-asc'),/data-kind="skill" data-name="droid-asc"/);
 assert.match(integrationActions({github_url:github,integration_id:'project-1'},'mcp','custom'),/data-id="project-1"/);
 assert.equal(integrationActions({path:localPath},'skill','local'),'');
+const homepageMCP={name:'homepage-only',url:'https://example.invalid/mcp',github_url:github};
+assert.equal(integrationActions(homepageMCP,'mcp',homepageMCP.name),'');
+assert.match(sourceLinks(homepageMCP,'mcp'),/项目主页/);
+assert.match(sourceLinks(homepageMCP,'mcp'),/href="https:\/\/github.com/);
+assert.match(integrationActions({...homepageMCP,local_path:localPath},'mcp',homepageMCP.name),/integration-check/);
+assert.match(integrationActions({...homepageMCP,integration_id:'saved-project'},'mcp',homepageMCP.name),/data-id="saved-project"/);
 const formValues={'integration-url':'https://github.com/example/repo/tree/main/mcp','integration-name':'custom','integration-command':'node','integration-args':'C:\\Program Files\\server.js\n--stdio','integration-env':'TOKEN=a=b\nEMPTY='};
 const importForm={dataset:{kind:'mcp'},querySelector:selector=>({value:formValues[selector.slice(1)]})};
 assert.deepEqual(readIntegration(importForm),{kind:'mcp',url:formValues['integration-url'],name:'custom',disabled:false,mcp:{name:'custom',disabled:false,command:'node',args:['C:\\Program Files\\server.js','--stdio'],env:{TOKEN:'a=b',EMPTY:''}}});
@@ -237,7 +262,7 @@ assert.match(integrationResult({status:'local_changes'}),/已保留当前版本/
 assert.match(integrationResult({status:'pinned'}),/已固定版本，不跟踪分支更新/);
 assert.match(integrationResult({status:'imported',integration:{mcp_names:['new']},config:{mcp:[{name:'new',disabled:true}]}}),/服务尚未启动/);
 assert.match(integrationResult({status:'update_available',latest_revision:'1234567890123456'}),/立即更新.*123456789012/);
-const sourceSkills=renderPage({...state,page:'settings',settingTab:'skills',skills:[{name:'droid-asc',description:'Android analysis',path:localPath,github_url:github}]});
+const sourceSkills=renderPage({...state,page:'settings',settingTab:'skills',skills:[{name:'droid-asc',description:'Android analysis',path:localPath,github_url:github,update_source:'git'}]});
 assert.ok(sourceSkills.indexOf('class="skill-row"')<sourceSkills.indexOf('id="github-import"'));
 assert.match(sourceSkills,/data-action="integration-check"/);
 const sourceMCP=mcpDetail({mcp:[{name:'custom',command:'node',github_url:github,local_path:localPath}]},[],0);

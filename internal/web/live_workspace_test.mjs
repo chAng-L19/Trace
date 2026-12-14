@@ -47,7 +47,7 @@ assert.match(directionWorkspace,/<div class="workspace-column"><section class="p
 assert.ok(directionWorkspace.indexOf('class="task-exploration"')<directionWorkspace.indexOf('<aside class="task-inspector"'),'exploration belongs below the dialogue in the left column');
 assert.match(directionWorkspace,/data-exploration-preview="true"/,'workspace mounts the compact interactive graph');
 assert.doesNotMatch(directionWorkspace,/class="exploration-view"/,'full graph mounts only on the assets tab');
-assert.match(renderPage(withDirections),/资产与探索 · 1 方向 \/ 0 资产/);
+assert.match(renderPage(withDirections),/发现与探索 · 0 发现 \/ 0 资产/);
 const directionPage=renderPage({...withDirections,taskTab:'assets'});
 assert.ok(directionPage.indexOf('data-exploration-run=')<directionPage.indexOf('资产覆盖图'),'task assets tab leads with the actual exploration map');
 assert.doesNotMatch(html,/class="trajectory-panel"/,'hidden trajectory and inspector are not built');

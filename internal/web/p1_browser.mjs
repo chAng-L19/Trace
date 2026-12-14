@@ -30,12 +30,33 @@ async function newPage(width=1440){
 async function navigate(page,hash){await page.evaluate(value=>{location.hash=value},hash);await frame(page)}
 async function readyRun(page,id){await page.waitForFunction(async expected=>{const {state}=await import('/app.js');return state.page==='history'&&state.selected===expected&&state.snap?.run.id===expected&&!state.runLoading},id);await frame(page)}
 async function openDetails(page,selector){const item=page.locator(selector);if(!await item.evaluate(el=>el.open))await item.locator(':scope > summary').click()}
-async function configSave(page,status=200){const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/config'&&r.request().method()==='PUT');await page.locator('#config-form button[type=submit]').click();const result=await response;assert.equal(result.status(),status,await result.text());const body=await result.json();if(status===200)await page.waitForFunction(async revision=>{const {state}=await import('/app.js');return state.config?.revision===revision&&!state.settingsResources?.config?.loading},body.config.revision);await page.waitForFunction(()=>!document.querySelector('#config-form button[type=submit]').disabled);return body}
+async function configSave(page,status=200,selector='#provider-save'){
+ const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/config'&&r.request().method()==='PUT');
+ await page.locator(selector).click();
+ const result=await response,body=await result.json();assert.equal(result.status(),status,body.code||'configuration write');
+ if(status===200)await page.waitForFunction(async revision=>{
+   const {state}=await import('/app.js');
+   return state.config?.revision===revision&&document.querySelector('#config-form')?.dataset.configRevision===revision&&
+     !document.querySelector('#detail-dialog[open]')&&!Object.values(state.settingsResources).some(r=>r.loading);
+ },body.config.revision);
+ await page.waitForSelector('#config-form:not([aria-busy])',{state:'attached'});
+ return body;
+}
+async function reloadModelConfig(page,revision){
+ const response=page.waitForResponse(r=>new URL(r.url()).pathname==='/api/config'&&r.request().method()==='GET');
+ await page.locator('.provider-profile-list [data-action=reload-settings]').click();
+ assert.equal((await response).status(),200);
+ await page.waitForFunction(async expected=>{
+   const {state}=await import('/app.js');
+   return state.config?.revision===expected&&!state.settingsResources.config.loading&&
+     document.querySelector('#config-form')?.dataset.configRevision===expected;
+ },revision);
+}
 async function configRead(page){return page.evaluate(async()=>await(await fetch('/api/config')).json())}
 async function modelCheckpoint(page,label){
  const data=await page.evaluate(async()=>{
   const {state}=await import('/app.js'),pick=c=>c?{revision:c.revision,provider:{model:c.provider?.model,image_input:c.provider?.image_input,reasoning_efforts:c.provider?.reasoning_efforts,model_capabilities:c.provider?.model_capabilities},role_models:c.role_models}:null;
-  const response=await fetch('/api/config'),config=await response.json(),ids=['provider-model','provider-image-input','model-default-efforts',...['orchestrator','worker','recon'].flatMap(role=>['mode','provider','model','effort'].map(field=>'model-role-'+role+'-'+field))];
+  const response=await fetch('/api/config'),config=await response.json(),ids=['provider-model','provider-image-declaration','model-default-efforts',...['orchestrator','worker','recon'].flatMap(role=>['mode','provider','model','effort'].map(field=>'model-role-'+role+'-'+field))];
   const rows=Object.fromEntries(ids.map(id=>{const el=document.getElementById(id);return [id,el?{value:el.value,checked:el.type==='checkbox'?el.checked:undefined,base:el.dataset.configBase,checked_base:el.dataset.configChecked,conflict:el.dataset.configConflict,disabled:el.disabled,options:el.tagName==='SELECT'?[...el.options].map(option=>({value:option.value,selected:option.selected})):undefined}:null]}));
   let submitted;try{const {readConfigForm}=await import('/settings.js');submitted=pick(readConfigForm(state.config,'provider'))}catch{submitted={form_parse_failed:true}}
   return {http_status:response.status,config:pick(config),state:pick(state.config),submitted,form_revision:document.getElementById('config-form')?.dataset.configRevision,rows};
@@ -78,9 +99,10 @@ try{
  assert.equal(remount.afterSync.value,'high');assert.equal(remount.afterSync.conflict,'true');assert.match(remount.validation,/未声明支持/);assert.equal(remount.retained.value,'high');assert.equal(remount.retained.conflict,undefined);assert.equal(remount.ephemeral.value,'new');assert.deepEqual(remount.errors,[]);
  stage('model rows and revision conflict');
  const a=await newPage(),aDocument=await a.goto(base+'/#models',{waitUntil:'commit'});assert.equal(aDocument?.status(),200,'model A document response');
- stage('model A ready');await a.bringToFront();await a.waitForSelector('#model-role-worker-mode');
+ stage('model A ready');await a.bringToFront();await a.waitForSelector('#provider-url');
+ await openDetails(a,'#provider-additional-config');await openDetails(a,'#model-role-forms');await openDetails(a,'#model-price-forms');
  const b=await newPage(),bDocument=await b.goto(base+'/#models',{waitUntil:'commit'});assert.equal(bDocument?.status(),200,'model B document response');
- stage('model B ready');await b.bringToFront();await b.waitForSelector('#model-role-worker-mode');
+ stage('model B ready');await b.bringToFront();await b.waitForSelector('#provider-url');
  const selectControls=await a.evaluate(async()=>{
   const {patchLive}=await import('/interactions.js');
   const run=(initial,fresh,draft)=>{const host=document.createElement('div');host.innerHTML=initial;const select=host.querySelector('select');if(draft!==undefined)select.value=draft;patchLive(host,fresh);return {value:select.value,base:select.dataset.configBase,conflict:select.dataset.configConflict,selected:[...select.selectedOptions].map(option=>({text:option.textContent,disabled:option.disabled}))}};
@@ -91,9 +113,10 @@ try{
  const initial=await configRead(a);assert.ok(initial.revision);assert.equal(await a.locator('#provider-key').inputValue(),'[stored secret]');
  assert.equal(await b.locator('#config-form').getAttribute('data-config-revision'),initial.revision);
  await b.locator('#provider-model').fill('p1-stale-draft');
+ currentPage=a;await a.bringToFront();
  await a.locator('#model-role-worker-mode').selectOption('custom');
  await a.locator('#model-role-worker-effort').selectOption('high');
- await openDetails(a,'#caps-default');
+ await openDetails(a,'#default-capability-forms');await openDetails(a,'#caps-default');
  const capability=a.locator('[data-capability-row="default"]').last(),capIndex=await capability.getAttribute('data-row'),capPrefix='#caps-default-'+capIndex;
  await a.locator(capPrefix+'-model').fill('p1-row-model');await a.locator(capPrefix+'-image').selectOption('true');await a.locator(capPrefix+'-efforts').fill('high');
  const price=a.locator('[data-model-price]').last(),priceIndex=await price.getAttribute('data-model-price'),pricePrefix='#model-price-'+priceIndex;
@@ -105,38 +128,145 @@ try{
  assert.equal(current.provider.api_key,'[stored secret]');assert.equal(current.role_models.worker.reasoning_effort,'high');assert.equal(current.role_models.worker.model,'main');
  assert.equal(current.provider.model_capabilities['p1-row-model'].image_input,true);assert.deepEqual(current.provider.model_capabilities['p1-row-model'].reasoning_efforts,['high']);
  assert.equal(rate.input_per_million,'1.123456789123456789');assert.equal(rate.cache_write_per_million,'0');assert.equal(rate.billing_basis,'disjoint_cache_v1');
+ currentPage=b;await b.bringToFront();
  await modelCheckpoint(b,'B before stale save');
  const conflict=await configSave(b,409);assert.equal(conflict.code,'config_revision_conflict');assert.equal(await b.locator('#provider-model').inputValue(),'p1-stale-draft');
  assert.equal((await configRead(b)).provider.model,'main');
- const reload=b.waitForResponse(r=>new URL(r.url()).pathname==='/api/config'&&r.request().method()==='GET');await b.locator('[data-action=reload-settings]').click();await reload;
- await b.waitForFunction(async revision=>{const {state}=await import('/app.js');return state.config?.revision===revision&&!state.settingsResources.config.loading},current.revision);
+ await reloadModelConfig(b,current.revision);
  await modelCheckpoint(b,'B after reload with draft');
  assert.equal(await b.locator('#provider-model').inputValue(),'p1-stale-draft');await configSave(b,409);
- await b.locator('[data-action=discard-config]').click();assert.equal(await b.locator('#provider-model').inputValue(),'main');await modelCheckpoint(b,'B after discard');await b.locator('#provider-image-input').check();await modelCheckpoint(b,'B before successful save');await configSave(b);
+ await b.locator('[data-action=discard-config]').click();assert.equal(await b.locator('#provider-model').inputValue(),'main');await modelCheckpoint(b,'B after discard');await openDetails(b,'#default-capability-forms');await b.locator('#provider-image-declaration').selectOption('true');await modelCheckpoint(b,'B before successful save');await configSave(b);
  const afterB=await modelCheckpoint(b,'B after successful save');assert.equal((await configRead(b)).provider.api_key,'[stored secret]');assert.equal(afterB.config.role_models?.worker?.reasoning_effort,'high','B unrelated provider image edit must retain worker effort');assert.equal(afterB.config.role_models?.worker?.model,'main');
  receipt.checks.push({name:'ordinary rows and A/B revision',passed:true,precision:rate.input_per_million,staleStatuses:[409,409],maskedSecret:true});
 
- stage('MCP and local catalogs');currentPage=a;
+ stage('model API add, edit and select');
+ const binding=page=>page.evaluate(async id=>(await(await fetch('/api/runs/'+id)).json()).run.model_selection,run);
+ const originalBinding=await binding(b);assert.equal(originalBinding.model,'main');
+ await b.locator('[data-action=provider-profile-new]').click();
+ const editor=b.locator('[data-model-provider]:not([hidden]) .provider-connection-fields');
+ await editor.locator('input[id$="-name"]').fill('p1-alternate');
+ await editor.locator('input[id$="-model"]').fill('alternate-model');
+ await editor.locator('input[type=url]').fill('https://alternate.invalid/v1');
+ assert.equal(await b.locator('[data-provider="p1-alternate"]').count(),0,'new drafts are not saved defaults');
+ await configSave(b);
+ const alternate=await configRead(b);assert.equal(alternate.providers['p1-alternate'].model,'alternate-model');
+ assert.equal(alternate.active_provider||'default','default');
+ await b.locator('[data-editor=default]').click();
+ await b.locator('.provider-profile-select').filter({hasText:'p1-alternate'}).click();
+ await editor.locator('input[id$="-model"]').fill('alternate-edited');
+ const editingID=await editor.locator('input[id$="-name"]').getAttribute('id');
+ await reloadModelConfig(a,alternate.revision);
+ await a.locator('[data-action=provider-profile-new]').click();
+ const earlier=a.locator('[data-model-provider]:not([hidden]) .provider-connection-fields');
+ await earlier.locator('input[id$="-name"]').fill('a-p1-sibling');
+ await earlier.locator('input[id$="-model"]').fill('sibling-model');
+ await earlier.locator('input[type=url]').fill('https://sibling.invalid/v1');
+ const inserted=await configSave(a);
+ await reloadModelConfig(b,inserted.config.revision);
+ assert.equal(await editor.locator('input[id$="-name"]').getAttribute('id'),editingID,'a sorted insertion keeps the same editor identity');
+ assert.equal(await editor.locator('input[id$="-name"]').inputValue(),'p1-alternate');
+ assert.equal(await editor.locator('input[id$="-model"]').inputValue(),'alternate-edited');
+ assert.equal(await editor.locator('input[type=url]').inputValue(),'https://alternate.invalid/v1');
+ await configSave(b,409); // Reload retains the original revision of an existing draft.
+ assert.equal((await configRead(b)).providers['a-p1-sibling'].model,'sibling-model');
+ await b.locator('[data-action=discard-config]').click();
+ await b.locator('.provider-profile-select').filter({hasText:'p1-alternate'}).click();
+ await editor.locator('input[id$="-model"]').fill('alternate-edited');
+ await configSave(b);
+ const useAlternate='[data-action=provider-profile-switch][data-provider="p1-alternate"]';
+ await configSave(b,200,useAlternate);
+ const switched=await configRead(b);assert.equal(switched.active_provider,'p1-alternate');
+ assert.equal(switched.providers['p1-alternate'].model,'alternate-edited');
+ assert.deepEqual(switched.role_models,alternate.role_models);assert.deepEqual(await binding(b),originalBinding);
+ assert.equal(await b.locator(useAlternate).isDisabled(),true);
+ assert.match(await b.locator('#model-connection').innerText(),/alternate-edited.*未检测/);
+ const defaultCard=b.locator('.provider-profile-card[data-active=true]');
+ assert.equal(await defaultCard.locator('[id^=profile-status-]').innerText(),'未检测');
+ assert.doesNotMatch(await defaultCard.innerText(),/已连接|检测通过/);
+ assert.equal(await b.evaluate(()=>window.__p1.calls.filter(c=>c.url==='/api/provider/probe').length),0,'saving is not a probe');
+ await b.screenshot({path:path.join(output,'models-api-1440.png'),fullPage:true,timeout:10000});
+ await editor.locator('input[id$="-name"]').fill('p1-renamed');
+ await configSave(b);
+ const renamed=await configRead(b);assert.equal(renamed.active_provider,'p1-renamed');
+ assert.equal(renamed.providers['p1-alternate'],undefined);assert.equal(renamed.providers['p1-renamed'].model,'alternate-edited');
+ assert.deepEqual(renamed.role_models,alternate.role_models);assert.deepEqual(await binding(b),originalBinding);
+ const restored=await configSave(b,200,'[data-action=provider-profile-switch][data-provider=default]');
+ assert.equal((await configRead(b)).active_provider||'default','default');
+ receipt.checks.push({name:'API add, stable draft across sorted insertion, revision conflict, default switch and rename, retained role and Run bindings',passed:true});
+
+ stage('MCP add, edit and persistent toggle');currentPage=a;await a.bringToFront();
+ // Hash navigation reuses A's settings cache. Explicitly refresh after B's successful writes.
+ await reloadModelConfig(a,restored.config.revision);
+ await navigate(a,'#mcp');await a.waitForSelector('[data-action=mcp-new]');
+ const initialMcp=await configRead(a),endpoint=initialMcp.mcp.find(m=>m.name==='p1-mcp').url;
+ const service=async()=> (await configRead(a)).mcp.find(m=>m.name==='p1-json');
+ const toggle='[data-action=mcp-toggle][data-service="p1-json"]';
+ const protocol=()=>a.evaluate(async()=>{
+   const rows=await(await fetch('/api/mcp/status')).json(),tools=await(await fetch('/api/tools')).json();
+   return {state:rows.find(row=>row.name==='p1-json').connection.state,registered:tools.some(t=>t.adapter==='mcp'&&t.server_name==='p1-json')};
+ });
+ await a.locator('[data-action=mcp-new]').click();await assertDialog(a,'添加 MCP 服务');
+ await a.locator('#mcp-source').selectOption('json');
+ const paste=a.locator('#mcp-paste');
+ await paste.fill(JSON.stringify({url:endpoint,enabled:false,disabled:false}));
+ await a.locator('[data-action=mcp-fill]').click();
+ assert.match(await a.locator('#dialog-error').innerText(),/enabled 与 disabled 冲突/);
+ assert.ok(await paste.isVisible());assert.equal(await service(),undefined);
+ await paste.fill(JSON.stringify({mcpServers:{'p1-json':{url:endpoint,enabled:false,http_headers:{'X-P1-Import':'alias-value'}}}}));
+ await a.locator('[data-action=mcp-fill]').click();assert.equal(await a.locator('#mcp-url').inputValue(),endpoint);
+ await a.screenshot({path:path.join(output,'mcp-connection-1440.png'),fullPage:true,timeout:10000});
+ assert.equal(await a.locator('#dialog-error').count(),0);
+ assert.equal(await a.locator('#mcp-enabled').isChecked(),false);assert.equal(await service(),undefined,'paste alone does not persist');
+ assert.equal(await a.locator('#mcp-headers').inputValue(),'X-P1-Import=alias-value');
+ const jsonWrite=a.waitForRequest(r=>new URL(r.url()).pathname==='/api/config'&&r.method()==='PUT');
+ await configSave(a,200,'#mcp-form button.primary');await a.waitForSelector(toggle);
+ const imported=(await jsonWrite).postDataJSON().mcp.find(m=>m.name==='p1-json');
+ assert.deepEqual(imported.headers,{'X-P1-Import':'alias-value'});assert.equal(imported.http_headers,undefined);
+ assert.equal((await service()).disabled,true);assert.deepEqual((await service()).headers,{'X-P1-Import':'[stored secret]'});assert.equal((await service()).http_headers,undefined);assert.deepEqual(await protocol(),{state:'disabled',registered:false});
+ await a.locator('#page [data-action=mcp-edit][data-service="p1-json"]').click();
+ assert.equal(await a.locator('#mcp-name').evaluate(el=>el.readOnly),true);
+ await a.locator('#mcp-description').fill('P1 JSON service');await configSave(a,200,'#mcp-form button.primary');
+ assert.equal((await service()).disabled,true);assert.equal((await service()).description,'P1 JSON service');
+ await configSave(a,200,toggle);assert.ok(!(await service()).disabled);
+ assert.deepEqual(await protocol(),{state:'connected',registered:true});
+ await a.reload();await a.waitForSelector(toggle);assert.ok(await a.locator(toggle).isChecked());
+ await configSave(a,200,toggle);await a.reload();await a.waitForSelector(toggle);
+ assert.equal(await a.locator(toggle).isChecked(),false);assert.equal((await service()).url,endpoint);
+ assert.deepEqual(await protocol(),{state:'disabled',registered:false});
+ receipt.checks.push({name:'single MCP JSON preview, disabled edit, live discovery and persisted off/on/off',passed:true});
+
+ stage('MCP and browser extension catalogs');
  await navigate(a,'#history/'+run);await readyRun(a,run);
  await navigate(a,'#mcp');await a.waitForSelector('[data-integration-kind=mcp]');
- assert.equal(await a.locator('[data-integration-kind=local]').count(),0);assert.equal(await a.locator('#local-json').count(),0);
- await openDetails(a,'#run-tool-selection');assert.equal(await a.locator('[data-tool-id="'+localTool+'"]').count(),0);
+ assert.equal(await a.locator('#local-json').count(),0);
+ await openDetails(a,'#run-tool-selection');
  await a.locator('[data-tool-id="'+mcpTool+'"]').uncheck();await toolsSave(a);
- assert.ok(!(await selectedTools(a)).includes(mcpTool));assert.ok((await selectedTools(a)).includes(localTool),'MCP selection preserves local selection');
+ assert.ok(!(await selectedTools(a)).includes(mcpTool));assert.ok((await selectedTools(a)).includes(localTool),'MCP selection preserves other tools');
  await a.locator('[data-tool-id="'+mcpTool+'"]').check();await toolsSave(a);
- await navigate(a,'#local-tools');await a.waitForSelector('[data-integration-kind=local]');assert.equal(await a.locator('[data-integration-kind=mcp]').count(),0);assert.equal(await a.locator('#mcp-json').count(),0);
- await openDetails(a,'#run-tool-selection');assert.equal(await a.locator('[data-tool-id="'+mcpTool+'"]').count(),0);
- await a.locator('[data-tool-id="'+localTool+'"]').uncheck();await toolsSave(a);assert.ok((await selectedTools(a)).includes(mcpTool),'local selection preserves MCP selection');
+ await navigate(a,'#local-tools');await a.waitForSelector('[data-integration-kind=local]');
+ assert.equal(await a.locator('#mcp-json').count(),0);
+ await openDetails(a,'#run-tool-selection');assert.equal(await a.locator('[data-tool-id="'+mcpTool+'"]').count(),1);
+ await a.locator('[data-tool-id="'+localTool+'"]').uncheck();await toolsSave(a);assert.ok((await selectedTools(a)).includes(mcpTool),'browser edit preserves MCP selection');
  await a.locator('[data-tool-id="'+localTool+'"]').check();await toolsSave(a);
- await a.locator('[data-action=local-detail]').first().click();const localTitle=await a.locator('#dialog-title').innerText();await assertDialog(a,localTitle);
- const localConfig=(await configRead(a)).local_tools[0];if(!localConfig.local_path)assert.doesNotMatch(await a.locator('#dialog-content').innerText(),/项目目录/);
+ await a.locator('[data-integration-kind=local] [data-action=local-detail]').filter({hasText:'lightpanda'}).click();await assertDialog(a,'lightpanda');
+ assert.doesNotMatch(await a.locator('#dialog-content').innerText(),/启动命令|启动参数|ARGV|JSONL|python3|执行工作目录/);
  await a.keyboard.press('Escape');assert.equal(await a.locator('#detail-dialog').evaluate(el=>el.open),false);
- receipt.checks.push({name:'MCP/local independent catalogs and selections',passed:true});
+ receipt.checks.push({name:'MCP and supported browser selection retention',passed:true});
 
  stage('skills');
  await navigate(a,'#skills');await a.waitForSelector('[data-action=skill-detail]');
  for(const name of ['asc','frida','web-analysis','cloakbrowser']){const card=a.locator('[data-action=skill-detail][data-name="'+name+'"]');assert.equal(await card.count(),1);const description=await card.locator('p').innerText();assert.match(description,/[\u4e00-\u9fff]/);assert.match(description,/[A-Za-z]{5}/)}
  assert.equal(await a.evaluate(()=>window.__p1.calls.filter(call=>/^\/api\/skills\//.test(call.url)).length),0,'skill bodies stay on demand');
+ const skillRows=await a.evaluate(async()=>await(await fetch('/api/skills')).json());
+ const localSkill=skillRows.find(skill=>skill.name==='asc');assert.equal(localSkill.update_source,'local');
+ const localCard=a.locator('.skill-row').filter({has:a.locator('[data-action=skill-detail][data-name=asc]')});
+ assert.match(await localCard.innerText(),/项目主页/);assert.match(await localCard.innerText(),/无独立 Git 更新来源/);
+ assert.equal(await localCard.locator('[data-action=integration-check],[data-action=integration-update]').count(),0);
+ const gitSkill=skillRows.find(skill=>skill.name==='fixture-skill');assert.equal(gitSkill?.update_source,'git','Git fixture must own its checkout');
+ const gitCard=a.locator('.skill-row').filter({has:a.locator('[data-action=skill-detail][data-name="'+gitSkill.name+'"]')});
+ for(const action of ['check','update'])assert.equal(await gitCard.locator('[data-action=integration-'+action+']').count(),1);
+ assert.equal(await a.evaluate(()=>window.__p1.calls.filter(c=>c.url.startsWith('/api/integrations/')).length),0);
+ receipt.checks.push({name:'local Skill homepage separate from Git checkout actions',passed:true});
  await a.locator('[data-action=skill-detail][data-name=asc]').click();await a.waitForFunction(()=>document.querySelector('#detail-dialog').open);await assertDialog(a,'asc');assert.match(await a.locator('#dialog-content').innerText(),/description:/);await a.keyboard.press('Escape');
  receipt.checks.push({name:'four bilingual skill descriptions and on-demand body',passed:true});
 
@@ -173,17 +303,25 @@ try{
  await a.screenshot({path:path.join(output,'p1-desktop.png'),fullPage:true,timeout:10000});
 
  stage('mobile model forms');
- const mobile=await newPage(390),mobileDocument=await mobile.goto(base+'/#models',{waitUntil:'commit'});assert.equal(mobileDocument?.status(),200,'mobile model page document response');await mobile.waitForSelector('#model-role-worker-mode');
+ const mobile=await newPage(390),mobileDocument=await mobile.goto(base+'/#models',{waitUntil:'commit'});assert.equal(mobileDocument?.status(),200,'mobile model page document response');await mobile.waitForSelector('#provider-url');
+ await mobile.screenshot({path:path.join(output,'models-api-390.png'),fullPage:true,timeout:10000});
+ await openDetails(mobile,'#provider-additional-config');await openDetails(mobile,'#model-role-forms');
  const mobileConfig=await modelCheckpoint(mobile,'mobile before effort assertion');assert.equal(mobileConfig.config.role_models?.worker?.reasoning_effort,'high','same-origin API must retain high before the mobile DOM check');
  assert.equal(await mobile.locator('#provider-key').inputValue(),'[stored secret]');assert.equal(await mobile.locator('#model-role-worker-effort').inputValue(),'high');
  const overflow=await mobile.evaluate(()=>({document:document.documentElement.scrollWidth,viewport:innerWidth}));assert.ok(overflow.document<=overflow.viewport+3,'row forms overflow mobile viewport: '+JSON.stringify(overflow));
+ stage('mobile MCP editor');
+ await navigate(mobile,'#mcp');await mobile.waitForSelector('[data-action=mcp-edit][data-service="p1-json"]');
+ await mobile.locator('[data-action=mcp-edit][data-service="p1-json"]').click();await mobile.waitForSelector('#mcp-form');
+ await assertDialog(mobile,await mobile.locator('#dialog-title').innerText());
+ await mobile.screenshot({path:path.join(output,'mcp-connection-390.png'),fullPage:true,timeout:10000});
+ await mobile.locator('#close-dialog').click();await mobile.waitForFunction(()=>!document.querySelector('#detail-dialog').open);
  stage('mobile local catalog');
  await navigate(mobile,'#local-tools');await mobile.waitForSelector('[data-integration-kind=local]');
  stage('mobile local detail');
  await mobile.locator('[data-integration-kind=local] [data-action=local-detail]').first().click();await assertDialog(mobile,await mobile.locator('#dialog-title').innerText());await mobile.screenshot({path:path.join(output,'p1-mobile.png'),fullPage:true,timeout:10000});
  stage('runtime error checks');
  for(const page of [a,b,mobile])assert.deepEqual(await page.evaluate(()=>window.__p1.errors),[]);
- receipt.checks.push({name:'390px row forms and named dialog',passed:true});receipt.result='PASS';
+ receipt.checks.push({name:'390px model/MCP forms and named browser dialog',passed:true});receipt.result='PASS';
 }catch(error){
  receipt.result='FAIL';receipt.error=String(error);receipt.failedStage=receipt.stage;stage('failed '+error);
  receipt.pageDiagnostics=[];for(const [index,page] of pages.entries()){if(page.isClosed())continue;try{receipt.pageDiagnostics.push({index,...await boundedDiagnostic(page.evaluate(()=>{const el=document.getElementById('model-role-worker-mode'),style=el&&getComputedStyle(el),rect=el?.getBoundingClientRect();return {url:location.href,readyState:document.readyState,worker:el?{display:style.display,visibility:style.visibility,rect:{x:rect.x,y:rect.y,width:rect.width,height:rect.height},hidden:el.hidden,ancestors:[...function*(node){for(;node;node=node.parentElement)yield node}(el)].map(node=>({tag:node.tagName,id:node.id,display:getComputedStyle(node).display,visibility:getComputedStyle(node).visibility,contentVisibility:getComputedStyle(node).contentVisibility}))}:null,errors:window.__p1?.errors,calls:window.__p1?.calls}}))})}catch(diagnosticError){receipt.pageDiagnostics.push({index,error:String(diagnosticError)})}}

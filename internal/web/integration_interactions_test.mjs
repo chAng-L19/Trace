@@ -1,6 +1,6 @@
-import {boundedCache} from './static/interactions.js';
+import {boundedCache,bindMCPToggleTargets} from './static/interactions.js';
 import {configHeaders} from './static/config-revision.js';
-const createContext=values=>vm.createContext(Object.assign(values,{boundedCache,configHeaders,delivery:values.delivery||{close(){}},scopedNotice(){return (...args)=>values.notice?.(...args)}}));
+const createContext=values=>vm.createContext(Object.assign(values,{boundedCache,bindMCPToggleTargets,configHeaders,delivery:values.delivery||{close(){}},scopedNotice(){return (...args)=>values.notice?.(...args)}}));
 import fs from 'node:fs';
 import vm from 'node:vm';
 import assert from 'node:assert/strict';
@@ -12,7 +12,11 @@ const source=fs.readFileSync(new URL('./static/app.js',import.meta.url),'utf8');
 const section=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
 function deferred(){let resolve,reject;const promise=new Promise((yes,no)=>{resolve=yes;reject=no});return {promise,resolve,reject}}
 function harness(){
-  const dialog={open:true,showModal(){this.open=true},close(){this.open=false}},title={textContent:'shared'},content={innerHTML:'original',prepend(){}};
+  const dialog={open:true,showModal(){this.open=true},close(){this.open=false}},title={textContent:'shared'},content={innerHTML:'original',prepend(){},
+    querySelector(selector){return selector.includes('mcp-toggle')&&['original','<mcp-detail/>'].includes(this.innerHTML)?this.toggle:null},
+    querySelectorAll(selector){const el=this.querySelector(selector);return el?[el]:[]},
+    toggle:{dataset:{action:'mcp-toggle',service:'shared',targetDisabled:'true'}},
+  };
   const elements={'#detail-dialog':dialog,'#dialog-title':title,'#dialog-content':content};
   const state={page:'settings',settingTab:'tools',settingsResources:{tools:{available:true}},config:{mcp:[{name:'shared'}]},tools:[],skills:[{name:'shared'}]};
   const context={chainEvents:{action:async()=>false},state,detailRevision:0,navigation:0,structuredClone,TextDecoder,Uint8Array,atob,$:selector=>elements[selector],document:{createElement:()=>({setAttribute(){}})},render(){},notice(){},esc:String,
@@ -45,27 +49,30 @@ for(const change of ['navigation','another-detail','closed']){
   assert.equal(h.content.innerHTML,original,`${change} must invalidate old Skill response`);
   if(change==='closed')assert.equal(h.dialog.open,false);
 }
-for(const change of ['closed','navigation','another-detail','unchanged']){
+for(const change of ['closed','navigation','another-detail','same-detail','unchanged']){
   const h=harness(),reply=deferred();let submitted;
   h.context.saveConfig=async next=>{submitted=next;await reply.promise;h.context.state.config=next};
-  const pending=h.run("dispatch('mcp-toggle',{dataset:{index:'0'}})");
+  const pending=h.run("dispatch('mcp-toggle',{dataset:{targetDisabled:'true',index:'0'}})");
   assert.equal(submitted.mcp[0].disabled,true,'toggle must submit the updated configuration');
   assert.notEqual(submitted,h.context.state.config,'saving must not mutate the current configuration');
   assert.equal(h.context.state.config.mcp[0].disabled,undefined);
   if(change==='closed'){h.dialog.open=false;h.context.detailRevision++}
   if(change==='navigation'){h.context.navigation++;h.context.state.page='history'}
   if(change==='another-detail')h.run("showDetail('shared','<other-detail/>')");
+  if(change==='same-detail')h.run("showDetail('shared','<mcp-detail/>')");
   const original=h.content.innerHTML;
   reply.resolve();await pending;
   assert.equal(h.context.state.config.mcp[0].disabled,true,'completed save remains valid after leaving the detail');
-  assert.equal(h.content.innerHTML,change==='unchanged'?'<mcp-detail/>':original,`${change} must only refresh the current MCP detail`);
+  assert.equal(h.content.innerHTML,['unchanged','same-detail'].includes(change)?'<mcp-detail/>':original,`${change} must only refresh the current MCP detail`);
   if(change==='closed')assert.equal(h.dialog.open,false,'completed toggle must not reopen a closed dialog');
 }
 {
   const h=harness();
+  const dialogRequest=h.context.detailRevision;
   h.context.saveConfig=async()=>{throw Error('fixture save failed')};
-  await assert.rejects(h.run("dispatch('mcp-toggle',{dataset:{index:'0'}})"),/fixture save failed/);
+  await assert.rejects(h.run("dispatch('mcp-toggle',{dataset:{targetDisabled:'true',index:'0'}})"),/fixture save failed/);
   assert.equal(h.content.innerHTML,'original');
+  assert.equal(h.context.detailRevision,dialogRequest,'an unchanged detail still owns the inline failure');
   assert.equal(h.context.state.config.mcp[0].disabled,undefined);
 }
 {
@@ -86,7 +93,7 @@ for(const change of ['closed','navigation','another-detail','unchanged']){
   assert.deepEqual(JSON.parse(JSON.stringify(submitted)),{path:'/integrations/update',method:'POST',body:{id:'managed-1',kind:'mcp',name:'shared'}});
   assert.equal(h.content.innerHTML,'<mcp-detail/>','current managed detail must reload after update');
   for(const id of ['config-form','mcp-form','integration-form'])assert.equal(h.run(`operationKey({id:'${id}',dataset:{}})`),'config-save');
-  for(const action of ['mcp-edit','mcp-new','mcp-toggle','discard-config','integration-check','integration-update'])assert.equal(h.run(`operationKey({dataset:{action:'${action}'}})`),'config-save');
+  for(const action of ['mcp-edit','mcp-new','mcp-fill','mcp-toggle','discard-config','integration-check','integration-update'])assert.equal(h.run(`operationKey({dataset:{action:'${action}'}})`),'config-save');
 }
 {
   const h=harness();
@@ -127,7 +134,7 @@ console.log('Integration async checks passed: same-name identity, Skill and MCP 
 {
   const h=harness();h.context.state.config={mcp:[{name:'new'},{name:'shared'}]};let selected;
   h.context.saveConfig=async next=>{selected=next};
-  await h.run("dispatch('mcp-toggle',{dataset:{index:'0',service:'shared'}})");
+  await h.run("dispatch('mcp-toggle',{dataset:{targetDisabled:'true',index:'0',service:'shared'}})");
   assert.equal(selected.mcp[0].disabled,undefined);assert.equal(selected.mcp[1].disabled,true);
   h.context.state.settingsResources={tools:{loading:true}};
   for(const action of ['mcp-toggle','mcp-edit','mcp-detail','tool-detail'])await assert.rejects(h.run("dispatch('"+action+"',{dataset:{index:'0',service:'shared'}})"),/正在更新/);
@@ -140,9 +147,44 @@ console.log('Integration async checks passed: same-name identity, Skill and MCP 
 for(const operation of ['toggle','update']){
   const h=harness();
   const stale=()=>{h.context.state.settingsResources.tools.available=false;h.context.state.settingsError='tools: offline'};
-  if(operation==='toggle'){h.context.saveConfig=async()=>{stale();return {}};await h.run("dispatch('mcp-toggle',{dataset:{index:'0'}})")}
+  if(operation==='toggle'){h.context.saveConfig=async()=>{stale();return {}};await h.run("dispatch('mcp-toggle',{dataset:{targetDisabled:'true',index:'0'}})")}
   else{h.context.loadSettings=async()=>stale();h.context.api=async()=>({status:'updated'});await h.run("runIntegration('update',{kind:'mcp',name:'shared'})")}
   assert.equal(h.dialog.open,false,operation+' must close the detail when its catalog refresh fails');
   assert.equal(h.content.innerHTML,'original','stale catalog must not repaint a current detail');
   assert.equal(h.context.state.integrationFeedback?.error??h.context.state.extensionFeedback.error,true);
+}
+
+// Refresh can reorder the catalog after a save; repaint the service by name.
+{
+  const h=harness();
+  h.context.saveConfig=async next=>{h.context.state.config={mcp:[{name:'other'},...next.mcp]}};
+  h.context.mcpDetail=(config,tools,index)=>config.mcp[index].name;
+  await h.run("dispatch('mcp-toggle',{dataset:{targetDisabled:'true',index:'0',service:'shared'}})");
+  assert.equal(h.content.innerHTML,'shared');assert.match(h.context.state.extensionFeedback.message,/已停用/);
+  assert.equal(h.context.state.config.mcp[0].disabled,undefined);
+}
+
+// A rendered operation keeps its desired state even after a later save changes
+// the catalog. Opening this service during the save refreshes only its detail.
+{
+  const h=harness(),reply=deferred(),submitted=[];
+  const oldToggle={dataset:{...h.content.toggle.dataset,index:'0'}};
+  h.context.oldToggle=oldToggle;
+  h.context.saveConfig=async next=>{submitted.push(next);await reply.promise;h.context.state.config=next};
+  const first=h.run("dispatch('mcp-toggle',oldToggle)");
+  h.run("showDetail('shared','<mcp-detail/>')");
+  assert.equal(h.content.toggle.dataset.targetDisabled,'true','pending detail still represents Disable');
+  const openedRevision=h.context.detailRevision;
+  reply.resolve();await first;
+  assert.ok(h.context.detailRevision>openedRevision,'a same-service detail opened during save is refreshed');
+  assert.equal(h.content.toggle.dataset.targetDisabled,'false','the refreshed action now represents Enable');
+  await h.run("dispatch('mcp-toggle',oldToggle)");
+  assert.deepEqual(submitted.map(c=>c.mcp[0].disabled),[true,true],'an old Disable action never inverts into Enable');
+  assert.equal(h.context.state.config.mcp[0].disabled,true);
+}
+{
+  const buttons=[{dataset:{service:'shared'}},{dataset:{service:'other'}}];
+  const root={querySelectorAll:()=>buttons};
+  bindMCPToggleTargets(root,{mcp:[{name:'other',disabled:true},{name:'shared'}]});
+  assert.deepEqual(buttons.map(el=>el.dataset.targetDisabled),['true','false'],'targets follow names, not catalog positions');
 }

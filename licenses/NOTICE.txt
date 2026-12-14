@@ -75,3 +75,14 @@ src/components/shell/Sidebar.tsx and src/index.css.
 Sapper-v2 7b75e6f and Cairn 8e7e0ea above remain the primary references.
 Trace independently implements the HTML/CSS layout and interactions; this change
 imports no upstream UI source or dependencies. Existing source licenses remain above.
+
+ARTEX research catalogs and exploration relation presentation (2026-12-14)
+Source: https://github.com/RuoJi6/ARTEX
+Commit: dd57f6b18a60b3831315a3395f51abc179706c7d.
+References: web/src/components/exploration-graph.tsx; task detail graph-tab,
+findings-tab and assets-tab; lib/finding-severity.ts. Trace adapts the
+spawns/derived_from/yields/proves relation palette and task-scoped searchable
+research lists to native SVG/HTML over its existing Snapshot references.
+No React Flow dependency, second graph ledger or execution policy is imported.
+Unknown sources and business verification remain distinct from visual links.
+License: AGPL-3.0, retained verbatim in ARTEX-AGPL-3.0.txt.

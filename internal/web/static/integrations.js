@@ -1,16 +1,23 @@
 import {esc,field,btn} from './ui.js';
 
 // Keep source links beside their local checkout; never manufacture a project path for HTTP services.
-export function sourceLinks(item){
+export function sourceLinks(item,kind){
+  const skill=kind==='skill'||item.update_source!==undefined||!!item.path;
+  const homepage=skill?item.update_source!=='git':!item.local_path&&!item.integration_id&&!item.id;
+  const githubLabel=homepage?'项目主页':'GitHub';
   const path=item.path||item.local_path||'',github=item.github_url||'',project=item.path&&item.local_path&&item.path!==item.local_path?item.local_path:'';
   const githubLink=/^https:\/\/github\.com\//i.test(github)?`<a href="${esc(github)}" target="_blank" rel="noopener noreferrer">${esc(github)} ↗</a>`:esc(github);
   const localRow=(label,value)=>`<div><span>${label}</span><code title="Trace 服务所在机器的路径">${esc(value)}</code>${btn('copy-path','复制路径',`data-path="${esc(value)}" aria-label="复制${esc(label)}：${esc(value)}"`)}</div>`;
-  return `<div class="integration-sources">${github?`<div><span>GitHub</span>${githubLink}</div>`:''}${path?localRow(item.path?'Skill 文件':'项目目录',path):''}${project?localRow('项目目录',project):''}${item.dir?localRow('执行工作目录',item.dir):''}${!path&&!github?'<p class="note">项目来源未记录；启动程序路径不代表项目来源。</p>':''}</div>`;
+  return `<div class="integration-sources">${github?`<div><span>${githubLabel}</span>${githubLink}</div>`:''}${path?localRow(item.path?'Skill 文件':'项目目录',path):''}${project?localRow('项目目录',project):''}${item.dir?localRow('执行工作目录',item.dir):''}${!skill&&!path&&!github?'<p class="note">项目来源未记录；启动程序路径不代表项目来源。</p>':''}</div>`;
 }
 export function integrationActions(item,kind,name){
-  if(!item.github_url)return '';
+  if(kind==='skill'){
+    if(item.update_source==='missing_checkout')return `<p class="inline-error" data-id="${esc(item.integration_id)}">此 Skill 的 Git 检出缺失，更新来源不可用。请检查服务端项目目录。</p>`;
+    if(item.update_source==='local')return '<p class="note">本地或随发布维护，无独立 Git 更新来源。</p>';
+    if(item.update_source!=='git')return '';
+  }else if(!item.github_url||!item.local_path&&!item.integration_id&&!item.id)return '';
   const attrs=`data-id="${esc(item.integration_id||item.id||'')}" data-kind="${kind}" data-name="${esc(name||item.name||'')}"`;
-  return `<div class="buttons integration-actions">${btn('integration-check','检查更新',attrs)}${btn('integration-update','立即更新',attrs+' title="更新此 GitHub 项目及同源接入项，保留本地修改；需先暂停运行和 Worker"')}</div>`;
+  return `<div class="buttons integration-actions">${btn('integration-check','检查更新',attrs)}${btn('integration-update','立即更新',attrs+' title="更新此 Git 项目及同源接入项，保留本地修改；需先暂停运行和 Worker"')}</div>`;
 }
 export function integrationFeedback(s){
   const item=s.integrationFeedback;if(!item)return '';

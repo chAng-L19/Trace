@@ -47,6 +47,15 @@ async function menuAction(container,name){
   assert.equal(await page.locator('[id="'+id+'"]').evaluate(element=>element.open),true,'render closed an expanded action menu');
   await action.click();
 }
+// P1 browser fixture pattern: delay an actual fetched response; never replace it.
+async function holdEvidenceResponse(match,method='GET'){
+  await page.evaluate(({match,method})=>Object.assign(window.__layoutDelay,{match,method,held:0,returned:0,status:0}),{match,method});
+}
+async function releaseEvidenceResponse(){
+  await page.evaluate(()=>{const delay=window.__layoutDelay;delay.match='';for(const release of delay.releases.splice(0))release()});
+  await page.waitForFunction(()=>window.__layoutDelay.returned===1);
+  await frame(page);
+}
 async function overviewMetrics(){
   return page.evaluate(()=>{
     const rect=selector=>document.querySelector(selector).getBoundingClientRect().toJSON();
@@ -72,6 +81,31 @@ async function resetScroll(resetTabs=true){
     if(resetTabs)document.querySelector('.task-tabs')?.scrollTo({left:0,behavior:'instant'});
   },resetTabs);
   await frame(page);
+}
+async function evidenceView(name,width){
+  await page.locator('.evidence-desk .catalog-row').first().waitFor();
+  await resetScroll(false);
+  const desk=page.locator('.evidence-desk');
+  if(width===390)await desk.evaluate(el=>el.scrollIntoView({block:'start',behavior:'instant'}));
+  await frame(page);
+  const metrics=await desk.evaluate(desk=>{
+    const workspace=document.querySelector('#workspace');
+    const row=desk.querySelector('.catalog-row');
+    const controls=[...desk.querySelectorAll('.catalog-modes a,.catalog-modes button')];
+    const boxes=controls.map(el=>el.getBoundingClientRect());
+    const origin=row.querySelector('.catalog-origin').getBoundingClientRect();
+    const audit=row.querySelector('.catalog-audit').getBoundingClientRect();
+    return {scope:desk.getAttribute('aria-label'),active:controls.filter(el=>el.matches('[aria-current="page"],[aria-pressed="true"]')).length,
+      bothVisible:boxes.length===2&&boxes.every(box=>box.width>0&&box.left>=0&&box.right<=innerWidth+1)&&boxes[0].right<=boxes[1].left+1,
+      proofVisible:Math.max(origin.top,audit.top)<innerHeight&&Math.min(origin.top,audit.top)>=0,
+      separate:origin.right<=audit.left+1||origin.bottom<=audit.top+1,
+      overflow:Math.max(document.documentElement.scrollWidth-innerWidth,workspace.scrollWidth-workspace.clientWidth,desk.scrollWidth-desk.clientWidth)};
+  });
+  assert.ok(metrics.bothVisible&&metrics.active===1&&metrics.proofVisible&&metrics.separate&&metrics.overflow<=2,name+' '+width+' '+JSON.stringify(metrics));
+  assert.equal(await page.locator('#notice').count(),1);
+  assert.equal(await page.locator('#message-form').count(),0);
+  report.checks.push({kind:name,width,...metrics});
+  await screenshot(name+'-'+width);
 }
 async function layout(){
   return page.evaluate(()=>{
@@ -130,6 +164,16 @@ try{
   await context.addInitScript(()=>{
     window.__layoutErrors=[];
     window.__layoutOpens=[];
+    window.__layoutDelay={match:'',method:'GET',held:0,returned:0,status:0,releases:[]};
+    const originalFetch=window.fetch.bind(window);
+    window.fetch=async(input,options)=>{
+      const response=await originalFetch(input,options),url=typeof input==='string'?input:input.url,delay=window.__layoutDelay;
+      if(delay.match&&url.includes(delay.match)&&(options?.method||'GET')===delay.method&&!delay.held){
+        delay.held++;delay.status=response.status;
+        await new Promise(resolve=>delay.releases.push(resolve));delay.returned++;
+      }
+      return response;
+    };
     addEventListener('error',event=>window.__layoutErrors.push(event.message));
     addEventListener('unhandledrejection',event=>window.__layoutErrors.push(String(event.reason)));
     const Native=window.EventSource;
@@ -474,6 +518,143 @@ try{
     }
   }
   report.checks.push({kind:'long-title',realRename:true,overview:true,archive:true,widths:[1440,390]});
+  stage('source record, fixed chain and original event across scopes');
+  const sourceRun=ids[3];
+  for(const width of [1440,390]){
+    await page.setViewportSize({width,height:width===1440?1000:844});
+    await page.selectOption('#theme-select',width===1440?'paper':'black');
+    await page.locator('.rail [data-page="evidence"]').click();
+    await page.waitForSelector('.catalog-title[data-action="chain-detail"][data-run="'+sourceRun+'"]');
+    assert.equal(await page.locator('#page-title').innerText(),'证据与来源');
+    assert.equal(await page.evaluate(async()=>!(await import('/app.js')).state.historyDetail),true);
+    await evidenceView('evidence-global-chains',width);
+    await page.locator('.catalog-modes a[href="#evidence/records"]').click();
+    await page.selectOption('#catalog-relation','all');
+    await page.selectOption('#catalog-run',sourceRun);
+    await page.locator('#catalog-query').fill('layout-observation');
+    const globalRecord=page.locator('.global-records .catalog-row');
+    await globalRecord.waitFor();
+    assert.equal(await globalRecord.count(),1);
+    assert.match(await globalRecord.locator('.catalog-audit').innerText(),/来源未验证/);
+    await evidenceView('evidence-global-records',width);
+    if(width===1440){
+      await page.locator('#catalog-query').fill('');
+      const selections=page.locator('.global-records [data-catalog-key]');
+      assert.equal(await selections.count(),2,'two real source records exercise partial selection');
+      await selections.first().check();
+      assert.equal(await page.locator('#catalog-all').isChecked(),false);
+      assert.match(await page.locator('.catalog-actions [role="status"]').innerText(),/已选 1 条/);
+      await page.locator('#catalog-all').check();
+      assert.deepEqual(await selections.evaluateAll(inputs=>inputs.map(input=>input.checked)),[true,true]);
+      assert.match(await page.locator('.catalog-actions [role="status"]').innerText(),/已选 2 条/);
+      await page.locator('#catalog-all').uncheck();
+      assert.deepEqual(await selections.evaluateAll(inputs=>inputs.map(input=>input.checked)),[false,false]);
+      assert.match(await page.locator('.catalog-actions [role="status"]').innerText(),/已选 0 条/);
+      assert.equal(await page.locator('[data-action="catalog-delete-selected"]').isDisabled(),true);
+      await page.locator('#catalog-query').fill('layout-observation');
+      report.checks.push({kind:'evidence-checkbox',manual:true,selectAll:true,clearAll:true,counts:true});
+    }
+    await globalRecord.locator('.catalog-title').click();
+    await page.waitForSelector('#detail-dialog[open] .evidence-identity');
+    const identity=await page.locator('#dialog-content .evidence-identity').innerText();
+    for(const key of [sourceRun,'ev-layout','layout-observation','来源未验证'])assert.ok(identity.includes(key),key);
+    await page.locator('#dialog-content .evidence-identity').evaluate(el=>el.scrollIntoView({block:'nearest',behavior:'instant'}));
+    await frame(page);
+    await screenshot('evidence-source-detail-'+width);
+    await page.locator('#close-dialog').click();
+    assert.equal(await page.locator('#catalog-query').inputValue(),'layout-observation');
+    await page.locator('.catalog-modes a[href="#evidence"]').click();
+    await page.waitForSelector('.catalog-modes a[href="#evidence"][aria-current="page"]');
+    await page.locator('.rail [data-page="history"]').click();
+    await page.locator('#run-archive-list a.session-evidence[href="#history/'+sourceRun+'?tab=evidence"]').click();
+    await page.waitForSelector('.task-tab-panel .catalog-title[data-action="chain-detail"][data-run="'+sourceRun+'"]');
+    assert.equal(await page.locator('#task-tab-evidence').getAttribute('aria-current'),'page');
+    await evidenceView('evidence-task-chains',width);
+    await page.locator('.catalog-modes [data-mode="records"]').click();
+    assert.equal(await page.locator('#catalog-run').count(),0,'task must not reuse global filters');
+    if(width===1440)assert.match(await page.locator('.task-records').innerText(),/未被报告引用/);
+    await page.selectOption('#evidence-relation','all');
+    await page.selectOption('#evidence-status','unverified');
+    await page.locator('#evidence-query').fill('ev-layout');
+    await evidenceView('evidence-task-records',width);
+    if(width===1440){
+      await page.locator('.evidence-desk [data-action="chain-compose"]').click();
+      await page.waitForSelector('#detail-dialog[open] #chain-owner');
+      assert.equal(await page.locator('#chain-owner').inputValue(),sourceRun,'task owns a new chain by default');
+      assert.deepEqual(await page.locator('#chain-compose-form [name="chain-step"]').evaluateAll(inputs=>inputs.map(input=>input.value)),[sourceRun+'/ev-layout',sourceRun+'/ev-selection']);
+      await page.locator('#close-dialog').click();
+    }
+    await page.locator('.catalog-modes [data-mode="chains"]').click();
+    await page.waitForSelector('.task-tab-panel .catalog-title[data-action="chain-detail"]');
+    await page.locator('.catalog-modes [data-mode="records"]').click();
+    assert.equal(await page.locator('#evidence-query').inputValue(),'ev-layout');
+    assert.equal(await page.locator('#evidence-status').inputValue(),'unverified');
+    const event=page.locator('.task-records .catalog-origin a[href*="event="]');
+    const target=new URL(await event.getAttribute('href'),base);
+    assert.equal(target.hash.split('?')[0],'#history/'+sourceRun);
+    const sequence=new URLSearchParams(target.hash.split('?')[1]).get('event');
+    await event.click();
+    await page.waitForSelector('#event-'+sequence+'[open]');
+    assert.match(await page.locator('#event-'+sequence+' pre').innerText(),/ev-layout/);
+    assert.equal(await page.locator('#task-tab-events').getAttribute('aria-current'),'page');
+  }
+  report.checks.push({kind:'evidence-navigation',sourceEvent:true,taskRoundTrip:true,globalRoundTrip:true});
+  stage('evidence dialog ownership across real view switches and native dismissal');
+  await page.setViewportSize({width:1440,height:1000});
+  await page.selectOption('#theme-select','paper');
+  await page.locator('#task-tab-evidence').click();
+  await page.locator('.catalog-modes [data-mode="chains"]').click();
+  const chainTitle=page.locator('.task-tab-panel .catalog-title[data-action="chain-detail"]').first();
+  await chainTitle.waitFor();
+  const chainID=await chainTitle.getAttribute('data-id');
+  const chainRead='/api/evidence-chains/'+encodeURIComponent(sourceRun)+'/'+encodeURIComponent(chainID);
+  for(const action of ['chain-detail','chain-compose'])for(const excursion of ['records','records-roundtrip','task-tab','task-roundtrip']){
+    await holdEvidenceResponse(action==='chain-detail'?chainRead:'/api/evidence?run='+encodeURIComponent(sourceRun));
+    await page.locator(action==='chain-detail'?'.task-tab-panel .catalog-title[data-action="chain-detail"]':'.evidence-desk [data-action="chain-compose"]').first().click();
+    await page.waitForFunction(()=>window.__layoutDelay.held===1);
+    assert.equal(await page.evaluate(()=>window.__layoutDelay.status),200);
+    if(excursion.startsWith('records')){
+      await page.locator('.catalog-modes [data-mode="records"]').click();
+      if(excursion==='records-roundtrip')await page.locator('.catalog-modes [data-mode="chains"]').click();
+    }else{
+      await page.locator('#task-tab-assets').click();
+      await page.waitForSelector('.task-tab-panel[aria-labelledby="task-tab-assets"]');
+      if(excursion==='task-roundtrip')await page.locator('#task-tab-evidence').click();
+    }
+    await releaseEvidenceResponse();
+    assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false,action+' '+excursion+' reopened an abandoned view');
+    if(excursion==='task-tab')await page.locator('#task-tab-evidence').click();
+    if(excursion==='records')await page.locator('.catalog-modes [data-mode="chains"]').click();
+    await chainTitle.waitFor();
+    await page.waitForFunction(()=>!document.querySelector('.evidence-desk [aria-busy="true"]'));
+    report.checks.push({kind:'evidence-view-ownership',action,excursion});
+  }
+  for(const action of ['chain-reference','chain-evolve']){
+    await chainTitle.click();
+    await page.waitForSelector('#detail-dialog[open] .evidence-chain-steps');
+    await holdEvidenceResponse(chainRead);
+    await page.locator('#dialog-content [data-action="'+action+'"]').click();
+    await page.waitForFunction(()=>window.__layoutDelay.held===1);
+    await page.keyboard.press('Escape');
+    assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false);
+    await releaseEvidenceResponse();
+    assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false,action+' reopened after native Escape');
+    report.checks.push({kind:'evidence-dialog-owner',action,nativeEscape:true});
+  }
+  await chainTitle.click();
+  await page.waitForSelector('#detail-dialog[open] .evidence-chain-steps');
+  await page.locator('#dialog-content [data-action="chain-reference"]').click();
+  await page.waitForSelector('#chain-reference-form');
+  await page.selectOption('#chain-target',ids[0]);
+  await holdEvidenceResponse('/api/runs/'+encodeURIComponent(ids[0])+'/evidence-chain-references','POST');
+  await page.locator('#chain-reference-form button.primary').click();
+  await page.waitForFunction(()=>window.__layoutDelay.held===1);
+  assert.equal(await page.evaluate(()=>window.__layoutDelay.status),200,'mutation must be accepted before dismissal');
+  await page.keyboard.press('Escape');
+  await releaseEvidenceResponse();
+  await page.waitForFunction(()=>!document.querySelector('#chain-reference-form[aria-busy="true"]'));
+  assert.equal(await page.locator('#detail-dialog').evaluate(dialog=>dialog.open),false,'accepted reference reopened the dismissed form');
+  report.checks.push({kind:'evidence-reference-save',accepted:true,nativeEscape:true,noReopen:true});
   const runtimeErrors=await page.evaluate(()=>window.__layoutErrors);
   report.errors.push(...runtimeErrors);assert.deepEqual(report.errors,[],'browser runtime errors');
   report.checks.push({kind:'navigation',archive:true,models:true,mcp:true,skills:true,returnToReader:true});

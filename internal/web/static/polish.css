@@ -108,6 +108,7 @@
 .session-name{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;overflow-wrap:anywhere;font-size:14px;line-height:1.6;font-weight:500}
 .run-card small{display:block;font:11px/1.6 var(--sans);font-variant-numeric:tabular-nums;color:var(--muted);margin-top:4px}
 .session-actions{grid-column:-2;display:flex;flex-wrap:wrap;gap:5px;align-items:center}
+.session-evidence{display:inline-flex;justify-content:center;align-items:center;padding-inline:8px;min-height:var(--control-compact);font-size:var(--caption);white-space:nowrap}
 .session-actions button{font-size:12px;min-height:30px;padding:4px 9px;white-space:nowrap}
 .session-actions [data-action="archive-delete"]:hover:not(:disabled),.task-control-row [data-action="cancel"]:hover:not(:disabled){color:var(--red);border-color:var(--red);background:var(--danger-surface)}
 /* Only the recent list uses compact rows. Menus expand in flow, with no
@@ -333,7 +334,7 @@ dialog[open]{animation:detail-enter .14s ease-out}
   .session-breadcrumb{gap:2px 8px;min-height:40px}
   .session-breadcrumb>.mono{flex:1 1 64px;min-width:0}
   .task-file-actions button{padding-inline:6px}
-  .session-breadcrumb button,.session-actions button,:is(.session-more,.task-more)>summary{min-height:40px}
+  .session-breadcrumb button,.session-actions button,.session-evidence,:is(.session-more,.task-more)>summary{min-height:40px}
   .task-control-row{flex-wrap:wrap;gap:4px}.task-title-row{width:100%;justify-content:space-between;gap:8px}
   .task-control-row>.buttons{max-width:100%;gap:5px}
   .task-control-row button{padding-inline:8px;font-size:var(--caption);min-height:40px}
@@ -372,8 +373,7 @@ dialog[open]{animation:detail-enter .14s ease-out}
 }
 @media(max-width:560px){
   .nav-group svg{display:none}
-  .catalog-filters>label:first-child,.catalog-filters>label,.integration-catalog-search>label{min-width:0;flex-basis:100%}
-  .catalog-row-actions{flex-wrap:wrap;max-width:100%}
+  .integration-catalog-search>label{min-width:0;flex-basis:100%}
   .stats:has(:nth-child(5)){grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:10px}
   .stats:has(:nth-child(5))>.stat:nth-child(odd){border-left:0}
   .stats:has(:nth-child(5))>.stat{flex-direction:row;align-items:baseline}
