@@ -26,7 +26,7 @@ try{
   await page.goto(`${base}/#history/${id}`);
   const frame=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   for(const [mode,selector] of [['preview','.exploration-preview'],['full','.exploration-view']]){
-    if(mode==='full')await page.locator('#task-tab-assets').click();
+    if(mode==='full'){await page.locator('#task-tab-assets').click();await page.locator('[data-research-tab=exploration]').click()}
     const root=page.locator(selector),canvas=root.locator('.graph-shell');
     const edge=root.locator('[data-action=exploration-chain][data-from="task:todo-ready"][data-to="task:todo-dependent"][data-relation="依赖"]');
     await edge.waitFor({state:'attached'});
@@ -144,15 +144,13 @@ try{
   assert.equal(await full.locator('.exploration-node.child_report,.exploration-node.work,.exploration-node.requirement').count(),0,'receipt and verification details fold by default');
   await full.locator('.exploration-node.goal').click();
   await page.locator('#dialog-content [data-command=expand]').click();
-  await page.locator('#close-dialog').click();
+  await full.locator('[data-command=kind][data-kind=""]').click();
   await full.locator('.exploration-node.intent[data-id="task:task-completed"]').click();
   await page.locator('#dialog-content [data-command=expand]').click();
-  await page.locator('#close-dialog').click();
   await full.locator('.exploration-node.child_report').first().click();
   await page.locator('#dialog-content [data-command=expand]').click();
-  await page.locator('#close-dialog').click();
   assert.ok(await sources.count()>0,'receipt disclosure can expand its source in the graph');
-  await full.locator('[data-command=collapse]').click();
+  await full.locator('[data-command=mainline]').click();
   assert.equal(await sources.count(),0,'collapse restores folded details');
   measurements.projection={defaultTaskLine:true,fullView:true,globalSearch:true,focusRetained:true,zoomRetained:true,receiptDisclosure:true};
   assert.deepEqual(writes,[],'graph interaction must not issue a Run mutation');

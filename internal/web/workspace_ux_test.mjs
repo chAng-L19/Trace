@@ -26,7 +26,7 @@ const state={page:'history',selected:'run',runs:[run],snap,tools:[],historyFilte
 const history=renderPage(state);
 assert.match(history,/<textarea id="message-content" required disabled/);
 assert.match(history,/<select id="message-kind" aria-label="消息类型" disabled/);
-assert.match(renderPage({...state,page:'assets'}),/尚未登记资产。展开下方表单/);
+assert.match(renderPage({...state,page:'assets'}),/尚未登记资产。展开上方“登记资产与关系”入口/);
 const asset={id:'asset',value:'host',kind:'host',coverage:'verified'};
 assert.match(assetGraph({...state,graphFilter:'negative',snap:{...snap,assets:[asset]}}),/没有匹配的资产/);
 assert.match(explorationGraph(state),/role="group" aria-label="研究目标、探索方向、资产、观测与发现关系图"/);

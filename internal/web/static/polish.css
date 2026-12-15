@@ -185,15 +185,15 @@
 /* Reading, composing and inspecting are three distinct scroll surfaces. */
 .task-workbench{display:grid;grid-template-columns:minmax(0,1fr) var(--inspector-width);align-items:start;gap:var(--pane-gap)}
 .workspace-panel{overflow:hidden;container:reader / inline-size}
-/* The empty notice row has no gap or padding. A fixed heading track keeps
-   the title in place when history becomes available or changes direction. */
+/* The empty notice row takes no space; controls stay beside the reader title. */
 .workspace-dialogue-head{display:grid;grid-template-columns:min(45%,280px) minmax(0,1fr);align-items:start;border-bottom:1px solid var(--line)}
 #workspace-notice{grid-column:1/-1;min-width:0}
 .workspace-heading,.conversation-pages{display:flex;align-items:center;gap:8px;min-width:0;min-height:44px;padding:6px 14px;white-space:nowrap}
 .workspace-heading{font-size:13px;padding-right:0}
 .workspace-heading>span:first-child{font-weight:600}
 .workspace-resize-hint{color:var(--muted);font-size:11px}
-.workspace-heading button{margin-left:auto}
+.workspace-heading button{margin-left:0}
+.workspace-heading button:first-of-type{margin-left:auto}
 .conversation-pages{justify-content:flex-end;flex-wrap:wrap;padding-left:6px}
 .conversation-pages .note{margin:0;font-size:var(--caption);font-variant-numeric:tabular-nums}
 @media(pointer:coarse){.workspace-resize-hint{display:none}}
@@ -208,7 +208,6 @@
   .workspace-heading{padding-left:10px}
   .conversation-pages{padding-right:10px}
   .workspace-dialogue-head button{padding-inline:6px}
-  .conversation-pages:has([data-action="messages-latest"]){grid-column:1/-1;padding-inline:10px;border-top:1px solid var(--line)}
 }
 @container reader (max-width:320px){
   .conversation-pages{grid-column:1/-1;padding-inline:10px}

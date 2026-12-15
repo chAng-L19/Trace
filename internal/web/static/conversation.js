@@ -94,7 +94,7 @@ function childRuns(call,snap){
 function toolGroup(calls,snap,lazy){
   if(calls.length===1)return toolCard(calls[0],snap,'chat',undefined,lazy);
   // Keep the first call's disclosure identity when a single live call grows into a group.
-  return `<details id="chat-call-${esc(callKey(calls[0]))}" class="tool-disclosure tool-group"><summary>${toolGroupSummary(calls,snap)}</summary><div class="tool-group-body">${calls.map(call=>toolCard(call,snap,'chat-item',undefined,lazy)).join('')}</div></details>`;
+  return `<details id="chat-call-${esc(callKey(calls[0]))}" class="tool-disclosure tool-group" data-tool-key="${esc(callKey(calls[0]))}"><summary>${toolGroupSummary(calls,snap)}</summary><div class="tool-group-body">${calls.map(call=>toolCard(call,snap,'chat-item',undefined,lazy)).join('')}</div></details>`;
 }
 function toolGroupSummary(calls,snap,settled=new Map()){
   const live=calls.map(call=>streamedAction(snap,call)),titles=[...new Set(live.map(call=>(settled.get(call)||toolAction(call)).title))],active=live.find(call=>['started','running','waiting_tool'].includes(callStatus(call))),attention=live.find(call=>['failed','uncertain','interrupted','cancelled'].includes(callStatus(call))),progress=active&&callProgress(active);
@@ -116,8 +116,12 @@ function processBody(message,final){
   const summary=Array.from(contentSummary(text));
   return `<details id="process-message-${esc(message.id)}" class="process-message"><summary>${esc(summary.slice(0,140).join(''))}${summary.length>140?'…':''}</summary>${messageBody(message)}</details>`;
 }
-export function conversationPagination(page){
-  return page?`<nav class="conversation-pages" aria-label="对话历史分页">${page.has_more_before?btn('messages-page','更早一页',`data-before="${esc(page.oldest)}"`):''}<span class="note">${page.total?page.start+1:0}–${page.end} / ${page.total}<span class="page-unit"> 条</span><span class="sr-only">已加载消息</span></span>${page.has_more_after?btn('messages-page','更新一页',`data-after="${esc(page.newest)}"`)+btn('messages-latest','返回实时尾部'):''}</nav>`:'';
+export function conversationPagination(page,reader={}){
+  if(!page&&!reader.messagesLoading&&!reader.messagesError)return '';
+  const error=reader.messagesError,range=page?`${page.total?page.start+1:0}–${page.end} / ${page.total}`:'';
+  const status=reader.messagesLoading?'正在读取历史…':error?'历史加载失败':range;
+  const retry=error&&reader.messageRetry?btn('messages-retry','重试','aria-controls="conversation-reader" aria-label="重试加载对话历史"'):'';
+  return `<nav class="conversation-pages" aria-label="对话历史"><span class="note" role="${error?'alert':'status'}" aria-live="polite" aria-atomic="true" title="${esc(error||'上滑加载更早消息，下滑加载更新消息')}">${esc(status)}</span>${retry}</nav>`;
 }
 export function conversation(snap,{lazy=false}={}){
   const messages=snap.messages||[],page=snap.messages_page,pageRequests=new Set(messages.map(m=>m.request_id).filter(Boolean)),actions=(snap.actions||[]).filter(a=>!page||pageRequests.has(a.request_id)||!snap.historyWindow&&!a.result),represented=new Set(),replies=new Set();

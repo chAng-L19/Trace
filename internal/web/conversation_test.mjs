@@ -18,7 +18,7 @@ const user={id:'user',role:'user',content:'检查这两个文件。'};
 const assistant={id:'assistant',role:'assistant',content:'先读取文件，再检查结果。',thinking:'THINKING_MARKER',tool_calls:[{id:read.call_id,name:read.name,arguments:read.arguments}]};
 const single={run,messages:[user,assistant],actions:[read],events:[]};
 const grouped={...single,messages:[...single.messages,{id:'tool-return',role:'tool',tool_call_id:read.call_id,content:'duplicate-output'},{id:'second-call',role:'assistant',tool_calls:[{id:edit.call_id,name:edit.name,arguments:edit.arguments},{id:exec.call_id,name:exec.name,arguments:exec.arguments}]}],actions:[read,edit,exec],events:[{type:'tool_output',data:{call_id:exec.call_id,stream:'stderr',content:'STDERR_PROGRESS_MARKER'}},{type:'tool_progress',data:{call_id:exec.call_id,message:'检查中',progress:1,total:3}}]};
-const html=conversation(grouped),firstSummary=html.match(/class="tool-disclosure tool-group"><summary>(.*?)<\/summary>/s)?.[1];
+const html=conversation(grouped),firstSummary=html.match(/class="tool-disclosure tool-group"[^>]*><summary>(.*?)<\/summary>/s)?.[1];
 assert.ok(firstSummary);
 assert.match(firstSummary,/读取了文件 · 编辑了文件 · 运行命令/);
 assert.match(firstSummary,/检查中 · 1 \/ 3/);

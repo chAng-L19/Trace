@@ -3,7 +3,7 @@ export {esc} from './ui.js';
 import {projectEvent,mergePreview,isPreviewEvent} from './live.js';
 import {workerMessageInput} from './workers.js';
 import {renderExplorationDetail,resolveEvidenceReference,updateExplorationSearch,locateExploration,mountExploration,explorationControl,selectExplorationChain} from './exploration.js';
-import {filterResearchCatalog,mountResearchCatalog} from './research-catalog.js';
+import {filterResearchCatalog,mountResearchCatalog,activateResearchTab,prepareResearchExpansion} from './research-catalog.js';
 import {evidenceDetail} from './evidence.js';
 import {timelineSources,readTimeline,recordedActionDetail} from './event-timeline.js';
 import {createChainEvents} from './evidence-chain-events.js';
@@ -84,8 +84,9 @@ function render(force=false){
   const info=state.page==='settings'?{provider:['模型与 API','07 / MODEL CONNECTION'],tools:['MCP 管理','08 / MCP'],local:['MCP 管理','08 / MCP'],skills:['Skill 管理','09 / SKILLS']}[state.settingTab]:pageInfo[state.page]||pageInfo.overview;$('#page-title').textContent=info[0];$('#section-code').textContent=info[1].split(' / ').slice(1).join(' / ')||info[1];
   renderRunCount();
   document.querySelectorAll('[data-page]').forEach(el=>el.setAttribute('aria-current',el.dataset.page===state.page&&(!el.dataset.tab||el.dataset.tab===state.settingTab||el.dataset.tab==='tools'&&state.settingTab==='local')?'page':'false'));
-  const html=measureUI('page-serialize',()=>renderPage(state)),changed=measureUI('page-reconcile',()=>redraw(state,html,force));if(changed!==false){mountExploration();mountResearchCatalog();bindMCPToggleTargets($('#page'),state.config);filterIntegrationCatalog();paintAttachments(state);if(state.config){syncReconFields(state.config);syncModelFields(state.config);if(state.page==='settings'&&state.settingTab==='provider')syncProviderCards()}}applyPending();providerProbe.sync();
+  const html=measureUI('page-serialize',()=>renderPage(state)),changed=measureUI('page-reconcile',()=>redraw(state,html,force));if(changed!==false){mountResearchCatalog();mountExploration();bindMCPToggleTargets($('#page'),state.config);filterIntegrationCatalog();paintAttachments(state);if(state.config){syncReconFields(state.config);syncModelFields(state.config);if(state.page==='settings'&&state.settingTab==='provider')syncProviderCards()}}applyPending();providerProbe.sync();
   for(const form of document.querySelectorAll('#config-form,#mcp-form,#integration-form'))form.dataset.configRevision??=state.config?.revision||'';
+  if(changed!==false)conversationHistory.bind();
   workerCapacity.paint();searchSourceProbe.sync();
   $('#event-seq').textContent=state.snap?.run.event_seq??'—';
   renderProviderLabel();
@@ -172,22 +173,23 @@ function subscribe(){
     }
   });
 }
-const runViewFields=['taskTab','graphFilter','eventFilter','eventQuery','evidenceQuery','evidenceStatus','evidenceRelation','messageCursor'];
+const runViewFields=['taskTab','graphFilter','eventFilter','eventQuery','evidenceQuery','evidenceStatus','evidenceRelation','messageCursor','messageAnchor'];
 async function selectRun(id,page=state.page,{replace=false,deepLink,force=false}={}){
   if(!force&&!deepLink&&id===state.selected&&page===state.page&&state.historyDetail&&state.snap&&!state.runLoading)return;
   // Plain hash/back routes carry empty parsed link fields. They must restore
   // the saved cursor, unlike an actual tab/message/event locator. Normalize
   // after the no-op guard: hashchange already closed the old SSE connection.
   if(deepLink&&!Object.values(deepLink).some(Boolean))deepLink=undefined;
+  if(state.selected&&state.snap)conversationHistory.remember();
   if(state.selected&&state.snap)runViews.set(state.selected,Object.fromEntries(runViewFields.map(key=>[key,state[key]])));
   cancelRunReads();const rev=++revision,nav=++navigation;source?.close();source=null;clearTimeout(refreshTimer);refreshTimer=null;
   state.selected=id;state.snap=null;state.replaySnapshot=null;state.replaySequence=undefined;state.replayLoading=false;state.replayError='';state.usageSummary=null;state.usageError='';state.deepLink=deepLink;state.page=page;state.historyDetail=true;state.runLoading=true;state.runError='';
-  Object.assign(state,{taskTab:'activity',graphFilter:'',eventFilter:'',eventQuery:'',evidenceQuery:'',evidenceStatus:'',evidenceRelation:'report',messageCursor:null,workerActivityExpanded:false},runViews.get(id)||{});
+  Object.assign(state,{taskTab:'activity',graphFilter:'',eventFilter:'',eventQuery:'',evidenceQuery:'',evidenceStatus:'',evidenceRelation:'report',messageCursor:null,messageAnchor:null,workerActivityExpanded:false},runViews.get(id)||{});
   if(deepLink?.tab)state.taskTab=deepLink.tab;if(deepLink?.message||deepLink?.call||deepLink?.request)state.taskTab='activity';if(deepLink?.event)state.taskTab='events';
   state.eventHistory=null;state.eventHistoryRequest=(state.eventHistoryRequest||0)+1;sessionStorage.setItem('trace.run',id);
   const hash=page==='history'?runLink(id,deepLink):'#'+(page==='settings'?settingsRoutes[state.settingTab]:page);if(location.hash!==hash)history[replace?'replaceState':'pushState'](null,'',hash);
   render();
-  try{await refreshRun(id);if(rev!==revision||nav!==navigation)return;if(!source)subscribe();if(!deepLink&&state.messageCursor&&state.taskTab==='activity')await conversationHistory.load(state.messageCursor);if(rev!==revision||nav!==navigation)return;if(state.taskTab==='events'&&!deepLink?.event)await loadEventHistory();if(state.taskTab==='evidence'){await loadCatalog();if(rev!==revision||nav!==navigation)return;render()}if(rev!==revision||nav!==navigation)return;await revealDeepLink();runManagement.reconcile(id).then(ack=>{if(ack&&state.selected===id&&rev===revision&&nav===navigation){state.messageAck={run:id,text:'上次提交已核对：'+ack.status};render()}}).catch(()=>{})}
+  try{await refreshRun(id);if(rev!==revision||nav!==navigation)return;if(!source)subscribe();if(!deepLink&&state.messageCursor&&state.taskTab==='activity')await conversationHistory.load(state.messageCursor,'restore');if(rev!==revision||nav!==navigation)return;if(state.taskTab==='events'&&!deepLink?.event)await loadEventHistory();if(state.taskTab==='evidence'){await loadCatalog();if(rev!==revision||nav!==navigation)return;render()}if(rev!==revision||nav!==navigation)return;await revealDeepLink();runManagement.reconcile(id).then(ack=>{if(ack&&state.selected===id&&rev===revision&&nav===navigation){state.messageAck={run:id,text:'上次提交已核对：'+ack.status};render()}}).catch(()=>{})}
   catch(error){if(rev===revision){state.runLoading=false;state.runError=error.message;render()}}
 }
 async function loadEventHistory(before,event){
@@ -235,8 +237,6 @@ async function dispatch(action,el){const notice=scopedNotice();
     const feedback=providerSaveFeedback(saved,state.settingsError,true);
     formFeedback(current,form,feedback.message,feedback.error);return;
   }
-  if(action==='messages-page'){await conversationHistory.load(el.dataset.before?{before:el.dataset.before}:{after:el.dataset.after},el.dataset.before?'end':'start');return}
-  if(action==='messages-latest'){await conversationHistory.load({},'end');return}
   if(action==='message-detail'){const id=state.selected,rev=revision,nav=navigation,token=++detailRevision,message=await api(`/runs/${id}/messages/${encodeURIComponent(el.dataset.message)}`);if(id===state.selected&&rev===revision&&nav===navigation&&token===detailRevision)showDetail('完整消息',`${readable(message.content)}${rawDetails('message-full',message,'完整账本记录')}`);return}
   if(['tool-detail','mcp-detail','mcp-tools','mcp-toggle','mcp-edit','mcp-new','skill-toggle','local-toggle','local-detail','local-tools','local-tool-detail'].includes(action)&&['config','tools',...(['tool-detail','mcp-detail','mcp-tools','mcp-toggle','mcp-edit','mcp-new'].includes(action)?['mcpStatuses']:[])].some(field=>state.settingsResources?.[field]?.loading))throw new Error('工具目录正在更新，请稍后重试');
   if(['mcp-detail','mcp-tools','mcp-toggle','mcp-edit','tool-detail'].includes(action)&&el.dataset.service!==undefined){const index=(state.config.mcp||[]).findIndex(m=>m.name===el.dataset.service);if(index<0)throw new Error('此服务已更新，请返回目录');if(action==='tool-detail')el.dataset.mcpIndex=String(index);else el.dataset.index=String(index)}
@@ -267,7 +267,16 @@ async function dispatch(action,el){const notice=scopedNotice();
   }
   if(action==='exploration-detail'){selectExplorationChain(el);const snap=el.closest?.('[data-history-sequence]')?detailSnapshot(state,el):el.dataset.current==='true'||(state.taskTab||'activity')==='activity'?state.snap:graphSnapshot(state);showDetail('探索节点',renderExplorationDetail(snap,el.dataset.id));return}
   if(action==='exploration-chain'){selectExplorationChain(el);return}
-  if(action==='exploration-control'){explorationControl(el);return}
+  if(action==='exploration-control'){
+    if(el.dataset.command==='expand'&&prepareResearchExpansion(state,el)){
+      activateResearchTab($('#page [data-research-workbench]'),'exploration',true);render();
+      const control=[...document.querySelectorAll('#research-panel-exploration [data-command="expand"]')].find(candidate=>candidate.dataset.run===el.dataset.run&&candidate.dataset.id===el.dataset.id);
+      if(control)explorationControl(control);
+      document.querySelector("#detail-dialog").close();
+      return;
+    }
+    explorationControl(el);return
+  }
   if(action==='exploration-locate'){if(!locateExploration())notice('没有匹配节点；输入目标、方向、观测内容或 ID');return}
   if(action==='integration-catalog'){$('#detail-dialog').close();return}
   if(action==='local-detail'||action==='local-tools'){const index=Number(el.dataset.index),group=localToolGroups(state.config,state.tools)[index];if(!group)throw new Error('工具目录已更新，请重新选择');const filter=$('#service-tool-filter');if(filter&&$('.service-tools'))serviceViews.set('local:'+group.key,{query:filter.value,top:$('.service-tools').scrollTop});showDetail(group.name,action==='local-detail'?localDetail(state.config,state.tools,index):localTools(state.config,state.tools,index));if(action==='local-tools'){const view=serviceViews.get('local:'+group.key),input=$('#service-tool-filter');if(view&&input){input.value=view.query;filterServiceTools();$('.service-tools').scrollTop=view.top}}return}
@@ -281,7 +290,7 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='search-source-probe')return searchSourceProbe.start(el.dataset.source);
   if(action==='provider-probe-cancel'){providerProbe.cancel();return}
   if(action==='open-evidence'){conversationHistory.cancel();const tab=el.dataset.tab||'evidence';if(state.page!=='history'||!state.historyDetail||tab!==(state.taskTab||'activity'))chainEvents.invalidateView();state.evidenceTab=tab;state.taskTab=state.evidenceTab;state.historyDetail=true;state.page='history';navigation++;history.replaceState(null,'','#history/'+encodeURIComponent(state.selected));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}return}
-  if(action==='task-tab'){conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!==(state.taskTab||'activity'))chainEvents.invalidateView();if(tab!=='events'){state.jointHistory?.controller.abort();state.jointHistory=null}if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
+  if(action==='task-tab'){conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!==(state.taskTab||'activity'))chainEvents.invalidateView();if(tab!=='events'){state.jointHistory?.controller.abort();state.jointHistory=null}if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();if(el.dataset.researchView)activateResearchTab($('#page [data-research-workbench]'),el.dataset.researchView,true);await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
   if(action==='run-retry'){await selectRun(id,'history',{replace:true,force:true});return}
   if(action==='joint-history'){
     state.jointHistory?.controller.abort();const sources=timelineSources(state),job={run:state.selected,loading:true,total:sources.length,controller:new AbortController()};
@@ -314,7 +323,8 @@ async function dispatch(action,el){const notice=scopedNotice();
     if(requestRev!==revision||state.selected!==id||nav!==navigation||token!==detailRevision)return;
     showDetail('模型请求 / 工具 schema',`${rawDetails('request-body',detail,'完整模型请求与 schema')}${rawDetails('request-response',(state.snap.responses||[]).find(r=>r.request_id===request),'模型响应记录')}`);return;
   }
-  if(action==='latest'){if(el.dataset.scrollTarget==='conversation'&&(state.snap?.historyWindow||state.snap?.messages_page?.has_more_after)){await conversationHistory.load({},'end');return}const pane=document.querySelector(`[data-scroll="${el.dataset.scrollTarget}"]`);if(pane)pane.scrollTop=pane.scrollHeight;return}
+  if(action==='latest'){if(el.dataset.scrollTarget==='conversation'){await conversationHistory.latest();return}const pane=document.querySelector(`[data-scroll="${el.dataset.scrollTarget}"]`);if(pane)pane.scrollTop=pane.scrollHeight;return}
+  if(action==='messages-retry'){const retry=state.messageRetry;if(retry)await conversationHistory.load(retry.query,retry.position);return}
   if(action==='artifact-back'&&artifactOrigin){showDetail(artifactOrigin.title,artifactOrigin.content);artifactOrigin=null;return}
   if(action==='artifact'&&!el.dataset.offset)artifactOrigin=$('#detail-dialog').open?{title:$('#dialog-title').textContent,content:$('#dialog-content').innerHTML}:null;
   if(action==='jump-records'){const section=document.getElementById(el.dataset.target);section?.scrollIntoView({block:'start'});section?.focus({preventScroll:true});return}

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"slices"
+
+	"trace/internal/worker"
 )
 
 // ARTEX community 6997a466 task_control.go keeps terminal lifecycle changes
@@ -79,6 +81,35 @@ func (r *ToolRegistry) unresolvedExecution(action Action) bool {
 	return action.Status == "started" || action.Status == "uncertain" || action.Status == "result_ready"
 }
 
+// worker.Run returns terminal status only after waiting for the process and
+// finishing its resource domain; cleanup failures are persisted separately.
+func settledExecResourceOwner(actions []Action, action Action, runID string) bool {
+	if action.Adapter != "exec" || action.Name != "exec" || action.Status != "uncertain" ||
+		action.RequestID == "" || action.CallID == "" || action.FinishedAt.IsZero() || action.Result == nil ||
+		action.ResourceRoot == "" || action.ResourceRootIdentity == "" || action.ResourceOwner == "" ||
+		action.ResourceOwner != worker.ResourceOwner(runID, action.RequestID, action.CallID) ||
+		action.Result.WorkerResourceOwner != action.ResourceOwner || action.Result.WorkerPID <= 0 ||
+		action.ExecutorOwnershipError != "" || action.ResourceCleanupError != "" || action.Result.WorkerCleanupError != "" ||
+		action.ResourceCleanupStatus != "" && action.ResourceCleanupStatus != "completed" {
+		return false
+	}
+	matches := 0
+	for _, recorded := range actions {
+		if recorded.RequestID == action.RequestID && recorded.CallID == action.CallID {
+			matches++
+		}
+	}
+	if matches != 1 {
+		return false
+	}
+	switch action.Result.WorkerStatus {
+	case worker.StatusCompleted, worker.StatusFailed, worker.StatusCancelled, worker.StatusTimedOut, worker.StatusUncertain:
+		return true
+	default:
+		return false
+	}
+}
+
 func (a *Agent) taskResourcesLocked(s *Snapshot, candidate PlanTask) error {
 	return a.claimResourcesLocked(context.Background(), s, candidate, false, false)
 }
@@ -94,6 +125,9 @@ func (a *Agent) claimResourcesLocked(ctx context.Context, s *Snapshot, candidate
 	// alongside the exact Action currently owned by this tool invocation.
 	for _, action := range s.Actions {
 		if a.registry.unresolvedExecution(action) {
+			if settledExecResourceOwner(s.Actions, action, s.Run.ID) {
+				continue
+			}
 			if child {
 				live, err := a.liveContinuedTool(ctx, s, action)
 				if err != nil {

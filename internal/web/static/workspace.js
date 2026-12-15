@@ -1,5 +1,5 @@
 import {timelinePanel,eventActionButton} from './event-timeline.js';
-import {directRunningWorkers,occupiedWorkerCount,esc,btn,status,label,empty,json,when} from './ui.js';
+import {directRunningWorkers,occupiedWorkerCount,canPauseRun,esc,btn,status,label,empty,json,when} from './ui.js';
 import {workerSummary} from './workers.js';
 import {conversation,conversationPagination} from './conversation.js';
 import {eventLabel} from './event-labels.js';
@@ -13,12 +13,13 @@ import {childReportGroups,childReportKey,childReportCounts} from './exploration.
 export function childReportSummary(snap){
  const groups=childReportGroups(snap.child_reports).slice(-12),counts=childReportCounts(snap);
  if(!groups.length&&!(snap.totals?.child_reports>0))return '';
- return '<details id="workspace-child-reports" class="run-live-status"><summary>子报告 · '+esc(counts)+'</summary>'+groups.map(({report:r,versions})=>'<article class="subsection"><p>'+esc(r.task_id)+' · Run 状态 '+status(r.run_status)+' · 业务结果 '+status(r.result_status)+' · 登记答案 '+esc(r.answer_count??'未记录')+'</p><p>'+esc(r.summary)+'</p><p class="note">来源 '+esc(r.source_status||'待核对')+(r.current===true?' · 当前 visit':r.current===false?' · 历史 visit':' · visit 未核对')+' · 最近登记回执 · '+versions.length+' 个载入版本 · 清理 '+esc(label(r.cleanup_status))+' · 交付 '+(r.delivery_pending?'待完成':'未标记待完成')+' · 结算 '+(r.settlement_pending?'待完成':'未标记待完成')+'；不代表父任务成功。</p>'+btn('exploration-detail','回执详情 / 历史版本','data-current="true" data-id="'+esc('child-report:'+childReportKey(r,true))+'"')+btn('select','查看当前来源子运行 ↗','data-id="'+esc(r.source_run_id)+'"')+'</article>').join('')+btn('task-tab','探索图 / 固定报告版本','data-tab="assets"')+'</details>';
+ return '<details id="workspace-child-reports" class="run-live-status"><summary>子报告 · '+esc(counts)+'</summary>'+groups.map(({report:r,versions})=>'<article class="subsection"><p>'+esc(r.task_id)+' · Run 状态 '+status(r.run_status)+' · 业务结果 '+status(r.result_status)+' · 登记答案 '+esc(r.answer_count??'未记录')+'</p><p>'+esc(r.summary)+'</p><p class="note">来源 '+esc(r.source_status||'待核对')+(r.current===true?' · 当前 visit':r.current===false?' · 历史 visit':' · visit 未核对')+' · 最近登记回执 · '+versions.length+' 个载入版本 · 清理 '+esc(label(r.cleanup_status))+' · 交付 '+(r.delivery_pending?'待完成':'未标记待完成')+' · 结算 '+(r.settlement_pending?'待完成':'未标记待完成')+'；不代表父任务成功。</p>'+btn('exploration-detail','回执详情 / 历史版本','data-current="true" data-id="'+esc('child-report:'+childReportKey(r,true))+'"')+btn('select','查看当前来源子运行 ↗','data-id="'+esc(r.source_run_id)+'"')+'</article>').join('')+btn('task-tab','探索图 / 固定报告版本','data-tab="assets" data-research-view="exploration"')+'</details>';
 }
 
 
-export function workspaceDialogueHead({run,messages_page}={}){
-  return `<div class="workspace-dialogue-head"><div id="workspace-notice"></div><header class="workspace-heading"><span>运行对话</span><span class="workspace-resize-hint">拖动右下角调整高度</span>${btn('latest','最新 ↓','data-scroll-target="conversation" aria-label="回到对话最新内容"'+(run?'':' disabled'))}</header>${conversationPagination(messages_page)}</div>`;
+export function workspaceDialogueHead({run,messages_page}={},reader={}){
+  const pause=run?btn('pause','暂停',`aria-label="暂停当前会话" ${canPauseRun(run)?'':'disabled'}`):'';
+  return `<div class="workspace-dialogue-head"><div id="workspace-notice"></div><header class="workspace-heading"><span>运行对话</span><span class="workspace-resize-hint">拖动右下角调整高度</span>${pause}${btn('latest','最新 ↓','data-scroll-target="conversation" aria-label="回到对话最新内容"'+(run?'':' disabled'))}</header>${conversationPagination(messages_page,reader)}</div>`;
 }
 
 function instructionForm(s){
@@ -60,8 +61,8 @@ function progressSummary(s){
 
 export function runWorkspace(s){
   const snap=s.snap;
-  const exploration=`<section class="task-exploration"><div class="panel-head">探索链路 ${btn('task-tab','完整探索图 ↗','data-tab="assets"')}</div>${explorationPreview(snap)}</section>`;
-  return `<div class="run-grid task-workbench" role="region" aria-labelledby="task-tab-activity"><div class="workspace-column"><section class="panel workspace-panel">${workspaceDialogueHead(snap)}<div class="conversation" data-scroll="conversation">${conversation(snap,{lazy:true})}</div></section>${exploration}</div><aside class="task-inspector" aria-label="运行指令与状态"><section class="workspace-composer" aria-label="补充指令">${instructionForm(s)}${mailboxPanel(snap)}</section><div class="workspace-secondary" data-scroll="inspector">${progressSummary(s)}${workerSummary(snap)}${childReportSummary(snap)}${budgetPanel(snap.run)}${usagePanel(s)}</div></aside></div>`;
+  const exploration=`<section class="task-exploration"><div class="panel-head">探索链路 ${btn('task-tab','完整探索图 ↗','data-tab="assets" data-research-view="exploration"')}</div>${explorationPreview(snap)}</section>`;
+  return `<div class="run-grid task-workbench" role="region" aria-labelledby="task-tab-activity"><div class="workspace-column"><section class="panel workspace-panel">${workspaceDialogueHead(snap,s)}<div class="conversation" data-scroll="conversation" id="conversation-reader" role="region" tabindex="0" aria-label="运行对话；上滑加载更早消息，下滑加载更新消息">${conversation(snap,{lazy:true})}</div></section>${exploration}</div><aside class="task-inspector" aria-label="运行指令与状态"><section class="workspace-composer" aria-label="补充指令">${instructionForm(s)}${mailboxPanel(snap)}</section><div class="workspace-secondary" data-scroll="inspector">${progressSummary(s)}${workerSummary(snap)}${childReportSummary(snap)}${budgetPanel(snap.run)}${usagePanel(s)}</div></aside></div>`;
 }
 
 export function eventHistory(s){

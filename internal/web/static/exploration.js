@@ -27,7 +27,7 @@ const findingStates={submitted:'待审阅',reviewed:'审阅通过',reproduced:'�
 const queries=new Map();let matchIndex=0;
 const viewStates=new Map(),snapshots=new Map();
 let resizeObserver,layoutCache;
-const mountedCanvases=new WeakSet();
+const mountedCanvases=new WeakSet(),deferredCanvases=new WeakSet();
 const viewState=id=>{if(!viewStates.has(id))viewStates.set(id,{zoom:1,mode:'initial',kind:'',projection:'mainline',expanded:new Set(),get size(){return ['width','height'].filter(k=>this[k]).map(k=>k+':'+this[k]).join(';')}});return viewStates.get(id)};
 const rootView=root=>viewState(root.dataset.explorationRun+(root.dataset.explorationPreview?':preview':''));
 export const explorationViewStyle=(run,preview=false)=>viewState(run+(preview?':preview':'')).size||'';
@@ -413,8 +413,12 @@ function applyZoom(root,zoom,center=false){
 export function mountExploration(){
   resizeObserver?.disconnect();
   const fits=new Map();
-  for(const root of document.querySelectorAll('.exploration-view,.exploration-preview')){
+  const roots=[...document.querySelectorAll('.exploration-view,.exploration-preview')];
+  for(const root of roots){
     const canvas=root.querySelector('.graph-shell'),svg=canvas?.querySelector('svg');if(!svg)continue;
+    if(root.closest?.('[hidden]')){deferredCanvases.add(canvas);continue}
+    const restoreScroll=!mountedCanvases.has(canvas)||deferredCanvases.has(canvas);
+    deferredCanvases.delete(canvas);
     const position=root.querySelector('#replay-position');if(position)position.value=position.getAttribute('value');
     const view=rootView(root),preview=!!root.dataset.explorationPreview;
     // Native resize is bounded by the column. Reserve first-drag headroom,
@@ -423,8 +427,9 @@ export function mountExploration(){
     if(view.height)canvas.style.height=view.height;
     if(!mountedCanvases.has(canvas)){
       mountedCanvases.add(canvas);mountGraphPan(canvas);
-      if(view.scroll){canvas.scrollLeft=view.scroll.left;canvas.scrollTop=view.scroll.top}
-      canvas.addEventListener('scroll',()=>{view.scroll={left:canvas.scrollLeft,top:canvas.scrollTop}},{passive:true});
+      canvas.addEventListener('scroll',()=>{
+        if(!root.closest?.('[hidden]')&&root.isConnected!==false)view.scroll={left:canvas.scrollLeft,top:canvas.scrollTop};
+      },{passive:true});
       let blank;
       canvas.addEventListener('pointerdown',e=>{blank=e.button===0&&e.target.matches('svg,.graph-shell')?[e.clientX,e.clientY]:null});
       canvas.addEventListener('pointermove',e=>{if(blank&&Math.hypot(e.clientX-blank[0],e.clientY-blank[1])>4)blank=null});
@@ -441,13 +446,16 @@ export function mountExploration(){
     const fit=()=>{
       // Native resizing writes inline dimensions. Preserve those across live
       // reconciliation; no Store/API persistence or inferred graph mutations.
+      if(root.closest?.('[hidden]'))return;
       view.width=canvas.style.width;view.height=canvas.style.height;
       if(preview||view.mode==='manual'||!canvas.clientWidth||!canvas.clientHeight)return;
       applyZoom(root,explorationScale(Number(svg.dataset.naturalWidth),Number(svg.dataset.naturalHeight),canvas.clientWidth,canvas.clientHeight,view.mode));if(view.mode==='initial')view.mode='manual';
     };
-    if(!preview)applyZoom(root,view.zoom);fit();paintExplorationChain(root);fits.set(canvas,fit);
+    if(!preview)applyZoom(root,view.zoom);fit();
+    if(restoreScroll&&view.scroll){canvas.scrollLeft=view.scroll.left;canvas.scrollTop=view.scroll.top}
+    paintExplorationChain(root);fits.set(canvas,fit);
   }
-  if(!fits.size){layoutCache=undefined;snapshots.clear()}
+  if(!fits.size){layoutCache=undefined;if(!roots.some(root=>!root.dataset.explorationPreview))snapshots.clear()}
   if(typeof ResizeObserver!=='undefined'){resizeObserver=new ResizeObserver(entries=>entries.forEach(entry=>fits.get(entry.target)?.()));for(const canvas of fits.keys())resizeObserver.observe(canvas)}
 }
 function paintExplorationChain(root){
@@ -587,7 +595,7 @@ export function renderExplorationDetail(snap,id){
   const graphID=n.kind==='child_report'?'child-report:'+childReportKey(r):n.kind==='source'?'child-source:'+childReportKey(r):n.id;
   const linked=edges.filter(e=>e.from===graphID||e.to===graphID);
   const expandable=linked.length&&['goal','intent','work','requirement','finding','asset','report','child_report','source'].includes(n.kind);
-  const expand=expandable&&typeof document!=='undefined'&&[...document.querySelectorAll('.exploration-view')].some(root=>root.dataset.explorationRun===snap.run.id)?btn('exploration-control','在主线展开关联明细',`data-command="expand" data-run="${esc(snap.run.id)}" data-id="${esc(graphID)}"`):'';
+  const expand=expandable&&typeof document!=='undefined'&&[...document.querySelectorAll('.exploration-view')].some(root=>root.dataset.explorationRun===snap.run.id)?btn('exploration-control',current?'在当前探索图展开关联明细':'在历史探索图展开关联明细',`data-command="expand" data-run="${esc(snap.run.id)}" data-id="${esc(graphID)}" data-current="${current}"`):'';
   const neighbors=linked.map(e=>{
     const other=byId.get(e.from===graphID?e.to:e.from);
     const sameReceipt=['child_report','source'].includes(n.kind)&&['child_report','source'].includes(other.kind)&&childReportKey(other.record)===childReportKey(r);

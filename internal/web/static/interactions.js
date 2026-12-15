@@ -62,18 +62,32 @@ function reconcile(parent,next,first=parent.firstChild,end=null){
 // fcc0ad462172 use-scroll-follow and Muteki 3b8fd7abe4ee reading position.
 // Programmatic compensation is not a reader request to resume following.
 const scrollIntent=new WeakMap();
-export function captureScroll(el){
+// Only native movement away from the last restored position consumes a cursor.
+export function readerDirection(el){
+ const previous=scrollIntent.get(el);if(!previous){scrollIntent.set(el,{top:el.scrollTop,follow:el.scrollHeight-el.scrollTop-el.clientHeight<45});return 0}
+ const delta=el.scrollTop-previous.top;
+ if(Math.abs(delta)<=.5)return 0;
+ scrollIntent.set(el,{top:el.scrollTop,follow:el.scrollHeight-el.scrollTop-el.clientHeight<45});
+ return Math.sign(delta);
+}
+const readerAnchors='[data-message-id],[data-tool-key]';
+function visibleAnchor(node){
+ while(node){const bounds=node.getBoundingClientRect();if(bounds.bottom>bounds.top)return node;node=node.parentElement?.closest('details:not([open])')}
+ return null;
+}
+export function captureScroll(el,keepAnchor=false){
  const previous=scrollIntent.get(el),moved=!previous||Math.abs(el.scrollTop-previous.top)>.5;
  const follow=moved?el.scrollHeight-el.scrollTop-el.clientHeight<45:previous.follow;
  // Following restores from scrollHeight; historical geometry is only needed
  // for a reader who has left the live edge.
- const edge=!follow&&el.dataset?.scroll==='conversation'?el.getBoundingClientRect?.().top:undefined;
- const node=el.dataset?.scroll==='conversation'&&edge!==undefined?[...el.querySelectorAll('[data-message-id]')].find(n=>n.getBoundingClientRect().bottom>=edge):null;
- return {top:el.scrollTop,left:el.scrollLeft,follow,id:node?.dataset.messageId,offset:node?node.getBoundingClientRect().top-edge:0,height:el.dataset?.scroll==='conversation'?el.style?.height:undefined};
+ const edge=(keepAnchor||!follow)&&el.dataset?.scroll==='conversation'?el.getBoundingClientRect?.().top:undefined;
+ const nodes=el.dataset?.scroll==='conversation'&&edge!==undefined?[...el.querySelectorAll(readerAnchors)].filter(node=>{const bounds=node.getBoundingClientRect();return bounds.bottom>bounds.top&&bounds.bottom>edge&&bounds.top<edge+el.clientHeight}):[];
+ const node=nodes[0],last=nodes.at(-1);
+ return {top:el.scrollTop,left:el.scrollLeft,follow,id:node?.dataset.messageId,tool:node?.dataset.toolKey,endId:last?.dataset.messageId,endTool:last?.dataset.toolKey,offset:node?node.getBoundingClientRect().top-edge:0,height:el.dataset?.scroll==='conversation'?el.style?.height:undefined};
 }
 export function restoreScroll(el,saved,{follow=saved.follow}={}){
  if(el.dataset?.scroll==='conversation'&&saved.height)el.style.height=saved.height;
- const node=saved.id?[...el.querySelectorAll('[data-message-id]')].find(n=>n.dataset.messageId===saved.id):null;
+ const node=!follow&&(saved.id||saved.tool)?visibleAnchor([...el.querySelectorAll(readerAnchors)].find(n=>saved.tool?n.dataset.toolKey===saved.tool:n.dataset.messageId===saved.id)):null;
  el.scrollTop=follow?el.scrollHeight:node?el.scrollTop+node.getBoundingClientRect().top-el.getBoundingClientRect().top-saved.offset:saved.top;
  el.scrollLeft=saved.left||0;
  scrollIntent.set(el,{follow,top:el.scrollTop});
@@ -195,7 +209,7 @@ export function redraw(s,html,force=false){
   if(view){const details=new Map(view.details.map(([key,open,phase])=>[key,{open,phase}]));for(const el of page.querySelectorAll('details')){const saved=details.get(el.id||el.querySelector('summary')?.textContent);if(saved&&saved.phase===el.dataset?.reasoningPhase)el.open=saved.open}
     const scrolls=new Map([...page.querySelectorAll('[data-scroll]')].map(el=>[el.dataset.scroll,el]));for(const [key,saved]of view.scrolls){const el=scrolls.get(key);if(el)restoreScroll(el,saved,{follow:saved.follow&&!['execution-lineage','workspace-lineage'].includes(key)})}
     workspace.scrollTo({top:sameOuter?outerTop:view.top,left:0,behavior:'instant'});
-  }else{if(!sameOuter)workspace.scrollTo({top:0,left:0,behavior:'instant'});for(const el of page.querySelectorAll('[data-scroll="conversation"],[data-scroll="stream"],[data-scroll="events"]'))el.scrollTop=el.scrollHeight;if(sameOuter)workspace.scrollTo({top:outerTop,left:0,behavior:'instant'})}
+  }else{if(!sameOuter)workspace.scrollTo({top:0,left:0,behavior:'instant'});for(const el of page.querySelectorAll('[data-scroll="conversation"],[data-scroll="stream"],[data-scroll="events"]'))restoreScroll(el,{follow:true});if(sameOuter)workspace.scrollTo({top:outerTop,left:0,behavior:'instant'})}
   syncDialogueTabs();
   // Keep the reader, not the editor, in place when run controls replace the skeleton.
   if(loadingHead&&!view&&loadingHead.top>=0&&loadingHead.bottom<=window.innerHeight){

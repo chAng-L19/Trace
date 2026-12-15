@@ -441,6 +441,7 @@ try{
         report.checks.push({kind:'planner-density',width,cardHeight:card,longGoalPresent});
       }
       if(tab==='assets'){
+        await page.locator('[data-research-tab=exploration]').click();
         const top=await page.locator('.exploration-view .exploration-canvas').evaluate(element=>element.getBoundingClientRect().top);
         assert.ok(top<=(width===1440?600:780),'graph tools still displace the canvas: '+top);
         assert.equal(await page.locator('.exploration-node[data-id="goal"] .exploration-node-state').innerText(),'记录状态：运行中','graph root must identify persisted state rather than imply live execution');

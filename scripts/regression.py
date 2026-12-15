@@ -78,7 +78,7 @@ def main() -> int:
             "TRACE_CONTROLLER_PIDS", "TRACE_EXEC_AGGREGATE_MEMORY_BYTES",
             "TRACE_EXEC_AGGREGATE_PIDS", "TRACE_EXEC_MEMORY_BYTES", "TRACE_EXEC_PIDS",
             "TRACE_CAPACITY_MATRIX", "TRACE_CAPACITY_SOAK", "TRACE_CAPACITY_REPORT_DIR",
-            "TRACE_SOAK_SECONDS", "TRACE_CONTROLLER_MEMORY_MATRIX",
+            "TRACE_SOAK_SECONDS", "TRACE_CONTROLLER_MEMORY_MATRIX", "TRACE_TEST_CGROUP_ROOT",
         }
         unit += [f"--setenv={key}={env[key]}" for key in sorted(forwarded) if key in env]
         if phase == "test":

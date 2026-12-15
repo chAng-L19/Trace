@@ -7,6 +7,8 @@ import (
 	"slices"
 	"testing"
 	"time"
+
+	"trace/internal/worker"
 )
 
 func TestRootClaimFencesSettlementAndReceipt(t *testing.T) {
@@ -223,5 +225,178 @@ func TestUnresolvedClaimControlUsesRegisteredAdapter(t *testing.T) {
 	a.registry.tools[action.Name] = RegisteredTool{Adapter: "mcp"}
 	if !a.registry.unresolvedExecution(action) {
 		t.Fatal("stale adapter identity waived the fence")
+	}
+}
+
+func uncertainExecResourceReceipt(runID, requestID, callID string, status worker.Status) Action {
+	owner := worker.ResourceOwner(runID, requestID, callID)
+	finished := time.Now().UTC()
+	return Action{
+		RequestID: requestID, CallID: callID, Name: "exec", Adapter: "exec", Status: "uncertain",
+		StartedAt: finished.Add(-time.Second), FinishedAt: finished,
+		ResourceOwner: owner, ResourceRoot: "/fixture/exec", ResourceRootIdentity: "fixture-root",
+		Result: &ToolResult{
+			ExitCode: -1, Error: "fixture execution outcome is uncertain",
+			WorkerPID: 1234, WorkerStatus: status, WorkerOutcomeUncertain: true, OutcomeUncertain: true,
+			WorkerResourceOwner: owner,
+		},
+	}
+}
+
+func TestDispatchFrontierAllowsIndependentWorkAfterExecCleanup(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, fixture := range []struct {
+			name   string
+			status worker.Status
+		}{
+			{name: "memory limit", status: worker.StatusUncertain},
+			{name: "timeout", status: worker.StatusTimedOut},
+		} {
+			t.Run(backend+"/"+fixture.name, func(t *testing.T) {
+				a, store := treeCapacityAgent(t, backend, successProvider{})
+				t.Cleanup(func() {
+					ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer cancel()
+					if err := a.StopWorkers(ctx); err != nil {
+						t.Error(err)
+					}
+				})
+				id := createTestRun(t, a)
+				if _, err := a.SetPlanCapacity(id, 2); err != nil {
+					t.Fatal(err)
+				}
+				tasks := capacityTasks(2)
+				tasks[0].ResourceKeys = []string{"container:first"}
+				tasks[1].ResourceKeys = []string{"container:second"}
+				if _, err := a.SetPlan(id, tasks); err != nil {
+					t.Fatal(err)
+				}
+				action := uncertainExecResourceReceipt(id, "fixture-request", "fixture-"+fixture.name, fixture.status)
+				if fixture.name == "memory limit" {
+					action.Result.WorkerResourceLimit = "fixture memory limit"
+					action.Result.Diagnostic = &ToolDiagnostic{Code: "exec_resource_limit", Summary: "synthetic memory limit", NextAction: "inspect fixture output"}
+				}
+				if fixture.name == "timeout" {
+					action.Result.Error = "context deadline exceeded"
+				}
+				if _, err := store.Update(id, func(s *Snapshot) error {
+					s.Actions = append(s.Actions, action)
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				dispatch, err := a.DispatchFrontierResult(context.Background(), id)
+				if err != nil || dispatch.State != "dispatched" || len(dispatch.Workers) != 2 || len(dispatch.Blockers) != 0 {
+					t.Fatalf("independent frontier remained blocked: %+v %v", dispatch, err)
+				}
+				if dispatch.Workers[0].TaskID != tasks[0].ID || dispatch.Workers[1].TaskID != tasks[1].ID {
+					t.Fatalf("independent tasks did not advance in frontier order: %+v", dispatch.Workers)
+				}
+				snapshot, err := store.Load(id)
+				if err != nil || len(snapshot.Actions) != 1 || valueHash(snapshot.Actions[0]) != valueHash(action) {
+					t.Fatalf("unknown original action was changed or replayed: %+v %v", snapshot.Actions, err)
+				}
+			})
+		}
+	}
+}
+
+func TestDispatchFrontierRetainsUnknownExecAndExternalHolds(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, fixture := range []struct {
+			name            string
+			mutate          func(*Action)
+			duplicate       bool
+			conflictingRoot bool
+		}{
+			{name: "missing result", mutate: func(action *Action) { action.Result = nil }},
+			{name: "wrong result owner", mutate: func(action *Action) { action.Result.WorkerResourceOwner = "another-owner" }},
+			{name: "changed action owner", mutate: func(action *Action) { action.ResourceOwner = "another-owner" }},
+			{name: "missing root identity", mutate: func(action *Action) { action.ResourceRootIdentity = "" }},
+			{name: "cleanup pending", mutate: func(action *Action) { action.ResourceCleanupStatus = "uncertain" }},
+			{name: "cleanup failed", mutate: func(action *Action) { action.Result.WorkerCleanupError = "fixture process remains" }},
+			{name: "cleanup error", mutate: func(action *Action) { action.ResourceCleanupError = "fixture cleanup is unknown" }},
+			{name: "executor owner changed", mutate: func(action *Action) { action.ExecutorOwnershipError = "fixture executor changed" }},
+			{name: "process never started", mutate: func(action *Action) {
+				action.Result.WorkerPID = 0
+				action.Result.WorkerStatus = worker.StatusNotStarted
+			}},
+			{name: "process still running", mutate: func(action *Action) { action.Status = "started"; action.Result = nil }},
+			{name: "external action", mutate: func(action *Action) { action.Name = "remote-write"; action.Adapter = "mcp" }},
+			{name: "duplicate call", duplicate: true},
+			{name: "conflicting duplicate root", duplicate: true, conflictingRoot: true},
+		} {
+			t.Run(backend+"/"+fixture.name, func(t *testing.T) {
+				a, store := treeCapacityAgent(t, backend, successProvider{})
+				id := createTestRun(t, a)
+				if _, err := a.SetPlanCapacity(id, 2); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.SetPlan(id, capacityTasks(2)); err != nil {
+					t.Fatal(err)
+				}
+				action := uncertainExecResourceReceipt(id, "fixture-request", "fixture-call", worker.StatusUncertain)
+				if fixture.mutate != nil {
+					fixture.mutate(&action)
+				}
+				if _, err := store.Update(id, func(s *Snapshot) error {
+					s.Actions = append(s.Actions, action)
+					if fixture.duplicate {
+						duplicate := action
+						if fixture.conflictingRoot {
+							duplicate.ResourceRootIdentity = "conflicting-root"
+						}
+						s.Actions = append(s.Actions, duplicate)
+					}
+					return nil
+				}); err != nil {
+					t.Fatal(err)
+				}
+
+				dispatch, err := a.DispatchFrontierResult(context.Background(), id)
+				if err != nil || dispatch.State != "blocked" || len(dispatch.Workers) != 0 || len(dispatch.Blockers) != 2 {
+					t.Fatalf("unknown execution was admitted: %+v %v", dispatch, err)
+				}
+				for _, blocker := range dispatch.Blockers {
+					if blocker.Kind != "resource_busy" || blocker.WakeOn != "owner_or_cleanup_change" {
+						t.Fatalf("unknown execution lost its ownership hold: %+v", blocker)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestSettledUncertainExecKeepsItsDeclaredResourceConflict(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store := treeCapacityAgent(t, backend, MockProvider{})
+			id := createTestRun(t, a)
+			tasks := []PlanTask{
+				{ID: "finished", Goal: "inspect the first container", ResourceKeys: []string{"container:shared"}},
+				{ID: "next", Goal: "inspect the same container", ResourceKeys: []string{"container:shared"}},
+			}
+			if _, err := a.SetPlan(id, tasks); err != nil {
+				t.Fatal(err)
+			}
+			action := uncertainExecResourceReceipt(id, "fixture-request", "fixture-call", worker.StatusUncertain)
+			action.PlanTaskID = tasks[0].ID
+			if _, err := store.Update(id, func(s *Snapshot) error {
+				s.Plan.Tasks[0].Status = "completed"
+				s.Actions = append(s.Actions, action)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			_, err := store.Update(id, func(s *Snapshot) error {
+				return a.taskResourcesLocked(s, s.Plan.Tasks[1])
+			})
+			var busy *ResourceBusyError
+			if !errors.As(err, &busy) || busy.TaskID != tasks[1].ID || busy.OwnerTaskID != id+"/"+tasks[0].ID || busy.Key != tasks[0].ResourceKeys[0] {
+				t.Fatalf("uncertain shared-resource effect lost its claim: %v", err)
+			}
+		})
 	}
 }
