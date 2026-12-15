@@ -234,7 +234,7 @@ func uncertainExecResourceReceipt(runID, requestID, callID string, status worker
 	return Action{
 		RequestID: requestID, CallID: callID, Name: "exec", Adapter: "exec", Status: "uncertain",
 		StartedAt: finished.Add(-time.Second), FinishedAt: finished,
-		ResourceOwner: owner, ResourceRoot: "/fixture/exec", ResourceRootIdentity: "fixture-root",
+		ResourceOwner: owner, ResourceRoot: "/fixture/exec", ResourceRootIdentity: "fixture-root", ResourceCleanupStatus: "completed",
 		Result: &ToolResult{
 			ExitCode: -1, Error: "fixture execution outcome is uncertain",
 			WorkerPID: 1234, WorkerStatus: status, WorkerOutcomeUncertain: true, OutcomeUncertain: true,
@@ -320,6 +320,7 @@ func TestDispatchFrontierRetainsUnknownExecAndExternalHolds(t *testing.T) {
 			{name: "wrong result owner", mutate: func(action *Action) { action.Result.WorkerResourceOwner = "another-owner" }},
 			{name: "changed action owner", mutate: func(action *Action) { action.ResourceOwner = "another-owner" }},
 			{name: "missing root identity", mutate: func(action *Action) { action.ResourceRootIdentity = "" }},
+			{name: "cleanup status missing", mutate: func(action *Action) { action.ResourceCleanupStatus = "" }},
 			{name: "cleanup pending", mutate: func(action *Action) { action.ResourceCleanupStatus = "uncertain" }},
 			{name: "cleanup failed", mutate: func(action *Action) { action.Result.WorkerCleanupError = "fixture process remains" }},
 			{name: "cleanup error", mutate: func(action *Action) { action.ResourceCleanupError = "fixture cleanup is unknown" }},
