@@ -270,8 +270,7 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='exploration-control'){
     if(el.dataset.command==='expand'&&prepareResearchExpansion(state,el)){
       activateResearchTab($('#page [data-research-workbench]'),'exploration',true);render();
-      const control=[...document.querySelectorAll('#research-panel-exploration [data-command="expand"]')].find(candidate=>candidate.dataset.run===el.dataset.run&&candidate.dataset.id===el.dataset.id);
-      if(control)explorationControl(control);
+      explorationControl(el);
       document.querySelector("#detail-dialog").close();
       return;
     }
@@ -290,7 +289,7 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='search-source-probe')return searchSourceProbe.start(el.dataset.source);
   if(action==='provider-probe-cancel'){providerProbe.cancel();return}
   if(action==='open-evidence'){conversationHistory.cancel();const tab=el.dataset.tab||'evidence';if(state.page!=='history'||!state.historyDetail||tab!==(state.taskTab||'activity'))chainEvents.invalidateView();state.evidenceTab=tab;state.taskTab=state.evidenceTab;state.historyDetail=true;state.page='history';navigation++;history.replaceState(null,'','#history/'+encodeURIComponent(state.selected));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}return}
-  if(action==='task-tab'){conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!==(state.taskTab||'activity'))chainEvents.invalidateView();if(tab!=='events'){state.jointHistory?.controller.abort();state.jointHistory=null}if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();if(el.dataset.researchView)activateResearchTab($('#page [data-research-workbench]'),el.dataset.researchView,true);await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
+  if(action==='task-tab'){const previousTab=state.taskTab||'activity';if(previousTab==='activity')conversationHistory.remember();conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!==previousTab)chainEvents.invalidateView();if(tab!=='events'){state.jointHistory?.controller.abort();state.jointHistory=null}if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();if(el.dataset.researchView)activateResearchTab($('#page [data-research-workbench]'),el.dataset.researchView,true);await refreshRun();if(state.taskTab==='activity'&&state.messageCursor)await conversationHistory.load(state.messageCursor,'restore');if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
   if(action==='run-retry'){await selectRun(id,'history',{replace:true,force:true});return}
   if(action==='joint-history'){
     state.jointHistory?.controller.abort();const sources=timelineSources(state),job={run:state.selected,loading:true,total:sources.length,controller:new AbortController()};

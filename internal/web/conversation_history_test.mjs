@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {boundedCache,captureScroll,restoreScroll} from './static/interactions.js';
 import {createConversationHistory} from './static/conversation-history.js';
 import {conversation,conversationPagination,conversationPreview,messageCallRecords} from './static/conversation.js';
+import {artifactRows,artifactsPanel} from './static/workspace.js';
 
 let visibleState,scrollTop=0,panePresent=true;
 const listeners=new Map();
@@ -57,6 +58,32 @@ const frozen=slidingState.snap.messages;slidingState.snap.historyWindow=true;
 const refreshed=sliding.history.refresh(snapshot('sliding',200,240,50010),slidingState.snap);
 assert.equal(refreshed.messages,frozen,'SSE refresh reuses the bounded message array');
 assert.equal(refreshed.messages_page.has_more_after,false);
+
+// Scrolling history must not turn the full files projection into a chat page.
+{
+  const state={selected:'files',historyDetail:true,taskTab:'activity',snap:snapshot('files',160)};
+  const {history,calls}=harness(state);pane.scrollTop=0;
+  const older=history.onScroll(-1);calls[0].resolve(snapshot('files',120));await older;
+  assert.equal(state.snap.historyWindow,true);
+  assert.ok(!state.snap.messages.some(m=>m.request_id==='r2'));
+  const bookmark=state.messageCursor;
+  const late=history.load({before:'m120'});
+  state.taskTab='artifacts';panePresent=false;
+  for(const seq of [50001,50002]){
+    const full=snapshot('files',160,200,seq);
+    full.actions=[{request_id:'r2',call_id:'c2',name:'export',status:'completed',result:{artifacts:[{kind:'file',name:'early.txt',hash:'file-hash',bytes:12}]}}];
+    full.requests=[{id:'r2'},{id:'r199'}];full.responses=[{request_id:'r2'},{request_id:'r199'}];
+    const expected=structuredClone(full);
+    state.snap=history.refresh(full,state.snap);
+    if(seq===50001){calls[1].resolve(snapshot('files',80));assert.equal(await late,false)}
+    assert.deepEqual(state.snap,expected,'neither initial files read nor live refresh may filter workspace records');
+    assert.deepEqual(artifactRows(state.snap).map(row=>row.request_id),['r2']);
+    const panel=artifactsPanel(state.snap);
+    assert.match(panel,/early\.txt/);assert.ok(panel.includes('/api/artifacts/file-hash/download'));
+    history.remember();assert.deepEqual(state.messageCursor,bookmark);
+  }
+  panePresent=true;
+}
 
 const raceState={selected:'a',historyDetail:true,taskTab:'activity',snap:snapshot('a',160)};
 const race=harness(raceState),stale=race.history.load({around:'m40'},'start');
@@ -132,6 +159,19 @@ pane.scrollTop=4500;const fullAfter=reverse.history.load({after:'m159'});pane.sc
 reverse.calls[0].resolve(snapshot('reverse',160,320));await fullAfter;
 assert.equal(reverseState.snap.messages[Math.floor(pane.scrollTop/30)].id,'m5','full-window append retains a reader who moved upward during flight');
 
+const foldedState={selected:'folded',historyDetail:true,taskTab:'activity',snap:fullWindow('folded',80)};
+const folded=harness(foldedState),ordinaryAnchors=pane.querySelectorAll;
+const foldedGroup={dataset:{toolKey:'r80:c80'},getBoundingClientRect:()=>({top:100,bottom:130})};
+const foldedChild={dataset:{toolKey:'r80:c81'},getBoundingClientRect:()=>({top:0,bottom:0}),parentElement:{closest:()=>foldedGroup}};
+pane.querySelectorAll=()=>[foldedGroup,foldedChild];pane.scrollTop=0;
+const foldedOlder=folded.history.onScroll(-1);assert.match(folded.calls[0].path,/before=m80/);
+folded.calls[0].resolve(snapshot('folded',40,320));await foldedOlder;
+assert.equal(foldedState.snap.messages_page.oldest,'m40','a folded group at the reader edge still admits the older page');
+pane.scrollTop=0;const foldedOlderAgain=folded.history.onScroll(-1);
+assert.match(folded.calls[1].path,/before=m40/,'the next edge load advances its cursor instead of repeating the folded group page');
+folded.calls[1].resolve(snapshot('folded',0,320));await foldedOlderAgain;
+pane.querySelectorAll=ordinaryAnchors;
+
 const returningState={selected:'return',historyDetail:true,taskTab:'activity',snap:fullWindow('return',0)},returning=harness(returningState);
 pane.scrollTop=150;returning.history.remember();assert.deepEqual(returningState.messageCursor,{around:'m5'},'save the actual reader, not the window midpoint');
 returningState.snap=snapshot('return',280,320);const returnRead=returning.history.load(returningState.messageCursor,'restore');
@@ -169,6 +209,18 @@ savedCursorState.messageCursor={around:'m5'};savedCursorState.messageAnchor={id:
 const savedCursor=harness(savedCursorState);panePresent=false;savedCursor.history.remember();panePresent=true;
 assert.deepEqual(savedCursorState.messageCursor,{around:'m5'},'switching from a tab without a reader preserves the last real history cursor');
 assert.equal(savedCursorState.messageAnchor.id,'m5');
+
+const tabReturnState={selected:'tab-return',historyDetail:true,taskTab:'activity',snap:fullWindow('tab-return',0)};
+const tabReturn=harness(tabReturnState);pane.scrollTop=150;tabReturn.history.remember();
+const tabBookmark=tabReturnState.messageCursor;tabReturnState.taskTab='assets';panePresent=false;
+const assetsProjection=snapshot('tab-return',160,320);assetsProjection.projection='assets';
+tabReturnState.snap=assetsProjection;
+assert.equal(tabReturn.history.refresh(assetsProjection,fullWindow('tab-return',0)),assetsProjection,'asset refresh leaves the saved conversation view untouched');
+tabReturnState.taskTab='activity';panePresent=true;tabReturnState.snap=snapshot('tab-return',280,320);
+const resume=tabReturn.history.load(tabBookmark,'restore');
+assert.match(tabReturn.calls[0].path,/around=m5/,'returning to activity requests the last reader neighborhood');
+tabReturn.calls[0].resolve(snapshot('tab-return',0,320));await resume;
+assert.equal(tabReturnState.snap.messages[Math.floor(pane.scrollTop/30)].id,'m5','returning from another workspace restores the reader anchor');
 
 const paged={...snapshot('render',40),actions:Array.from({length:10000},(_,index)=>({request_id:'r'+index,call_id:'c'+index,status:'completed',result:{stdout:'output'}}))};
 const html=conversation(paged);assert.equal((html.match(/class="message assistant"/g)||[]).length,40);

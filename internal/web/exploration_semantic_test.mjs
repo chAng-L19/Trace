@@ -188,6 +188,7 @@ assert.equal(explorationData({...projected,child_reports:[{...receipt,source_has
 const expanded=explorationProjection(all,{expanded:new Set(['task:compare'])});
 for(const id of [old.id,latest.id,'child-source:'+childReportKey(history),'child-source:'+childReportKey(receipt),'evidence:original'])assert.ok(expanded.nodes.some(n=>n.id===id),'task disclosure retains '+id);
 assert.equal(explorationProjection(all,{expanded:new Set(['task:prepare'])}).nodes.some(n=>n.id===old.id),false,'expanding another task does not expose unrelated history');
+assert.ok(expanded.nodes.length>mainline.nodes.length,'expansion adds folded history to the graph projection');
 assert.deepEqual(explorationProjection(all),mainline,'expansion is presentation state, not a mutation of all graph data');
 assert.equal(explorationProjection(all,{projection:'all'}),all);
 assert.equal(explorationProjection(all,{query:'历史访问'}),all,'search includes folded visits and original text');
