@@ -246,11 +246,13 @@ func uncertainExecResourceReceipt(runID, requestID, callID string, status worker
 func TestDispatchFrontierAllowsIndependentWorkAfterExecCleanup(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		for _, fixture := range []struct {
-			name   string
-			status worker.Status
+			name              string
+			status            worker.Status
+			reconciledCleanup bool
 		}{
 			{name: "memory limit", status: worker.StatusUncertain},
 			{name: "timeout", status: worker.StatusTimedOut},
+			{name: "reconciled cleanup error retained", status: worker.StatusUncertain, reconciledCleanup: true},
 		} {
 			t.Run(backend+"/"+fixture.name, func(t *testing.T) {
 				a, store := treeCapacityAgent(t, backend, successProvider{})
@@ -278,6 +280,10 @@ func TestDispatchFrontierAllowsIndependentWorkAfterExecCleanup(t *testing.T) {
 				}
 				if fixture.name == "timeout" {
 					action.Result.Error = "context deadline exceeded"
+				}
+				if fixture.reconciledCleanup {
+					action.ResourceCleanupStatus = "completed"
+					action.Result.WorkerCleanupError = "initial process cleanup failed"
 				}
 				if _, err := store.Update(id, func(s *Snapshot) error {
 					s.Actions = append(s.Actions, action)

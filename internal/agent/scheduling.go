@@ -89,8 +89,7 @@ func settledExecResourceOwner(actions []Action, action Action, runID string) boo
 		action.ResourceRoot == "" || action.ResourceRootIdentity == "" || action.ResourceOwner == "" ||
 		action.ResourceOwner != worker.ResourceOwner(runID, action.RequestID, action.CallID) ||
 		action.Result.WorkerResourceOwner != action.ResourceOwner || action.Result.WorkerPID <= 0 ||
-		action.ExecutorOwnershipError != "" || action.ResourceCleanupError != "" || action.Result.WorkerCleanupError != "" ||
-		action.ResourceCleanupStatus != "" && action.ResourceCleanupStatus != "completed" {
+		action.ExecutorOwnershipError != "" || toolResourceCleanupError(Snapshot{Actions: []Action{action}}) != nil {
 		return false
 	}
 	matches := 0
