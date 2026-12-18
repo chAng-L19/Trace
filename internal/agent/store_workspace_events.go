@@ -20,7 +20,7 @@ func (r workspaceEventRecord) event() Event {
 }
 
 // Keep only the candidates that can survive the existing display limits.
-// Even a cold projection must still visit every frame for request ownership.
+// Ownership transitions are replayed even when cold indexing skips stream blocks.
 type workspaceEventTail struct {
 	rows []Event
 	next int
@@ -49,7 +49,8 @@ type workspaceEventWindow struct {
 	metadata, live    workspaceEventTail
 	current           string
 	owners, unique    map[string]string
-	pending           map[[2]string]bool
+	pending, active   map[[2]string]bool
+	unknownActive     map[string]int
 	settled, archived map[string]bool
 }
 
@@ -68,7 +69,7 @@ func workspaceEventOwners(snap *Snapshot) *workspaceEventWindow {
 
 func newWorkspaceEventWindow(actions []Action, settled, archived map[string]bool) *workspaceEventWindow {
 	w := &workspaceEventWindow{
-		owners: map[string]string{}, unique: map[string]string{}, pending: map[[2]string]bool{},
+		owners: map[string]string{}, unique: map[string]string{}, pending: map[[2]string]bool{}, active: map[[2]string]bool{}, unknownActive: map[string]int{},
 		settled: settled, archived: archived,
 	}
 	for i := range actions {
@@ -113,8 +114,9 @@ func (w *workspaceEventWindow) add(e Event) {
 		raw, _ = json.Marshal(data)
 	}
 	var identity struct {
-		Request string `json:"request_id"`
-		Call    string `json:"call_id"`
+		Request   string `json:"request_id"`
+		Call      string `json:"call_id"`
+		Ownership string `json:"request_ownership"`
 	}
 	if len(raw) != 0 {
 		// Data can also be scalar or contain non-identity fields.
@@ -127,43 +129,102 @@ func (w *workspaceEventWindow) add(e Event) {
 	if e.Type == "action_started" {
 		if request == "" {
 			request = w.current
+			if request == "" {
+				request = w.unique[call]
+			}
 		}
 		w.owners[call] = request
-	}
-	if request == "" && call != "" {
-		request = w.owners[call]
 		if request == "" {
-			request = w.unique[call]
+			w.unknownActive[call]++
+		} else {
+			w.active[[2]string{request, call}] = true
+		}
+	}
+	// The web workspace projects the tail again. A trimmed start must not
+	// resolve an ambiguity, but a legacy empty request ID can still be inferred.
+	ambiguous := false
+	unknownCandidates := 0
+	candidates := 0
+	if request == "" && call != "" && identity.Ownership != "ambiguous" {
+		unknownCandidates = w.unknownActive[call]
+
+		for key := range w.active {
+			if key[1] == call {
+				request = key[0]
+				candidates++
+			}
+		}
+		if candidates+unknownCandidates > 1 {
+			request = ""
+			ambiguous = true
+		}
+		if candidates == 0 && unknownCandidates == 0 {
+			request = w.owners[call]
+			if request == "" {
+				request = w.unique[call]
+			}
+		}
+	}
+	if e.Type == "tool_result" {
+		if request != "" {
+			delete(w.active, [2]string{request, call})
+			if w.owners[call] == request {
+				delete(w.owners, call)
+			}
+		} else if candidates == 0 && unknownCandidates > 0 {
+			w.unknownActive[call]--
+			if w.unknownActive[call] == 0 {
+				delete(w.unknownActive, call)
+			}
 		}
 	}
 	if request == "" && e.Type == "model_error" {
 		request = w.current
 	}
-	live := false
+	_, declaredCall := w.unique[call]
+	if declaredCall && request == "" && identity.Ownership != "ambiguous" && call != "" && w.unique[call] == "" && w.unknownActive[call] == 0 {
+		callPending := false
+		for key := range w.pending {
+			if key[1] == call {
+				callPending = true
+				break
+			}
+		}
+		if !callPending && (e.Type == "tool_output" || e.Type == "tool_progress" || e.Type == "mcp_progress") {
+			return
+		}
+	}
 	switch e.Type {
 	case "model_stream":
 		if w.settled[request] || w.archived[request] {
 			return
 		}
-		live = true
 	case "tool_output", "tool_progress", "mcp_progress":
-		if request == "" || !w.pending[[2]string{request, call}] {
+		if request != "" && !w.pending[[2]string{request, call}] {
 			return
 		}
-		live = true
 	}
 	// Annotate before trimming so a retained output still identifies its
 	// request after action_started has left the metadata window.
-	if request != "" && request != identity.Request {
+	if (ambiguous || request != identity.Request) && e.Type != "model_request" && e.Type != "action_started" && e.Type != "tool_result" {
 		var data map[string]json.RawMessage
 		if json.Unmarshal(raw, &data) == nil && len(data) > 0 {
-			data["request_id"], _ = json.Marshal(request)
+			if ambiguous {
+				data["request_ownership"] = json.RawMessage(`"ambiguous"`)
+			} else {
+				data["request_id"], _ = json.Marshal(request)
+			}
 			e.Data = data
 		}
 	}
-	if live {
+	w.push(e)
+}
+
+func (w *workspaceEventWindow) push(e Event) {
+	switch e.Type {
+	case "model_stream", "tool_output", "tool_progress", "mcp_progress":
 		w.live.push(e, 500)
-	} else {
+	default:
 		w.metadata.push(e, 200)
 	}
 }

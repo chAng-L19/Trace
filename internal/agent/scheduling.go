@@ -81,14 +81,24 @@ func (r *ToolRegistry) unresolvedExecution(action Action) bool {
 	return action.Status == "started" || action.Status == "uncertain" || action.Status == "result_ready"
 }
 
-// worker.Run returns terminal status only after waiting for the process and
-// finishing its resource domain; cleanup failures are persisted separately.
-func settledExecResourceOwner(actions []Action, action Action, runID string) bool {
-	if action.Adapter != "exec" || action.Name != "exec" || action.Status != "uncertain" ||
-		action.RequestID == "" || action.CallID == "" || action.FinishedAt.IsZero() || action.Result == nil ||
+func terminalExecReceipt(runID string, action *Action, result *ToolResult) bool {
+	if action.Adapter != "exec" || action.Name != "exec" || result == nil ||
+		action.RequestID == "" || action.CallID == "" ||
 		action.ResourceRoot == "" || action.ResourceRootIdentity == "" || action.ResourceOwner == "" ||
 		action.ResourceOwner != worker.ResourceOwner(runID, action.RequestID, action.CallID) ||
-		action.Result.WorkerResourceOwner != action.ResourceOwner || action.Result.WorkerPID <= 0 ||
+		result.WorkerResourceOwner != action.ResourceOwner || result.WorkerPID <= 0 {
+		return false
+	}
+	switch result.WorkerStatus {
+	case worker.StatusCompleted, worker.StatusFailed, worker.StatusCancelled, worker.StatusTimedOut, worker.StatusUncertain:
+		return true
+	default:
+		return false
+	}
+}
+
+func settledExecResourceOwner(actions []Action, action Action, runID string) bool {
+	if action.Status != "uncertain" || action.FinishedAt.IsZero() || !terminalExecReceipt(runID, &action, action.Result) ||
 		action.ExecutorOwnershipError != "" || action.ResourceCleanupStatus != "completed" ||
 		toolResourceCleanupError(Snapshot{Actions: []Action{action}}) != nil {
 		return false
@@ -99,15 +109,7 @@ func settledExecResourceOwner(actions []Action, action Action, runID string) boo
 			matches++
 		}
 	}
-	if matches != 1 {
-		return false
-	}
-	switch action.Result.WorkerStatus {
-	case worker.StatusCompleted, worker.StatusFailed, worker.StatusCancelled, worker.StatusTimedOut, worker.StatusUncertain:
-		return true
-	default:
-		return false
-	}
+	return matches == 1
 }
 
 func (a *Agent) taskResourcesLocked(s *Snapshot, candidate PlanTask) error {

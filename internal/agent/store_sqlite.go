@@ -97,6 +97,10 @@ func (s *Store) sqliteObserve(id string) (Observation, error) {
 }
 
 func sqliteReadState(tx *sql.Tx, id string) (Snapshot, error) {
+	return sqliteReadStateRequests(tx, id, nil)
+}
+
+func sqliteReadStateRequests(tx *sql.Tx, id string, requestValue func(*ModelRequest) any) (Snapshot, error) {
 	var snap Snapshot
 	var run, result []byte
 	err := tx.QueryRow("SELECT run,result_override FROM run_headers WHERE id=?", id).Scan(&run, &result)
@@ -133,7 +137,7 @@ func sqliteReadState(tx *sql.Tx, id string) (Snapshot, error) {
 				}
 			}
 		} else {
-			err = decodeSnapshot(reader, &snap)
+			err = decodeSnapshotRequests(reader, &snap, requestValue)
 		}
 		break
 	}
@@ -178,6 +182,10 @@ func sqliteReadEvents(tx *sql.Tx, id string, after int) ([]json.RawMessage, erro
 }
 
 func (s *Store) sqliteSnapshot(id string, events bool) (Snapshot, error) {
+	return s.sqliteSnapshotRequests(id, events, nil)
+}
+
+func (s *Store) sqliteSnapshotRequests(id string, events bool, requestValue func(*ModelRequest) any) (Snapshot, error) {
 	db, err := s.sqliteDB()
 	if err != nil {
 		return Snapshot{}, err
@@ -188,7 +196,7 @@ func (s *Store) sqliteSnapshot(id string, events bool) (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	defer tx.Rollback()
-	snap, err := sqliteReadState(tx, id)
+	snap, err := sqliteReadStateRequests(tx, id, requestValue)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -219,7 +227,12 @@ func (s *Store) sqliteSnapshot(id string, events bool) (Snapshot, error) {
 		}
 	}
 	snap.artifactRoot = s.root
-	if err = s.hydrateRequestMessages(&snap); err != nil {
+	if requestValue == nil {
+		err = s.hydrateRequestMessages(&snap)
+	} else {
+		err = s.verifySourceRequestMessages(&snap)
+	}
+	if err != nil {
 		return Snapshot{}, err
 	}
 	return snap, tx.Commit()
@@ -558,15 +571,21 @@ func (s *Store) sqliteWorkspace(id string, includeEvents bool) (Snapshot, error)
 		return Snapshot{}, os.ErrNotExist
 	}
 	if len(snap.Evidence)+len(snap.EvidenceChains)+len(snap.EvidenceChainRefs)+len(snap.Assets)+len(snap.Workers)+len(snap.Plan.Tasks)+len(snap.Requirements)+len(snap.Checks)+len(snap.Findings) > 0 {
+		if s.beforeRecordedRead != nil {
+			s.beforeRecordedRead(id)
+		}
 		tx.Rollback()
-		return s.Load(id)
+		return s.loadWorkspace(id)
 	}
 	previous := snap.Result
 	refreshFrontier(&snap.Plan)
 	refreshResult(&snap)
 	if !reflect.DeepEqual(previous, snap.Result) {
+		if s.beforeRecordedRead != nil {
+			s.beforeRecordedRead(id)
+		}
 		tx.Rollback()
-		return s.Load(id)
+		return s.loadWorkspace(id)
 	}
 	if includeEvents {
 		raw, e := sqliteReadEvents(tx, id, -1)

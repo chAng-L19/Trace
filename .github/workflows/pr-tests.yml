@@ -1,0 +1,43 @@
+name: PR tests
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-tests-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      # /proc/PID/environ is restricted for same-UID processes on hosted runners.
+      # Keep the broad suite unprivileged, then run the ownership/recovery test
+      # as root so it still verifies exact process ownership and non-replay.
+      - name: Go tests
+        run: go test -skip '^TestExecRecoveryProcessGroupCrashNoReplay$' ./...
+      - name: Process-group recovery test (root /proc visibility)
+        run: sudo go test ./internal/agent -run '^TestExecRecoveryProcessGroupCrashNoReplay$' -count=1
+      - name: Go vet
+        run: go vet ./...
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Node tests
+        run: node --test internal/web/*_test.mjs

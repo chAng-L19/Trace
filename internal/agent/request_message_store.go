@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -21,23 +22,34 @@ func (s *Store) externalizeRequestMessages(snap Snapshot) (Snapshot, error) {
 		return snap, nil
 	}
 	snap.Requests = append([]ModelRequest(nil), snap.Requests...)
-	parentsSynced := false
+	// A message ID can have different projections. It selects a candidate,
+	// never a digest. The first use in every save still checks the CAS file.
+	type savedMessage struct {
+		message *Message
+		hash    string
+	}
+	saved := make(map[string]savedMessage)
 	for i := range snap.Requests {
 		request := &snap.Requests[i]
 		if request.Messages == nil {
 			continue
 		}
 		refs := make([]string, len(request.Messages))
-		for j, message := range request.Messages {
+		for j := range request.Messages {
+			message := &request.Messages[j]
+			if prior, ok := saved[message.ID]; ok && reflect.DeepEqual(prior.message, message) {
+				refs[j] = prior.hash
+				continue
+			}
 			raw, err := json.Marshal(message)
 			if err != nil {
 				return Snapshot{}, fmt.Errorf("encode request %s message %d: %w", request.ID, j, err)
 			}
-			refs[j], err = s.writeRequestMessage(snap.Run.ID, raw, !parentsSynced)
+			refs[j], err = s.writeRequestMessage(snap.Run.ID, raw, len(saved) == 0)
 			if err != nil {
 				return Snapshot{}, fmt.Errorf("store request %s message %d: %w", request.ID, j, err)
 			}
-			parentsSynced = true
+			saved[message.ID] = savedMessage{message, refs[j]}
 		}
 		request.MessageRefs = refs
 		request.Messages = nil
@@ -72,7 +84,10 @@ func (s *Store) hydrateRequestMessages(snap *Snapshot) error {
 			if err = json.Unmarshal(raw, &messages[j]); err != nil {
 				return fmt.Errorf("decode request %s message %d: %w", request.ID, j, err)
 			}
-			decoded[hash] = &messages[j]
+			message := &messages[j]
+			clear(message.ToolCalls[len(message.ToolCalls):cap(message.ToolCalls)])
+			clear(message.Attachments[len(message.Attachments):cap(message.Attachments)])
+			decoded[hash] = message
 		}
 		request.Messages = messages
 		request.MessageRefs = nil

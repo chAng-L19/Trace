@@ -105,11 +105,12 @@ func TestWorkspaceDoesNotConfuseSummaryReviewOrReusedCallIDs(t *testing.T) {
 		Events: []agent.Event{
 			{Sequence: 1, Type: "action_started", Data: map[string]string{"request_id": "old", "call_id": call.ID}},
 			{Sequence: 2, Type: "tool_output", Data: map[string]string{"call_id": call.ID, "text": "OLD_OUTPUT"}},
-			{Sequence: 3, Type: "action_started", Data: map[string]string{"request_id": "new", "call_id": call.ID}},
-			{Sequence: 4, Type: "tool_output", Data: map[string]string{"call_id": call.ID, "text": "NEW_OUTPUT"}},
+			{Sequence: 3, Type: "tool_result", Data: map[string]string{"call_id": call.ID, "source": "executed"}},
+			{Sequence: 4, Type: "action_started", Data: map[string]string{"request_id": "new", "call_id": call.ID}},
+			{Sequence: 5, Type: "tool_output", Data: map[string]string{"call_id": call.ID, "text": "NEW_OUTPUT"}},
 		},
 	}
-	for i := 5; i < 210; i++ {
+	for i := 6; i < 211; i++ {
 		snap.Events = append(snap.Events, agent.Event{Sequence: i, Type: "worker_message"})
 	}
 	raw, err := json.Marshal(workspaceSnapshot(snap))

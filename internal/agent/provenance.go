@@ -2,10 +2,13 @@ package agent
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
 	"time"
+	"unsafe"
 )
 
 // Only ordinary Store loads commit revocations. Report reads apply exactly the
@@ -22,6 +25,8 @@ func (store *Store) loadVerifiedLocked(id string, visiting map[string]bool) (Sna
 }
 
 func (store *Store) verifySourceLocked(id string, visiting map[string]bool, mode sourceReadMode) (Snapshot, error) {
+	started := time.Now()
+	defer store.diagnostics.record(storeSourceVerify, started, 0)
 	if visiting[id] {
 		return Snapshot{}, fmt.Errorf("cyclic evidence provenance")
 	}
@@ -72,6 +77,8 @@ func (store *Store) refreshDerivedLocked(s *Snapshot, visiting map[string]bool) 
 }
 
 func (store *Store) verifyDerivedLocked(s *Snapshot, visiting map[string]bool, mode sourceReadMode) bool {
+	prepared := s.sourcePrefetch
+	s.sourcePrefetch = nil
 	s.delegatedAcceptance = nil
 	previousFrontier := s.Plan.Frontier
 	previousWork := valueHash(s.Plan.WorkProgress)
@@ -82,6 +89,12 @@ func (store *Store) verifyDerivedLocked(s *Snapshot, visiting map[string]bool, m
 	changed := false
 	sources := map[string]*Snapshot{s.Run.ID: s}
 	lastChild := ""
+	retainedBytes := int64(0)
+	type retainedSource struct {
+		id     string
+		weight int64
+	}
+	var retained []retainedSource
 	sourceFor := func(runID string) *Snapshot {
 		if runID == "" {
 			return s
@@ -94,18 +107,30 @@ func (store *Store) verifyDerivedLocked(s *Snapshot, visiting map[string]bool, m
 			if w.RunID != runID {
 				continue
 			}
-			// Keep only the current child's complete verified source. Holding
-			// every child's request archive until the parent check finishes
-			// multiplies large-history memory. A later reference revalidates
-			// through the same Store lock; the root and failed lookups stay put.
 			if lastChild != "" {
 				delete(sources, lastChild)
 				lastChild = ""
 			}
-			source, err := store.verifySourceLocked(runID, visiting, mode)
+			source, err := store.verifyPreparedProvenanceSourceLocked(runID, visiting, mode, prepared)
 			if err == nil && source.Run.ParentRunID == s.Run.ID && source.Run.ParentTaskID == w.TaskID {
+				// Repeated passes visit children in similar order. Evict only the
+				// tail needed to fit the next child, keeping the prefix reusable.
+				weight := store.provenanceSourceBytes(&source)
+				for len(retained) > 0 && retainedBytes+weight > largeSnapshotBytes {
+					last := retained[len(retained)-1]
+					retained = retained[:len(retained)-1]
+					delete(sources, last.id)
+					retainedBytes -= last.weight
+				}
+				prepared.releaseUntil(largeSnapshotBytes - retainedBytes - weight)
+				if weight <= largeSnapshotBytes {
+					retained = append(retained, retainedSource{runID, weight})
+					retainedBytes += weight
+				} else {
+					// Oversized sources still occupy the one-child window alone.
+					lastChild = runID
+				}
 				sources[runID] = &source
-				lastChild = runID
 			}
 			break
 		}
@@ -255,4 +280,71 @@ func (store *Store) verifyDerivedLocked(s *Snapshot, visiting map[string]bool, m
 		Checks   []VerificationCheck
 		Findings []Finding
 	}{s.Checks, s.Findings})
+}
+
+// Bound encoded source payload plus hydrated message storage, conservatively
+// counting shared strings on every occurrence. No cache survives this fence.
+func snapshotNeedsReviewInputs(source *Snapshot) bool {
+	for _, request := range source.Requests {
+		if request.Purpose == "evidence_review" {
+			return true
+		}
+	}
+	for _, check := range source.Checks {
+		if check.Review != nil {
+			return true
+		}
+	}
+	for _, finding := range source.Findings {
+		if finding.Review != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (store *Store) provenanceSourceBytes(source *Snapshot) int64 {
+	if store.sqlite {
+		return largeSnapshotBytes + 1
+	}
+	info, err := os.Stat(filepath.Join(store.root, source.Run.ID+".json"))
+	if err != nil {
+		return largeSnapshotBytes + 1
+	}
+	return provenanceSnapshotBytes(source, info.Size())
+}
+
+func provenanceSnapshotBytes(source *Snapshot, encodedBytes int64) int64 {
+	bytes := encodedBytes
+	bytes += int64(cap(source.Requests)) * int64(unsafe.Sizeof(ModelRequest{}))
+	for _, request := range source.Requests {
+		// Source projections retain neither schema/manifest trees nor request
+		// message bodies. Charge their actual retained payload, plus the typed
+		// request/reference backing storage, instead of the omitted disk bytes.
+		bytes += int64(cap(request.MessageRefs)) * int64(unsafe.Sizeof(""))
+		if request.provenanceSkippedBytes > 0 {
+			bytes -= request.provenanceSkippedBytes
+		}
+	}
+	for _, request := range source.Requests {
+		bytes += int64(cap(request.Messages)) * int64(unsafe.Sizeof(Message{}))
+		for _, message := range request.Messages {
+			bytes += int64(len(message.ID) + len(message.ParentID) + len(message.RequestID) + len(message.Role) + len(message.Content) + len(message.Thinking) + len(message.ToolCallID))
+			bytes += int64(cap(message.ToolCalls)) * int64(unsafe.Sizeof(ToolCall{}))
+			for _, call := range message.ToolCalls {
+				bytes += int64(len(call.ID) + len(call.Name) + len(call.Arguments))
+			}
+			bytes += int64(cap(message.Attachments)) * int64(unsafe.Sizeof(InputAttachment{}))
+			for _, attachment := range message.Attachments {
+				bytes += int64(len(attachment.ID) + len(attachment.Name) + len(attachment.Hash) + len(attachment.MIMEType) + len(attachment.Source) + len(attachment.SourceRunID) + len(attachment.SourceMessageID) + len(attachment.Delivery) + len(attachment.Path) + len(attachment.dataURL))
+			}
+			if bytes > largeSnapshotBytes {
+				return bytes
+			}
+		}
+		if bytes > largeSnapshotBytes {
+			return bytes
+		}
+	}
+	return bytes
 }

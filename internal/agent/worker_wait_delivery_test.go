@@ -28,6 +28,40 @@ func workerWaitFixture(t *testing.T, backend string, count int) (*Agent, *Store,
 	return a, store, id, workers
 }
 
+func TestWorkerWaitContinuesSelectedFrontierAfterSlotRelease(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store, id, workers := workerWaitFixture(t, backend, 1)
+			if _, err := a.UpdatePlan(id, []PlanTask{{ID: "next", Goal: "review appendix"}}, "append"); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.setContinuedDispatch(context.Background(), id, "next", true); err != nil {
+				t.Fatal(err)
+			}
+			if err := settlementOperation(t, a, store, id, workers[0], func(child *Snapshot) {
+				child.Run.Status = StatusCompleted
+			}); err != nil {
+				t.Fatal(err)
+			}
+			_, err := a.waitWorkerEvents(context.Background(), id, 15, nil, nil, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			parent, err := store.Load(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			task, err := planTask(&parent, "next")
+			if err != nil || !task.Started || task.ChildRunID == "" {
+				t.Fatalf("saved continuous selection did not use the released slot: %+v %v", task, err)
+			}
+			if _, err := waitAllTestWorkers(a, context.Background(), id, 5); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestWorkerWaitIgnoresOrdinaryActivity(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		for _, mode := range []string{"tool", "natural"} {

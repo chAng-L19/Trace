@@ -11,8 +11,6 @@ import (
 	"strings"
 )
 
-const workerWaitMaxSeconds int64 = 15
-
 func builtinDefinitions() []ToolDefinition {
 	var out []ToolDefinition
 	add := func(name, description string, properties map[string]any, required ...string) {
@@ -52,7 +50,7 @@ func builtinDefinitions() []ToolDefinition {
 	add("worker_history", "Read an explicit bounded page of this Run worker messages, workers or tasks. open_help=true pages unresolved help in current snapshot order. parent=true reads the registered parent shared ledger; omitted current-view records are not resolved or deleted.", map[string]any{"kind": map[string]any{"type": "string", "enum": []string{"messages", "workers", "tasks"}}, "offset": integer(), "limit": integer(), "open_help": map[string]string{"type": "boolean"}, "parent": map[string]string{"type": "boolean"}}, "kind")
 	add("worker_yield", "Yield the current child visit with a concrete next action, including an explicit handoff after a checked result. Prefer checkpoint as JSON WorkerHandoff: subject, instance, progress, findings[], negative_results[], next_action, evidence_ids[]; non-JSON text is retained as next_action for compatibility. Evidence IDs identify source records; missing or changed sources remain diagnostics. Checkpoint is handoff context, never new evidence or task completion. Releases the slot after cleanup; parent may resume the same worker/run later.", map[string]any{"reason": str(), "checkpoint": str()}, "reason", "checkpoint")
 	add("worker_resume", "Continue an existing failed or paused child with the same worker/run identity and prior history, after cleanup. Never creates a new attempt or replays completed actions; unresolved tool effects still require explicit resolution. Cancelled/completed children stay terminal.", map[string]any{"worker_id": str()}, "worker_id")
-	add("worker_wait", "Wait up to 15 seconds per call; return early on any worker outcome or new durable input. Other workers keep running. Recheck saved observations and choose useful next work between waits.", map[string]any{"seconds": map[string]any{"type": "integer", "maximum": workerWaitMaxSeconds}})
+	add("worker_wait", "Wait for worker outcomes, saved milestones or new input instead of polling. Defaults to 300 seconds; a positive seconds value overrides this wait only. Returns immediately if idle. Already selected continuous work may start when a slot opens.", map[string]any{"seconds": map[string]any{"type": "integer", "maximum": maxBudgetSeconds}})
 	add("worker_message", "Send a durable message to a child, parent, or sibling, delivered between tool batches. Optional kind: help (attempts, blocker and needed decision), report, reply, resolved. reply/resolved require reply_to naming the original help ID between the same participants. Delivery, reply and resolution are separate; resolved does not complete a task or resume a paused worker. Reuse operation_id for retries of the same logical send; a changed payload requires a new ID.", map[string]any{"operation_id": str(), "to": str(), "content": str(), "kind": map[string]any{"type": "string", "enum": []string{"help", "report", "reply", "resolved"}}, "reply_to": str()}, "to", "content")
 	add("worker_cancel", "Cancel the observed child visit. Pass expected_visit from worker_status; a stale visit is rejected. Cleanup and unknown outcomes remain recorded.", map[string]any{"worker_id": str(), "expected_visit": map[string]any{"type": "integer", "minimum": 0}}, "worker_id", "expected_visit")
 	add("worker_recover", "Reconcile durable cleanup receipts without replaying work; expired visits without cleanup proof remain uncertain and occupy capacity.", map[string]any{})
@@ -364,11 +362,8 @@ func (a *Agent) builtin(ctx context.Context, id string, call ToolCall) (any, err
 		if err := decodeBuiltin(call.Arguments, &r); err != nil {
 			return nil, err
 		}
-		if r.Seconds <= 0 || int64(r.Seconds) > workerWaitMaxSeconds {
-			r.Seconds = int(workerWaitMaxSeconds)
-		}
 		var reason string
-		s, err := a.waitWorkers(ctx, id, r.Seconds, &reason)
+		s, err := a.waitWorkerEvents(ctx, id, r.Seconds, &reason, nil, true)
 		if err != nil {
 			return nil, err
 		}

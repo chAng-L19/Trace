@@ -282,7 +282,6 @@ func TestDispatchFrontierAllowsIndependentWorkAfterExecCleanup(t *testing.T) {
 					action.Result.Error = "context deadline exceeded"
 				}
 				if fixture.reconciledCleanup {
-					action.ResourceCleanupStatus = "completed"
 					action.Result.WorkerCleanupError = "initial process cleanup failed"
 				}
 				if _, err := store.Update(id, func(s *Snapshot) error {
@@ -322,7 +321,10 @@ func TestDispatchFrontierRetainsUnknownExecAndExternalHolds(t *testing.T) {
 			{name: "missing root identity", mutate: func(action *Action) { action.ResourceRootIdentity = "" }},
 			{name: "cleanup status missing", mutate: func(action *Action) { action.ResourceCleanupStatus = "" }},
 			{name: "cleanup pending", mutate: func(action *Action) { action.ResourceCleanupStatus = "uncertain" }},
-			{name: "cleanup failed", mutate: func(action *Action) { action.Result.WorkerCleanupError = "fixture process remains" }},
+			{name: "cleanup failed", mutate: func(action *Action) {
+				action.ResourceCleanupStatus = ""
+				action.Result.WorkerCleanupError = "fixture process remains"
+			}},
 			{name: "cleanup error", mutate: func(action *Action) { action.ResourceCleanupError = "fixture cleanup is unknown" }},
 			{name: "executor owner changed", mutate: func(action *Action) { action.ExecutorOwnershipError = "fixture executor changed" }},
 			{name: "process never started", mutate: func(action *Action) {

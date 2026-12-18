@@ -98,7 +98,8 @@ type SystemPrefixPin struct {
 }
 
 type ModelRequest struct {
-	SystemPrefix *SystemPrefixPin `json:"system_prefix,omitempty"`
+	provenanceSkippedBytes int64            // Process-local omitted payload size; never serialized.
+	SystemPrefix           *SystemPrefixPin `json:"system_prefix,omitempty"`
 	// Process-local preparation clocks; copied into the response diagnostic only.
 	prepareMillis   *int64
 	archiveMillis   *int64

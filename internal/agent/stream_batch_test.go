@@ -446,3 +446,108 @@ func TestPreviewFinalIncompleteUTF8AndBinaryWatermark(t *testing.T) {
 		})
 	}
 }
+
+func TestModelStreamBatchTinyFramesCoalesceDuringBlockedCommit(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticks := make(chan time.Time, 1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	var actual strings.Builder
+	writes := 0
+	emit, drain := modelStreamBatchTicks(ctx, cancel, func(batch []StreamDelta) error {
+		writes++
+		if writes == 1 {
+			close(entered)
+			<-release
+		}
+		for _, delta := range batch {
+			actual.WriteString(delta.Text)
+		}
+		return nil
+	}, ticks, func() {})
+	first := strings.Repeat("a", 64<<10)
+	if err := emit(StreamDelta{Kind: "text", Text: first}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	emitted := make(chan error, 1)
+	go func() {
+		for i := 0; i < 4096; i++ {
+			if err := emit(StreamDelta{Kind: "text", Text: "中"}); err != nil {
+				emitted <- err
+				return
+			}
+		}
+		emitted <- nil
+	}()
+	select {
+	case err := <-emitted:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		cancel()
+		close(release)
+		if err := drain(); err != nil {
+			t.Fatal(err)
+		}
+		t.Fatal("tiny frame count blocked provider despite available payload budget")
+	}
+	cancel()
+	close(release)
+	if err := drain(); err != nil {
+		t.Fatal(err)
+	}
+	if actual.String() != first+strings.Repeat("中", 4096) {
+		t.Fatal("accepted coalesced fragments changed")
+	}
+	if writes != 2 {
+		t.Fatalf("expected two commits, got %d", writes)
+	}
+}
+
+func TestModelStreamBatchDistinctFramesRemainBounded(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ticks := make(chan time.Time, 1)
+	entered, release := make(chan struct{}), make(chan struct{})
+	calls := 0
+	emit, drain := modelStreamBatchTicks(ctx, cancel, func([]StreamDelta) error {
+		calls++
+		if calls == 1 {
+			close(entered)
+			<-release
+		}
+		return nil
+	}, ticks, func() {})
+	if err := emit(StreamDelta{Kind: "text", Text: strings.Repeat("x", 64<<10)}); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+	for i := 0; i < 64; i++ {
+		if err := emit(StreamDelta{Kind: "tool_call", Index: i, Arguments: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocked := make(chan error, 1)
+	go func() { blocked <- emit(StreamDelta{Kind: "tool_call", Index: 64, Arguments: "not accepted"}) }()
+	select {
+	case err := <-blocked:
+		cancel()
+		close(release)
+		if drainErr := drain(); drainErr != nil {
+			t.Fatal(drainErr)
+		}
+		t.Fatalf("65th distinct group bypassed the backlog bound: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	if err := <-blocked; !errors.Is(err, context.Canceled) {
+		t.Fatalf("bounded queue ignored cancellation: %v", err)
+	}
+
+	close(release)
+	if err := drain(); err != nil {
+		t.Fatal(err)
+	}
+}

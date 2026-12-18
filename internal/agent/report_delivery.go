@@ -506,7 +506,10 @@ func reportDeliveryRemaining(documents []reportDeliveryDocument) map[string]int 
 			remaining[key+"\x00language:"+language] = 1
 		}
 		if len(d.MissingAttachments) > 0 {
-			remaining[key+"\x00attachments"] = len(d.MissingAttachments)
+			// The manifest deduplicates URLs across languages, but each reply repairs one language.
+			zh := reportMissingImages(ReportText{ZhCN: d.Existing.ZhCN}, d.Source.Attachments)
+			en := reportMissingImages(ReportText{En: d.Existing.En}, d.Source.Attachments)
+			remaining[key+"\x00attachments"] = len(zh) + len(en)
 		}
 	}
 	return remaining

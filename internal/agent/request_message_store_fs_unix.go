@@ -111,7 +111,19 @@ func readRequestMessageAt(directoryFD int, name string) ([]byte, error) {
 	if info.Mode&unix.S_IFMT != unix.S_IFREG {
 		return nil, fmt.Errorf("request history entry is not a regular file: %s", name)
 	}
-	return io.ReadAll(file)
+	// The opened regular file already supplies its exact committed size. Avoid
+	// ReadAll repeatedly growing and copying large request-message payloads.
+	raw := make([]byte, info.Size+1)
+	n, err := io.ReadFull(file, raw)
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return raw[:n], nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	// External changes remain visible to the caller's content-hash check.
+	tail, err := io.ReadAll(file)
+	return append(raw[:n], tail...), err
 }
 
 func pruneRequestMessageFiles(rootPath, runID string, used map[string]bool) error {

@@ -52,6 +52,8 @@ const patchHTML=patch=>patch.full??patch.tail+patch.groups.flatMap(group=>group.
   }
   const preview=streamPreview(snap);
   assert.equal(snap.events,events,'tail pruning keeps stable array ownership');
+  assert.ok(preview.frameOwners.size<=snap.events.length,'ownership decisions stay within retained frames');
+  for(const sequence of preview.frameOwners.keys())assert.ok(snap.events.some(event=>event.sequence===sequence),'trimmed frames release ownership decisions');
   assert.equal(preview.text,text);assert.equal(preview.thinking,thinking);
   assert.equal(pendingModelCalls(snap,'current')[0].arguments,argumentsText);
   assert.equal(streamedAction(snap,snap.actions[0]).result.stdout,stdout,'legacy output ownership survives pruning');
@@ -95,6 +97,7 @@ const patchHTML=patch=>patch.full??patch.tail+patch.groups.flatMap(group=>group.
   let sequence=0;const append=(type,data)=>projectEvent(snap,{sequence:++sequence,type,data});
   append('model_request',{request_id:'old'});append('action_started',{request_id:'old',call_id:'same'});
   const stale={...snap,run:{...snap.run},requests:[{id:'old'}],actions:snap.actions.map(action=>({...action})),events:[...snap.events]};
+  append('tool_result',{call_id:'same'});
   append('model_request',{request_id:'new'});
   append('model_stream',{request_id:'new',delta:{kind:'tool_call',index:0,id:'same',name:'exec',arguments:'{NEW}'}});
   append('action_started',{request_id:'new',call_id:'same'});
@@ -130,16 +133,131 @@ const patchHTML=patch=>patch.full??patch.tail+patch.groups.flatMap(group=>group.
   snap.actions=[{call_id:'same',request_id:'old',name:'exec',arguments:'{}',status:'completed',result:{stdout:'OLD_SETTLED'}},{call_id:'same',request_id:'current',name:'exec',arguments:'{}',status:'started'}];
   const events=[
     ['model_request',{request_id:'old'}],['action_started',{request_id:'old',call_id:'same'}],['tool_output',{call_id:'same',content:'OLD_OUTPUT'}],
+    ['tool_result',{request_id:'old',call_id:'same'}],
     ['model_request',{request_id:'current'}],['action_started',{request_id:'current',call_id:'same'}],['tool_output',{call_id:'same',content:'NEW_OUTPUT'}],
   ];
   events.forEach(([type,data],i)=>projectEvent(snap,{sequence:i+1,type,data}));
   conversation(snap);
-  projectEvent(snap,{sequence:7,type:'tool_progress',data:{call_id:'same',message:'CURRENT_PROGRESS'}});
+  projectEvent(snap,{sequence:events.length+1,type:'tool_progress',data:{call_id:'same',message:'CURRENT_PROGRESS'}});
   const patch=conversationPreview(snap),html=patchHTML(patch);
   assert.equal(patch.groups.length,1);assert.equal(patch.groups[0].calls.length,1);
   assert.equal(patch.groups[0].calls[0].id,'chat-item-call-current:same');
   assert.match(html,/NEW_OUTPUT/);assert.match(html,/CURRENT_PROGRESS/);assert.doesNotMatch(html,/OLD_OUTPUT|OLD_SETTLED/);
   assert.equal(streamPreview(snap).targets.size,1,'settled tool output is not retained in preview cache');
+}
+
+// Raw SSE reaches projectEvent without request_ownership. Only a result event
+// ends a candidate, even if the snapshot already contains its action result.
+for(const archived of [false,true]){
+  let snap=base(),sequence=0;snap.messages_page={};
+  const old={request_id:'old',call_id:'same'},current={request_id:'current',call_id:'same'};
+  snap.actions=[archived?{...old,result:{stdout:'ARCHIVED'}}:old,current];
+  const append=(type,data)=>projectEvent(snap,{sequence:++sequence,type,data});
+  append('action_started',old);streamPreview(snap);
+  append('action_started',current);
+  append('tool_output',{call_id:'same',content:'UNBOUND'});
+  assert.equal(streamedAction(snap,current).result,undefined);
+  while(sequence<701)append('note',{});
+  assert.ok(!snap.events.some(event=>event.type==='action_started'));
+  snap=mergePreview({...snap,run:{...snap.run},events:snap.events.slice(-500)},snap);
+  append('tool_result',{call_id:'same'});
+  append('tool_progress',{call_id:'same',message:'UNBOUND'});
+  append('mcp_progress',{call_id:'same',message:'UNBOUND'});
+  append('tool_output',{call_id:'same',content:'STILL_UNBOUND'});
+  assert.equal(snap.events.at(-1).data.content,'STILL_UNBOUND');
+  for(const action of snap.actions.filter(action=>!action.result)){
+    const preview=streamedAction(snap,action);
+    assert.equal(preview.result,undefined);assert.equal(preview.progress,undefined);
+  }
+  const [done,remaining]=archived?[old,current]:[current,old];
+  append('tool_result',done);
+  append('tool_output',{call_id:'same',content:'UNIQUE'});
+  assert.equal(streamedAction(snap,remaining).result.stdout,'UNIQUE');
+  assert.deepEqual(streamedAction(snap,archived?snap.actions[0]:done).result,archived?{stdout:'ARCHIVED'}:undefined);
+}
+
+// Two starts without request IDs are distinct. A reply consumes one, while a
+// reply during a known/unknown overlap consumes neither. Replay must not add
+// the retained anonymous start a second time or drop the trimmed one.
+for(const trim of [false,true]){
+  let snap=base(),sequence=0;snap.messages_page={};
+  const anonymous={call_id:'shared'},known={request_id:'known',call_id:'shared'};
+  snap.actions=[{...anonymous,result:{}},{...anonymous,result:{}},known];
+  const append=(type,data)=>projectEvent(snap,{sequence:++sequence,type,data});
+  append('action_started',anonymous);
+  if(trim)while(sequence<699)append('note',{});
+  append('action_started',anonymous);append('tool_result',anonymous);
+  streamPreview(snap);
+  snap=mergePreview({...snap,run:{...snap.run},events:structuredClone(snap.events)},snap);
+  append('action_started',known);append('tool_result',anonymous);
+  append('tool_output',{...anonymous,content:'MIXED'});
+  assert.equal(streamedAction(snap,known).result,undefined);
+  append('tool_result',known);append('tool_result',anonymous);
+  const next={request_id:'next',call_id:'shared'};
+  snap.actions=[...snap.actions.map(action=>({...action,result:{}})),next];
+  append('model_request',{request_id:'next'});append('action_started',next);append('tool_output',{...anonymous,content:'UNIQUE'});
+  assert.equal(streamedAction(snap,next).result.stdout,'UNIQUE');
+}
+
+// A blank request field is not a wildcard for known frames or an identity for
+// the last unknown owner of a reused call. The original event stays visible.
+{
+  const snap=base(),blank={request_id:'',call_id:'shared'},known={request_id:'known',call_id:'shared'};
+  snap.actions=[blank,known];
+  const append=(type,data)=>projectEvent(snap,{sequence:snap.run.event_seq+1,type,data});
+  append('action_started',blank);append('action_started',known);
+  append('tool_output',{...known,content:'KNOWN'});
+  assert.equal(streamedAction(snap,known).result.stdout,'KNOWN');
+  assert.equal(streamedAction(snap,blank).result,undefined);
+  append('tool_result',known);snap.actions=[blank,{...known,result:{}}];
+  append('tool_output',{call_id:'shared',content:'UNKNOWN'});
+  append('mcp_progress',{call_id:'shared',message:'UNKNOWN'});
+  assert.equal(streamedAction(snap,blank).result,undefined);
+  assert.equal(streamedAction(snap,blank).progress,undefined);
+  assert.deepEqual(snap.events.at(-2).data,{call_id:'shared',content:'UNKNOWN'});
+  append('tool_result',blank);
+  const next={request_id:'next',call_id:'shared'};
+  snap.actions=[{...blank,result:{}},snap.actions[1],next];
+  append('model_request',{request_id:'next'});append('action_started',next);append('tool_output',{call_id:'shared',content:'NEXT'});
+  assert.equal(streamedAction(snap,next).result.stdout,'NEXT');
+}
+
+// A late target replays a shorter raw SSE tail. The missing start still
+// matters for both historical and fresh frames across a model request change.
+{
+  let snap=base(),sequence=0;snap.messages_page={};
+  const old={request_id:'old',call_id:'same'},late={request_id:'late',call_id:'same'};
+  snap.actions=[old];
+  const append=(type,data)=>projectEvent(snap,{sequence:++sequence,type,data});
+  append('action_started',old);
+  while(sequence<699)append('note',{});
+  append('action_started',late);append('tool_output',{call_id:'same',content:'AMBIGUOUS'});
+  assert.equal(snap.events.find(event=>event.type==='action_started').sequence,700);
+  snap=mergePreview({...snap,run:{...snap.run},actions:[old,late],events:structuredClone(snap.events)},snap);
+  assert.equal(streamedAction(snap,late).result,undefined);
+  append('model_request',{request_id:'next'});append('tool_output',{call_id:'same',content:'STILL_AMBIGUOUS'});
+  assert.equal(streamedAction(snap,late).result,undefined);
+  append('tool_result',old);append('tool_output',{call_id:'same',content:'UNIQUE'});
+  assert.equal(streamedAction(snap,late).result.stdout,'UNIQUE');
+}
+
+// Trimming one of two starts must not bind ambiguous frames to the surviving call.
+{
+  const snap=base();snap.messages_page={};
+  snap.actions=['old','current',''].map(request_id=>({request_id,call_id:'same',status:'started'}));
+  projectEvent(snap,{sequence:1,type:'action_started',data:snap.actions[0]});
+  for(let sequence=2;sequence<700;sequence++)projectEvent(snap,{sequence,type:'note'});
+  projectEvent(snap,{sequence:700,type:'action_started',data:snap.actions[1]});
+  const frames=['tool_output','tool_progress','mcp_progress'].map((type,i)=>({sequence:701+i,type,data:{call_id:'same',request_ownership:'ambiguous',content:'UNBOUND',message:'UNBOUND'}}));
+  for(const frame of frames)projectEvent(snap,frame);
+  assert.equal(snap.events.find(event=>event.type==='action_started').sequence,700);
+  assert.deepEqual(snap.events.slice(-3),frames);
+  for(const view of [snap,{...snap,events:[...snap.events]}]){
+    for(const action of view.actions){
+      const preview=streamedAction(view,action);
+      assert.equal(preview.result,undefined);assert.equal(preview.progress,undefined);
+    }
+  }
 }
 
 // Tool arguments/output can lead the semantic action ledger by one refresh.
@@ -267,3 +385,80 @@ function parse(html){
   state.page='history';context.patchConversationPreview=()=>false;vm.runInContext('paintSoon()',context);timers[3].fn();assert.equal(fallback.length,1,'a missing mounted range is reconciled once');
 }
 console.log('Stream preview: incremental folding, bounded snapshot cache, request-scoped tools, final flush, historical isolation, disclosure/draft/scroll preservation passed.');
+
+// Pending streamed calls retain candidates while the semantic ledger lags.
+{
+  const snap=base();snap.actions=[];
+  const append=(type,data)=>projectEvent(snap,{sequence:snap.run.event_seq+1,type,data});
+  append('model_stream',{request_id:'current',delta:{kind:'tool_call',index:0,id:'shared',name:'exec'}});
+  append('action_started',{request_id:'current',call_id:'shared'});streamPreview(snap);
+  append('model_request',{request_id:'next'});
+  append('model_stream',{request_id:'next',delta:{kind:'tool_call',index:0,id:'shared',name:'exec'}});
+  append('action_started',{request_id:'next',call_id:'shared'});
+  append('tool_output',{call_id:'shared',content:'AMBIGUOUS'});
+  assert.equal(streamedAction(snap,pendingModelCalls(snap,'next')[0]).result,undefined);
+  append('tool_result',{request_id:'current',call_id:'shared'});
+  append('tool_output',{call_id:'shared',content:'UNIQUE'});
+  assert.equal(streamedAction(snap,pendingModelCalls(snap,'next')[0]).result.stdout,'UNIQUE');
+}
+
+// Anonymous starts stay anonymous when the action directory gains a candidate.
+{
+  let snap=base();const first={request_id:'first',call_id:'shared'},second={request_id:'second',call_id:'shared'};
+  snap.actions=[first];
+  projectEvent(snap,{sequence:1,type:'action_started',data:first});
+  projectEvent(snap,{sequence:2,type:'action_started',data:{call_id:'shared'}});streamPreview(snap);
+  snap=mergePreview({...snap,run:{...snap.run},actions:[first,second],events:structuredClone(snap.events)},snap);
+  projectEvent(snap,{sequence:3,type:'tool_output',data:{call_id:'shared',content:'AMBIGUOUS'}});
+  for(const action of snap.actions)assert.equal(streamedAction(snap,action).result,undefined);
+  const cold=structuredClone(snap);
+  for(const action of cold.actions)assert.equal(streamedAction(cold,action).result,undefined);
+}
+
+// An HTTP tail from a new request cannot inherit a trimmed old request marker.
+{
+  const old=base();old.actions=[];
+  projectEvent(old,{sequence:1,type:'model_request',data:{request_id:'current'}});streamPreview(old);
+  const next={request_id:'next',call_id:'new-call'};
+  const snap=mergePreview({...old,run:{...old.run,event_seq:2},requests:[...old.requests,{id:'next'}],actions:[next],events:[{sequence:2,type:'note',data:{}}]},old);
+  projectEvent(snap,{sequence:3,type:'tool_output',data:{call_id:'new-call',content:'NEW'}});
+  assert.equal(streamedAction(snap,next).result.stdout,'NEW');
+}
+
+// Settled calls outside the displayed target set release ownership state.
+{
+  const snap=base();
+  for(let i=0;i<200;i++){
+    const data={request_id:'current',call_id:'done-'+i};
+    projectEvent(snap,{sequence:2*i+1,type:'action_started',data});
+    projectEvent(snap,{sequence:2*i+2,type:'tool_result',data});
+  }
+  assert.equal(streamPreview(snap).owners.size,0);
+}
+
+// Output observed before targets arrive retains the trimmed start's owner.
+{
+  let snap=base(),sequence=0;snap.messages_page={};
+  const old={request_id:'old',call_id:'shared'},next={request_id:'next',call_id:'shared'};
+  const append=(type,data)=>projectEvent(snap,{sequence:++sequence,type,data});
+  append('action_started',old);
+  while(sequence<690)append('note',{});
+  append('tool_output',{call_id:'shared',content:'OLD_OUTPUT'});
+  while(sequence<702)append('note',{});
+  assert.ok(!snap.events.some(event=>event.type==='action_started'));
+  append('model_request',{request_id:'next'});streamPreview(snap);
+  snap=mergePreview({...snap,run:{...snap.run},actions:[old,next],events:structuredClone(snap.events)},snap);
+  assert.equal(streamedAction(snap,old).result.stdout,'OLD_OUTPUT');
+  assert.equal(streamedAction(snap,next).result,undefined);
+}
+
+// A previously unresolved single anonymous owner can use a late unique target.
+{
+  let snap=base();const late={request_id:'late',call_id:'anonymous'};
+  projectEvent(snap,{sequence:1,type:'action_started',data:{call_id:'anonymous'}});
+  projectEvent(snap,{sequence:2,type:'tool_output',data:{call_id:'anonymous',content:'LATE_UNIQUE'}});streamPreview(snap);
+  snap=mergePreview({...snap,run:{...snap.run},actions:[late],events:structuredClone(snap.events)},snap);
+  assert.equal(streamedAction(snap,late).result.stdout,'LATE_UNIQUE');
+  const cold=structuredClone(snap);
+  assert.equal(streamedAction(cold,late).result.stdout,'LATE_UNIQUE');
+}

@@ -176,6 +176,12 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if loadErr != nil {
 		return loadErr
 	}
+	return a.applyLoadedWorkerSettlementLocked(s, w, &child)
+}
+
+// The verified child belongs to this parent transaction. Keep any changes
+// from report retirement or a racing pause visible to the caller.
+func (a *Agent) applyLoadedWorkerSettlementLocked(s *Snapshot, w AgentWorker, child *Snapshot) error {
 	receipt := child.WorkerSettlement
 	if !receipt.matches(s.Run.ID, w) || child.Run.ParentRunID != s.Run.ID || child.Run.ParentTaskID != w.TaskID {
 		return fmt.Errorf("worker settlement receipt does not match current visit")
@@ -200,18 +206,18 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if current == nil {
 		return fmt.Errorf("worker settlement visit changed")
 	}
-	if retireAutomaticReportWait(&child) {
-		refreshResult(&child)
-		if err := a.store.saveLocked(child); err != nil {
+	if retireAutomaticReportWait(child) {
+		refreshResult(child)
+		if err := a.store.saveLocked(*child); err != nil {
 			return err
 		}
 	}
-	if !workerSettlementChanged(s.Run.Status, *current, task, &child) {
+	if !workerSettlementChanged(s.Run.Status, *current, task, child) {
 		return nil
 	}
 	alreadySettled := current.SettledVisit != nil && *current.SettledVisit == w.Visit
 	if receipt.DescendantSettlementPending {
-		if err := a.workerDescendantsSettledLocked(child, map[string]bool{}); err != nil {
+		if err := a.workerDescendantsSettledLocked(*child, map[string]bool{}); err != nil {
 			return &workerSettlementPendingError{err: err}
 		}
 	}
@@ -222,22 +228,22 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if receipt.CleanupStatus != "completed" {
 		cleanupErr = fmt.Errorf("worker cleanup %s: %s", receipt.CleanupStatus, receipt.CleanupError)
 	}
-	cleanupErr = errors.Join(cleanupErr, toolCleanupError(child))
+	cleanupErr = errors.Join(cleanupErr, toolCleanupError(*child))
 	// Pause may race the child's final provider return. Read its durable
 	// control state under the same transaction as parent settlement.
 	if err != nil && child.Run.Status == StatusFailed && child.Run.Error != err.Error() {
 		child.Run.Error = err.Error()
-		addEvent(&child, "worker_interrupted", "Worker 中断原因已保存", map[string]string{"worker_id": w.ID, "error": err.Error()})
-		refreshResult(&child)
-		if saveErr := a.store.saveLocked(child); saveErr != nil {
+		addEvent(child, "worker_interrupted", "Worker 中断原因已保存", map[string]string{"worker_id": w.ID, "error": err.Error()})
+		refreshResult(child)
+		if saveErr := a.store.saveLocked(*child); saveErr != nil {
 			return saveErr
 		}
 	}
 	if s.Run.Status == StatusPaused && !reportPause(s.Run) && child.Run.Status != StatusPaused && child.Run.Status != StatusCompleted && child.Run.Status != StatusCancelled {
 		child.Run.Status, child.Run.PauseReason = StatusPaused, "parent_pause"
-		addEvent(&child, "run_paused", "父任务暂停，保留原 Worker 运行等待恢复", parentPauseEventData(*s))
-		refreshResult(&child)
-		if err := a.store.saveLocked(child); err != nil {
+		addEvent(child, "run_paused", "父任务暂停，保留原 Worker 运行等待恢复", parentPauseEventData(*s))
+		refreshResult(child)
+		if err := a.store.saveLocked(*child); err != nil {
 			return err
 		}
 	}
@@ -259,7 +265,7 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	task.EvidenceRunID = w.RunID
 	task.EvidenceIDs = nil
 	if status == "completed" {
-		settleWorkerBusiness(task, &child)
+		settleWorkerBusiness(task, child)
 	}
 	if cleanupErr != nil {
 		task.Status = "uncertain"
@@ -288,7 +294,7 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if alreadySettled {
 		eventType = "worker_cleanup_reconciled"
 	}
-	report := a.storedChildReport(s.Run.ID, w, &child, current.CleanupStatus, s.ChildReports...)
+	report := a.storedChildReport(s.Run.ID, w, child, current.CleanupStatus, s.ChildReports...)
 	addEvent(s, eventType, fmt.Sprintf("子任务结算：运行 %s，业务 %s，清理 %s", report.RunStatus, report.ResultStatus, report.CleanupStatus), map[string]string{
 		"worker_id": w.ID, "run_id": w.RunID, "status": status,
 		"task_id": w.TaskID, "visit": fmt.Sprint(w.Visit), "source_hash": report.SourceHash,

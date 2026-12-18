@@ -2,63 +2,82 @@ package agent
 
 import (
 	"context"
+	"strings"
+	"sync"
 	"time"
 )
 
-// Reference: DeepSeek Harness 5719020 session-persistence-jsonl/storage.ts:
-// bounded live-write window and final drain. Trace keeps its Store transaction
-// and event format. At most 64 queued frames plus one 64 KiB batch; a single
-// provider frame may exceed that byte threshold. Backpressure never drops data.
+// Buffer payload rather than provider frame count: tiny token frames can coalesce
+// while a commit is blocked. Backlog is 128 KiB/64 fragments, batches are 64 KiB;
+// one indivisible provider frame may exceed the byte bound. Accepted data is never dropped.
 func modelStreamBatch(ctx context.Context, cancel context.CancelFunc, persist func([]StreamDelta) error) (func(StreamDelta) error, func() error) {
 	ticker := time.NewTicker(200 * time.Millisecond)
 	return modelStreamBatchTicks(ctx, cancel, persist, ticker.C, ticker.Stop)
 }
 
-// The tick source is injectable so blocked-persistence regression tests do not
-// depend on wall-clock sleeps or the scheduler's choice of a pending timer.
 func modelStreamBatchTicks(ctx context.Context, cancel context.CancelFunc, persist func([]StreamDelta) error, ticks <-chan time.Time, stopTicks func()) (func(StreamDelta) error, func() error) {
-	queue := make(chan StreamDelta, 64)
+	const batchBytes = 64 << 10
+	const backlogBytes = 2 * batchBytes
+	var mu sync.Mutex
+	var backlog []*streamDeltaBuffer
+	queuedBytes := 0
+	closed := false
+	ready := make(chan struct{}, 1)
+	space := make(chan struct{}, 1)
 	done := make(chan struct{})
 	var persistErr error
+	size := func(d StreamDelta) int { return len(d.Text) + len(d.ID) + len(d.Name) + len(d.Arguments) }
+	appendDelta := func(deltas []*streamDeltaBuffer, delta StreamDelta) []*streamDeltaBuffer {
+		if len(deltas) > 0 {
+			last := deltas[len(deltas)-1]
+			if last.kind == delta.Kind && last.index == delta.Index && last.size()+size(delta) <= batchBytes {
+				last.append(delta)
+				return deltas
+			}
+		}
+		buffer := &streamDeltaBuffer{kind: delta.Kind, index: delta.Index}
+		buffer.append(delta)
+		return append(deltas, buffer)
+	}
+
+	take := func() ([]StreamDelta, bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		n, bytes := 0, 0
+		for n < len(backlog) && (n == 0 || bytes+backlog[n].size() <= batchBytes) {
+			bytes += backlog[n].size()
+			n++
+		}
+		batch := make([]StreamDelta, n)
+		for i, buffer := range backlog[:n] {
+			batch[i] = buffer.delta()
+		}
+		copy(backlog, backlog[n:])
+		clear(backlog[len(backlog)-n:])
+		backlog = backlog[:len(backlog)-n]
+		queuedBytes -= bytes
+		if n > 0 {
+			select {
+			case space <- struct{}{}:
+			default:
+			}
+		}
+		return batch, closed && len(backlog) == 0
+	}
 	go func() {
 		defer close(done)
 		defer stopTicks()
-		var pending []StreamDelta
+		var pending []*streamDeltaBuffer
 		bytes := 0
-		closed := false
-		appendDelta := func(delta StreamDelta) {
-			bytes += len(delta.Text) + len(delta.ID) + len(delta.Name) + len(delta.Arguments)
-			if len(pending) > 0 && pending[len(pending)-1].Kind == delta.Kind && pending[len(pending)-1].Index == delta.Index {
-				last := &pending[len(pending)-1]
-				last.Text += delta.Text
-				last.ID += delta.ID
-				last.Name += delta.Name
-				last.Arguments += delta.Arguments
-			} else {
-				pending = append(pending, delta)
-			}
-		}
 		flush := func() bool {
-			// A slow commit can leave both a tick and accepted frames queued.
-			// Drain at most one bounded queue before another full-snapshot write;
-			// never wait for new frames or defer the current tick by another 200ms.
-		drain:
-			for n := 0; n < cap(queue) && bytes < 64<<10 && len(pending) < 256; n++ {
-				select {
-				case delta, ok := <-queue:
-					if !ok {
-						closed = true
-						break drain
-					}
-					appendDelta(delta)
-				default:
-					break drain
-				}
-			}
 			if len(pending) == 0 {
 				return true
 			}
-			persistErr = persist(pending)
+			batch := make([]StreamDelta, len(pending))
+			for i, buffer := range pending {
+				batch[i] = buffer.delta()
+			}
+			persistErr = persist(batch)
 			if persistErr != nil {
 				cancel()
 				return false
@@ -67,36 +86,107 @@ func modelStreamBatchTicks(ctx context.Context, cancel context.CancelFunc, persi
 			return true
 		}
 		for {
+			due := false
 			select {
-			case delta, ok := <-queue:
-				if !ok {
+			case <-ready:
+			case <-ticks:
+				due = true
+			}
+			for {
+				select {
+				case <-ticks:
+					due = true
+				default:
+				}
+				batch, finished := take()
+				for _, delta := range batch {
+					if len(pending) > 0 && bytes+size(delta) > batchBytes && !flush() {
+						return
+					}
+					pending = appendDelta(pending, delta)
+					bytes += size(delta)
+					if (bytes >= batchBytes || len(pending) >= 256) && !flush() {
+						return
+					}
+				}
+				if finished {
 					flush()
 					return
 				}
-				appendDelta(delta)
-				if (bytes >= 64<<10 || len(pending) >= 256) && !flush() {
+				if due && !flush() {
 					return
 				}
-			case <-ticks:
-				if !flush() || closed {
-					return
+				due = false
+				if len(batch) == 0 {
+					break
 				}
 			}
 		}
 	}()
 	emit := func(delta StreamDelta) error {
-		select {
-		case <-done:
-			return persistErr
-		case <-ctx.Done():
-			return ctx.Err()
-		case queue <- delta:
-			return nil
+		for {
+			select {
+			case <-done:
+				return persistErr
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+			}
+			mu.Lock()
+			merging := len(backlog) > 0 && backlog[len(backlog)-1].kind == delta.Kind && backlog[len(backlog)-1].index == delta.Index && backlog[len(backlog)-1].size()+size(delta) <= batchBytes
+			if !closed && (len(backlog) == 0 || queuedBytes+size(delta) <= backlogBytes && (len(backlog) < 64 || merging)) {
+				backlog = appendDelta(backlog, delta)
+				queuedBytes += size(delta)
+				mu.Unlock()
+				select {
+				case ready <- struct{}{}:
+				default:
+				}
+				return nil
+			}
+			mu.Unlock()
+			select {
+			case <-done:
+				return persistErr
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-space:
+			}
 		}
 	}
 	return emit, func() error {
-		close(queue)
+		mu.Lock()
+		closed = true
+		mu.Unlock()
+		select {
+		case ready <- struct{}{}:
+		default:
+		}
 		<-done
 		return persistErr
 	}
+}
+
+// A buffer is owned by the backlog mutex until take removes it. Builders avoid
+// copying the complete accumulated prefix for every tiny provider frame; no
+// buffer is mutated after its strings are handed to the persistence goroutine.
+type streamDeltaBuffer struct {
+	kind                      string
+	index                     int
+	text, id, name, arguments strings.Builder
+}
+
+func (b *streamDeltaBuffer) append(d StreamDelta) {
+	b.text.WriteString(d.Text)
+	b.id.WriteString(d.ID)
+	b.name.WriteString(d.Name)
+	b.arguments.WriteString(d.Arguments)
+}
+
+func (b *streamDeltaBuffer) size() int {
+	return b.text.Len() + b.id.Len() + b.name.Len() + b.arguments.Len()
+}
+
+func (b *streamDeltaBuffer) delta() StreamDelta {
+	return StreamDelta{Kind: b.kind, Index: b.index, Text: b.text.String(), ID: b.id.String(), Name: b.name.String(), Arguments: b.arguments.String()}
 }

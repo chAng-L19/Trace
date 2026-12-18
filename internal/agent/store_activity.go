@@ -414,20 +414,7 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 			return p, e
 		}
 	}
-	// Modern tool messages can also lack ownership; use only preceding assistant.
-	owner := ""
-	for i := range headers {
-		h := &headers[i]
-		if h.Role == "assistant" {
-			owner = h.RequestID
-		}
-		if h.Role == "user" {
-			owner = ""
-		}
-		if h.Role == "tool" && h.RequestID == "" {
-			h.RequestID = owner
-		}
-	}
+	assignActivityToolOwners(headers)
 	// Resolve the original ID/call cursor using only identity headers. Bodies
 	// are decoded after selection, so a page never materializes the transcript.
 	identities := Snapshot{Run: s.Run, Messages: make([]Message, len(headers))}
@@ -737,4 +724,65 @@ func repairActivityOwners(arrays map[string][]snapshotJSON, headers []activityMe
 		}
 	}
 	return nil
+}
+
+// Legacy result messages identify only a call. Infer its owner only when the
+// preceding transcript has exactly one outstanding declaration for that call.
+func assignActivityToolOwners(headers []activityMessage) {
+	pending := map[string]map[string]bool{}
+	unknown := map[string]int{}
+	legacyBoundary := ""
+	for i := range headers {
+		h := &headers[i]
+		if h.Role == "user" {
+			legacyBoundary = ""
+		}
+		if h.Role == "assistant" {
+			legacyBoundary = h.RequestID
+			for _, call := range h.ToolCalls {
+				if h.RequestID == "" {
+					unknown[call.ID]++
+					continue
+				}
+				if pending[call.ID] == nil {
+					pending[call.ID] = map[string]bool{}
+				}
+				pending[call.ID][h.RequestID] = true
+			}
+		}
+		if h.Role != "tool" {
+			continue
+		}
+		if h.ToolCallID == "" && h.RequestID == "" && len(pending) == 0 && len(unknown) == 0 {
+			h.RequestID = legacyBoundary
+			continue
+		}
+		owners := pending[h.ToolCallID]
+		if h.RequestID == "" {
+			total := len(owners) + unknown[h.ToolCallID]
+			if total != 1 {
+				// A missing-owner reply consumes one declaration only when every
+				// outstanding candidate is itself unknown; mixed owners stay ambiguous.
+				if len(owners) == 0 && unknown[h.ToolCallID] > 1 {
+					unknown[h.ToolCallID]--
+				}
+				continue
+			}
+			if len(owners) == 1 {
+				for request := range owners {
+					h.RequestID = request
+				}
+			} else {
+				unknown[h.ToolCallID]--
+				if unknown[h.ToolCallID] == 0 {
+					delete(unknown, h.ToolCallID)
+				}
+				continue
+			}
+		}
+		delete(owners, h.RequestID)
+		if len(owners) == 0 {
+			delete(pending, h.ToolCallID)
+		}
+	}
 }

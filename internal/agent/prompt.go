@@ -66,12 +66,6 @@ func loadRuntimePrompts(path string) (runtimePrompts, error) {
 	return roles, nil
 }
 
-// Release bundle digests are for complete LF-delimited bytes, not markers
-// or characteristic phrases that may also appear in a user's custom prompt.
-var currentBuiltinHashes = []string{
-	promptHash(prompts.Agent), promptHash(prompts.Common + "\n" + prompts.Worker), promptHash(prompts.Common + "\n" + prompts.Recon),
-}
-
 // Match entire stock prompt bodies, not role markers inside customized templates.
 func retiredBuiltinPrompt(hash string) bool {
 	switch hash {
@@ -107,14 +101,10 @@ func retiredBuiltinPrompt(hash string) bool {
 // continues to identify those bytes, not this request-only compatibility note.
 func runtimePrompt(s *Snapshot) string {
 	hash := s.Run.PromptHash
-	old := retiredBuiltinPrompt(hash)
-	if (!old && !hasString(currentBuiltinHashes, hash)) || promptHash(s.Prompt) != hash {
+	if !retiredBuiltinPrompt(hash) || promptHash(s.Prompt) != hash {
 		return s.Prompt
 	}
-	note := "\nRuntime delivery policy:"
-	if old {
-		note = "\nCurrent runtime instructions supersede the built-in delegation-only and mandatory work_items instructions above: use current ownership and admitted capabilities for simple work; delegate independent work, never duplicate an owner. work_items are optional unless already declared. Estimates are not deadlines. The managed CLI is curl-cffi; native curl retains its standard syntax. TLS verification is the default; only an explicit override applies, never automatic fallback or replay. Keep goals, constraints, hints, scope, source identities and user-requested deliverables. Checks, hash entry, checkpoints and report formatting are diagnostics rather than prerequisites for actions or ending a turn. Runtime delivery policy:"
-	}
-	note += " Respond in the user's language and fulfill explicit report requests. Missing translations, old acceptance checks, source hashes or report files do not require extra model turns, tool restrictions or a pause. Preserve incomplete outcomes and unknown execution honestly."
+	const note = "\nCurrent runtime instructions supersede the built-in delegation-only and mandatory work_items instructions above: use current ownership and admitted capabilities for simple work; delegate independent work, never duplicate an owner. work_items are optional unless already declared. Estimates are not deadlines. The managed CLI is curl-cffi; native curl retains its standard syntax. TLS verification is the default; only an explicit override applies, never automatic fallback or replay. Keep goals, constraints, hints, scope, source identities and user-requested deliverables. Checks, hash entry, checkpoints and report formatting are diagnostics rather than prerequisites for actions or ending a turn. Runtime delivery policy:" +
+		" Respond in the user's language and fulfill explicit report requests. Missing translations, old acceptance checks, source hashes or report files do not require extra model turns, tool restrictions or a pause. Preserve incomplete outcomes and unknown execution honestly."
 	return s.Prompt + note
 }

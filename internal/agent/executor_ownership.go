@@ -174,6 +174,11 @@ func (e *ExecutionIsolationError) Error() string {
 }
 
 func (a *Agent) revalidateExecutorOwnershipLocked(s *Snapshot, action *Action, admitted []executorOwner, result *ToolResult) {
+	// worker.Run waits and finishes the owned domain before returning a terminal
+	// receipt. Record that cleanup independently of the executor lease and effects.
+	if result.WorkerCleanupError == "" && terminalExecReceipt(s.Run.ID, action, result) {
+		action.ResourceCleanupStatus = "completed"
+	}
 	current, err := a.executorOwnershipLocked(s, a.registry.claimControl(action.Name, action.Adapter))
 	if err == nil && s.Run.ParentTaskID == "" && a.registry.claimControl(action.Name, action.Adapter) && len(admitted) == 1 && admitted[0].RunID == s.Run.ID {
 		// Claim and completion change the root's bound task by design. The

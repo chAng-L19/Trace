@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -83,11 +84,7 @@ func TestBuiltinSchedulingSchemasAndDispatchReceipt(t *testing.T) {
 	}
 	for name, field := range map[string]string{"worker_wait": "seconds", "task_claim": "lease_seconds"} {
 		schema := props(name)[field].(map[string]any)
-		maximum := maxBudgetSeconds
-		if name == "worker_wait" {
-			maximum = workerWaitMaxSeconds
-		}
-		if schema["maximum"] != maximum || schema["type"] != "integer" {
+		if schema["maximum"] != maxBudgetSeconds || schema["type"] != "integer" {
 			t.Fatalf("%s.%s: %v", name, field, schema)
 		}
 	}
@@ -121,8 +118,11 @@ func TestBuiltinWorkerWaitSchemaIsEnforcedByAgentLoop(t *testing.T) {
 	}{
 		{`{}`, true},
 		{`{"seconds":15}`, true},
-		{`{"seconds":16}`, false},
-		{`{"seconds":300}`, false},
+		{`{"seconds":16}`, true},
+		{`{"seconds":300}`, true},
+		{`{"seconds":301}`, true},
+		{fmt.Sprintf(`{"seconds":%d}`, maxBudgetSeconds), true},
+		{fmt.Sprintf(`{"seconds":%d}`, maxBudgetSeconds+1), false},
 	} {
 		t.Run(tc.args, func(t *testing.T) {
 			args := tc.args
@@ -145,7 +145,7 @@ func TestBuiltinWorkerWaitSchemaIsEnforcedByAgentLoop(t *testing.T) {
 				}
 				return
 			}
-			if len(snap.Actions) != 0 || result.ExitCode != -1 || !strings.Contains(result.Error, "must be <= 15") || !strings.Contains(result.Error, args) || snap.Evidence[0].Type != "manual_observation" || snap.Evidence[0].Verification == "verified" {
+			if len(snap.Actions) != 0 || result.ExitCode != -1 || !strings.Contains(result.Error, fmt.Sprintf("must be <= %d", maxBudgetSeconds)) || !strings.Contains(result.Error, args) || snap.Evidence[0].Type != "manual_observation" || snap.Evidence[0].Verification == "verified" {
 				t.Fatalf("over-limit wait crossed the builtin boundary: actions=%+v result=%+v", snap.Actions, result)
 			}
 		})

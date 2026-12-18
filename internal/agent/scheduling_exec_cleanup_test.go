@@ -12,6 +12,39 @@ import (
 	"trace/internal/worker"
 )
 
+func TestExecCleanupReceiptRequiresMatchingTerminalWorker(t *testing.T) {
+	t.Setenv("TRACE_EXEC_RESOURCE_MODE", worker.ResourceModeCgroup)
+	// A temporary directory cannot confirm cleanup when recovery rechecks the root.
+	t.Setenv("TRACE_EXEC_CGROUP_ROOT", t.TempDir())
+	for _, tc := range []struct {
+		name   string
+		mutate func(*ToolResult)
+		want   string
+	}{
+		{name: "clean", want: "completed"},
+		{name: "cleanup failed", mutate: func(r *ToolResult) { r.WorkerCleanupError = "process remains" }, want: "uncertain"},
+		{name: "wrong owner", mutate: func(r *ToolResult) { r.WorkerResourceOwner = "other" }},
+		{name: "missing status", mutate: func(r *ToolResult) { r.WorkerStatus = "" }},
+		{name: "missing PID", mutate: func(r *ToolResult) { r.WorkerPID = 0 }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := newTestAgent(t, MockProvider{})
+			id := createTestRun(t, a)
+			call := ToolCall{ID: "call", Name: "exec", Arguments: `{"command":"fixture"}`}
+			pending := responsibilityPending(t, a, id, call)
+			receipt := uncertainExecResourceReceipt(id, currentRequestID(&pending), call.ID, worker.StatusUncertain)
+			if tc.mutate != nil {
+				tc.mutate(receipt.Result)
+			}
+			s, err := a.executeActionWithResourceIdentity(context.Background(), id, call.ID, "exec", nil,
+				func() ToolResult { return *receipt.Result }, func(string) (string, error) { return receipt.ResourceRootIdentity, nil })
+			if err != nil || len(s.Actions) != 1 || s.Actions[0].Status != "uncertain" || s.Actions[0].ResourceCleanupStatus != tc.want {
+				t.Fatalf("want uncertain outcome with cleanup %q, got %+v: %v", tc.want, s.Actions, err)
+			}
+		})
+	}
+}
+
 // Sapper 7b75e6f1 test_pick_claim_skips_another_workers_lease and Cairn
 // 8e7e0ea6 test_local_process_times_out_and_kills_within_grace: distinguish
 // a finished process from its unknown effects when admitting unrelated work.
@@ -115,6 +148,9 @@ func runUncertainExec(t *testing.T, a *Agent, id, root string, call ToolCall, st
 	owner := worker.ResourceOwner(id, requestID, call.ID)
 	if action.RequestID != requestID || action.CallID != call.ID || action.Name != call.Name || action.Adapter != "exec" {
 		t.Fatalf("wrong exec identity for %s/%s: %+v", requestID, call.ID, action)
+	}
+	if action.ResourceCleanupStatus != "completed" || action.ResourceCleanupError != "" {
+		t.Fatalf("unconfirmed %s resource cleanup: status=%q error=%q", call.ID, action.ResourceCleanupStatus, action.ResourceCleanupError)
 	}
 	if action.Status != "uncertain" || action.FinishedAt.IsZero() || action.ResourceRoot != root || action.ResourceRootIdentity == "" ||
 		action.ResourceOwner != owner || result == nil || result.WorkerResourceOwner != owner || result.WorkerPID <= 0 ||

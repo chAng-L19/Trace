@@ -18,6 +18,10 @@ func TestD2MethodApplicabilityBeforeLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	parent, err := store.Load(source.Run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct{ goal, name string }{
 		{"solve flag task", ""},
 		{"验证任务", ""},
@@ -25,7 +29,7 @@ func TestD2MethodApplicabilityBeforeLimit(t *testing.T) {
 		{"验证原型污染", "原型污染路径"},
 		{"型", ""},
 	} {
-		hits := a.recallWorkerMethods(tc.goal)
+		hits := a.recallWorkerMethods(&parent, tc.goal)
 		if tc.name == "" && len(hits) != 0 || tc.name != "" && (len(hits) != 1 || hits[0].Name != tc.name) {
 			t.Fatalf("%q: %+v", tc.goal, hits)
 		}

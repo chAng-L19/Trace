@@ -37,7 +37,7 @@ go build -buildvcs=false -o trace.exe ./cmd/trace
 
 ## 预算与工具上下文
 
-Run 的 `budget` 和 `tree_budget` 各字段为 0 时不设置对应总额限制；显式正数仍会生效。任务的 `estimated_seconds` 只是耗时估计。单次工具、HTTP、模型请求的等待时限、Worker 等待、租约和退出清理有各自边界，不代表对象求解截止时间。`worker_wait` 默认等待 300 秒，正数可覆盖；返回原因区分状态变化、没有活动 Worker、等待结束和取消。派发前沿返回已启动 Worker、阻塞项和唤醒来源，零派发不等于完成。
+Run 的 `budget` 和 `tree_budget` 各字段为 0 时不设置对应总额限制；显式正数仍会生效。任务的 `estimated_seconds` 只是耗时估计。单次工具、HTTP、模型请求的等待时限、Worker 等待、租约和退出清理有各自边界，不代表对象求解截止时间。`worker_wait` 省略秒数或传入非正数时默认等待 300 秒，正整数可覆盖本次等待。没有活动 Worker 时立即返回；状态变化、已保存的关键观察或可投递的新输入可提前唤醒。等待超时不取消 Worker，调用上下文取消则中断等待。派发前沿返回已启动 Worker、阻塞项和唤醒来源，零派发不等于完成。
 
 模型首请求只加载角色/阶段核心工具及显式选择的 schema，其他内置与外部工具通过 `tool_search` / `tool_select` 按需加载。选择从下一次请求生效，不授予执行所有权。长工具回执仅在请求副本中缩短；原始 Action、参数和回执保留，可通过 `session_read` 按页读取。参数按 JSON Schema 严格校验，不做类型转换；副作用未知的动作保持 uncertain，恢复时先核对效果。
 

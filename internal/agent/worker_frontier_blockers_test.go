@@ -6,6 +6,32 @@ import (
 	"time"
 )
 
+func TestContinuedDispatchSkipsClaimsWhenRootSlotsAreOccupied(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store, id, _ := workerWaitFixture(t, backend, 1)
+			if _, err := a.UpdatePlan(id, []PlanTask{{ID: "next", Goal: "review appendix"}}, "append"); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.setContinuedDispatch(context.Background(), id, "next", true); err != nil {
+				t.Fatal(err)
+			}
+			snapshot, err := store.Observe(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := a.dispatchObservedFrontier(context.Background(), context.Background(), context.Background(), snapshot, true)
+			if err != nil || len(result.Workers) != 0 || len(result.Blockers) != 1 || result.Blockers[0].Kind != "deferred_capacity" {
+				t.Fatalf("occupied root slot triggered another admission scan: %+v %v", result, err)
+			}
+			task, err := planTask(&Snapshot{Plan: snapshot.Plan}, "next")
+			if err != nil || task.Started || task.WorkerID != "" || task.ChildRunID != "" {
+				t.Fatalf("pending work acquired an owner: %+v %v", task, err)
+			}
+		})
+	}
+}
+
 func TestContinuedDispatchBlockersFollowSelection(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		for _, scope := range []string{"selected", "whole-plan", "real-dependency", "unselected-progress"} {

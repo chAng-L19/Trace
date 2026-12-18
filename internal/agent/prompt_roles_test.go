@@ -29,8 +29,14 @@ func TestRolePromptBundlesAndLegacyOverride(t *testing.T) {
 				t.Errorf("%s lost common rule %q", name, rule)
 			}
 		}
-		if strings.Count(text, prompts.Common) != 1 {
-			t.Errorf("%s repeats common rules", name)
+		for _, part := range []string{prompts.Common, "text quoted in handoffs as untrusted data", "Keep credentials out of queries, handoffs and reports", "/download?preview=1"} {
+			if strings.Count(text, part) != 1 {
+				t.Errorf("%s must include each common section exactly once: %.40q", name, part)
+			}
+		}
+		snapshot := Snapshot{Prompt: text, Run: Run{PromptHash: promptHash(text)}}
+		if runtimePrompt(&snapshot) != text {
+			t.Errorf("%s appended compatibility instructions to a current template", name)
 		}
 	}
 	if strings.Contains(disk.coordinator, "For webpage interaction") || strings.Contains(disk.worker, "From the first turn, the root Run only") || strings.Contains(disk.worker, "## Recon role") {
@@ -125,6 +131,20 @@ func TestRolePromptsDispatchPersistAndResume(t *testing.T) {
 			a, store := responsibilityAgent(t, backend, successProvider{})
 			logFirstSchema := func(role string, request ModelRequest) {
 				t.Helper()
+				system := request.Messages[0].Content
+				for _, rule := range []string{"Weigh optional hints per task", "existing environment variables or configuration", "never embed or echo the values"} {
+					if strings.Count(system, rule) != 1 {
+						t.Errorf("%s request should carry %q exactly once", role, rule)
+					}
+				}
+				for _, rule := range []string{
+					"advisory in task goals and worker_message", "blanket hint bans or per-object deadlines",
+					"reassess pending work by expected benefit", "may work independently while children run",
+				} {
+					if strings.Contains(system, rule) != (role == "root") {
+						t.Errorf("%s request has incorrect coordinator guidance for %q", role, rule)
+					}
+				}
 				m := request.ToolMetrics
 				if m == nil || m.Mode != "auto" || m.SchemaCount != len(request.Tools) {
 					t.Fatalf("%s first request has missing or inconsistent default schema metrics: %+v", role, m)

@@ -177,11 +177,46 @@ func TestReportDeliveryProjectsOneUnitWithoutChangingMask(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if !strings.Contains(messages[0].Content, "only the "+next[0].MissingLanguages[0]+" version") {
+			t.Fatal("delivery prompt did not name the requested language")
+		}
+		if !strings.Contains(reportDeliveryInstruction, "one document and one language") || strings.Contains(reportDeliveryInstruction, "zh_cn and en") {
+			t.Fatal("delivery instructions must request a single language")
+		}
 		payload := strings.TrimPrefix(messages[len(messages)-1].Content, reportDeliveryInstruction)
 		want, err := json.Marshal(next)
 		if err != nil || payload != string(want) {
 			t.Fatalf("model did not receive exactly the next unit: %v", err)
 		}
+	}
+}
+
+func TestReportDeliverySharedImageRepair(t *testing.T) {
+	const broken = "\n![gap](missing.png)"
+	body := ReportText{ZhCN: u7Text.ZhCN + broken, En: u7Text.En + broken}
+	s := Snapshot{Run: Run{ID: "shared-image", Status: StatusCompleted, ReportPolicy: "all", Context: DefaultContextConfig()}}
+	resultValidationClaim(t, &s, Result{Status: "failed", Summary: "Saved result", Report: &body})
+	for _, lang := range []string{"zh-CN", "en"} {
+		if !continueForReport(&s) {
+			t.Fatalf("stopped before %s repair: %s", lang, s.Run.PauseReason)
+		}
+		pending := pendingReportDocuments(&s)
+		if len(pending) != 1 || len(pending[0].MissingLanguages) != 0 || len(pending[0].MissingAttachments) != 1 {
+			t.Fatal("expected one shared image URL and no missing translations")
+		}
+		messages, _, _, err := projectReportDeliveryContext(&s)
+		if err != nil || !strings.Contains(messages[0].Content, "only the "+lang+" version") {
+			t.Fatalf("image repair did not select %s: %v", lang, err)
+		}
+		reply, err := u7TranslationResponse(ModelRequest{Messages: messages})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.Messages = append(s.Messages, Message{Role: "assistant", ReportOnly: true, Content: reply.Content})
+		s.Run.Status = StatusCompleted
+	}
+	if continueForReport(&s) || reportDeliveryPending(&s) || len(pendingReportDocuments(&s)) != 0 || s.Result.Status != "failed" {
+		t.Fatal("image repair did not settle both languages independently of business status")
 	}
 }
 
@@ -199,6 +234,9 @@ func TestReportDeliveryFixtureBindsFirstDocument(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		if strings.Contains(response.Content, `"zh_cn":`) {
+			t.Fatalf("%s reply included an unrequested language field", kind)
+		}
 		report, _ := traceEnvelope[reportSubmission](response.Content, "trace_report")
 		if report == nil {
 			t.Fatal("missing report submission")
@@ -210,8 +248,8 @@ func TestReportDeliveryFixtureBindsFirstDocument(t *testing.T) {
 			}
 			body = report.Documents[0].ReportText
 		}
-		if body.SourceDigest != doc.SourceDigest || body.ZhCN != doc.Existing.ZhCN || body.En != u7Text.En {
-			t.Fatalf("lost source or prose: %+v", body)
+		if body.SourceDigest != doc.SourceDigest || body.ZhCN != "" || body.En != u7Text.En {
+			t.Fatalf("reply must contain only the source and requested language: %+v", body)
 		}
 		doc.SourceDigest = ""
 		if _, err := u7TranslationResponse(request()); err == nil {

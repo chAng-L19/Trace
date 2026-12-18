@@ -1,10 +1,13 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"trace/internal/agent"
 )
@@ -40,6 +43,64 @@ func standaloneToolObserved(messages []agent.Message, callID string) bool {
 		}
 	}
 	return false
+}
+
+func checkStandaloneUnavailable(t *testing.T, raw []byte, callID string) {
+	t.Helper()
+	var s agent.Snapshot
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Run.Status != agent.StatusCompleted || len(s.Actions) != 0 || len(s.Evidence) != 1 {
+		t.Fatalf("unregistered tool: status=%s actions=%d evidence=%d", s.Run.Status, len(s.Actions), len(s.Evidence))
+	}
+	e := s.Evidence[0]
+	var result agent.ToolResult
+	if e.CallID != callID || e.Type != "runtime_observation" || e.Verification != "unverified" ||
+		json.Unmarshal([]byte(e.Content), &result) != nil || result.WorkerStatus != "not_started" {
+		t.Fatalf("missing non-execution observation for %s", callID)
+	}
+}
+
+// A live run consumes unavailable calls. For explicit CLI submission, archive
+// one HTTP fixture turn on a fresh run at the pre-dispatch restart boundary.
+func standalonePendingCall(t *testing.T, state, url string, created []byte, tools ...agent.ToolDefinition) agent.Run {
+	t.Helper()
+	var run agent.Run
+	if err := json.Unmarshal(created, &run); err != nil {
+		t.Fatal(err)
+	}
+	store, err := agent.NewStore(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+	user := agent.Message{Role: "user", Content: run.Goal, CreatedAt: run.CreatedAt}
+	request := agent.ModelRequest{ID: run.ID + "-0001", PromptHash: run.PromptHash, Messages: []agent.Message{user}, Tools: tools, CreatedAt: time.Now().UTC()}
+	provider := agent.OpenAIProvider{BaseURL: url, Model: "fixture"}
+	response, err := provider.Complete(context.Background(), request)
+	if err != nil || response.StopReason != "tool_calls" || len(response.ToolCalls) != 1 {
+		t.Fatalf("expected one provider call: stop=%s calls=%d err=%v", response.StopReason, len(response.ToolCalls), err)
+	}
+	pending, err := store.Update(run.ID, func(s *agent.Snapshot) error {
+		if s.Run.Status != agent.StatusCreated || s.Run.RequestSeq != 0 || len(s.Messages) != 0 {
+			return errors.New("pending fixture requires a fresh CLI run")
+		}
+		now := time.Now().UTC()
+		s.Run.Status, s.Run.RequestSeq = agent.StatusWaitingTool, 1
+		s.Requests = append(s.Requests, request)
+		s.Responses = append(s.Responses, agent.ResponseRecord{RequestID: request.ID, Response: response, CreatedAt: now})
+		s.Messages = append(s.Messages, user, agent.Message{Role: "assistant", RequestID: request.ID, ToolCalls: response.ToolCalls, CreatedAt: now})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pending.Run
 }
 
 func standaloneReport(content string) string {

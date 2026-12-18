@@ -49,6 +49,7 @@ const reused={run,messages:[
   {type:'model_request',data:{request_id:'r-first'}},
   {type:'action_started',data:{request_id:'r-first',call_id:'same'}},
   {type:'tool_output',data:{call_id:'same',stream:'stderr',content:'STALE_STDERR'}},
+  {type:'tool_result',data:{request_id:'r-first',call_id:'same'}},
   {type:'model_request',data:{request_id:'r-second'}},
   {type:'action_started',data:{request_id:'r-second',call_id:'same'}},
   {type:'tool_output',data:{call_id:'same',stream:'stderr',content:'CURRENT_STDERR'}},

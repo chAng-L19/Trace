@@ -246,14 +246,15 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 	})
 	if settleErr == nil {
 		_, settleErr = a.store.Update(id, func(s *Snapshot) error {
-			if err := a.applyWorkerSettlementLocked(s, w); err != nil {
+			latest, err := a.store.loadLocked(w.RunID)
+			if err != nil {
 				return err
 			}
-			latest, err := a.store.loadLocked(w.RunID)
-			if err == nil {
-				child = latest
+			if err := a.applyLoadedWorkerSettlementLocked(s, w, &latest); err != nil {
+				return err
 			}
-			return err
+			child = latest
+			return nil
 		})
 	}
 	if settleErr != nil {
@@ -274,6 +275,10 @@ func (a *Agent) waitWorkers(ctx context.Context, id string, seconds int, reason 
 }
 
 func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, reason *string, baseline *Observation) (Snapshot, error) {
+	return a.waitWorkerEvents(ctx, id, seconds, reason, baseline, false)
+}
+
+func (a *Agent) waitWorkerEvents(ctx context.Context, id string, seconds int, reason *string, baseline *Observation, continued bool) (Snapshot, error) {
 	if int64(seconds) > maxBudgetSeconds {
 		return Snapshot{}, fmt.Errorf("worker wait seconds exceeds duration range (%d)", maxBudgetSeconds)
 	}
@@ -397,6 +402,17 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 				for _, m := range parent.WorkerMessages {
 					changed = changed || (m.To == w.ID && workerMessageWakes(m))
 				}
+			}
+		}
+		// Only the builtin participates in an existing continuous selection.
+		// Public WaitWorkers stays observational, including on a reopened Run.
+		if continued {
+			started, err := a.continueObservedFrontier(ctx, ctx, snap)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			if started {
+				return load("state_changed")
 			}
 		}
 		if !changed {
@@ -734,7 +750,7 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 				}
 				if current != nil && child.WorkerSettlement.matches(id, *current) && child.WorkerSettlement.CleanupStatus == "completed" {
 					attempted = append(attempted, *current)
-					if err := a.applyWorkerSettlementLocked(s, *current); err != nil {
+					if err := a.applyLoadedWorkerSettlementLocked(s, *current, &child); err != nil {
 						return err
 					}
 					continue
