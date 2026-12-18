@@ -21,11 +21,23 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      # /proc/PID/environ is restricted for same-UID processes on hosted runners.
-      # Keep the broad suite unprivileged, then run the ownership/recovery test
-      # as root so it still verifies exact process ownership and non-replay.
-      - name: Go tests
-        run: go test -skip '^TestExecRecoveryProcessGroupCrashNoReplay$' ./...
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/http-requirements.txt
+      - name: Install the repository-pinned HTTP runtime
+        run: |
+          python -m pip install --require-hashes --no-compile --target runtime/site-packages -r scripts/http-requirements.txt
+          mkdir -p runtime/bin
+          install -m 0755 scripts/curl-cffi runtime/bin/curl-cffi
+      # Match the project's delegated cgroup test runner: one package at a time,
+      # resource-owner tests run in cgroup mode; only the explicit process-group
+      # /proc visibility test is run separately with root visibility below.
+      - name: Go tests in delegated cgroups
+        env:
+          PYTHONPATH: ${{ github.workspace }}/runtime/site-packages
+        run: python scripts/regression.py --output "$RUNNER_TEMP/trace-go-regression" --skip '^TestExecRecoveryProcessGroupCrashNoReplay$'
       - name: Process-group recovery test (root /proc visibility)
         run: sudo go test ./internal/agent -run '^TestExecRecoveryProcessGroupCrashNoReplay$' -count=1
       - name: Go vet

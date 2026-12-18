@@ -30,6 +30,7 @@ def main() -> int:
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--package", action="append", dest="packages")
     parser.add_argument("--run", default=".")
+    parser.add_argument("--skip", default="")
     parser.add_argument("--race", action="store_true")
     parser.add_argument("--timeout", default="35m")
     args = parser.parse_args()
@@ -118,8 +119,11 @@ def main() -> int:
             results[-1].reason = "missing_test_binary"
             (output / "results.json").write_text(json.dumps([asdict(r) for r in results], indent=2) + "\n")
             continue
-        run(package, "test", [str(binary), "-test.v", "-test.parallel=1",
-                              f"-test.run={args.run}", f"-test.timeout={args.timeout}"], Path(directory))
+        test_args = [str(binary), "-test.v", "-test.parallel=1",
+                     f"-test.run={args.run}", f"-test.timeout={args.timeout}"]
+        if args.skip:
+            test_args.append(f"-test.skip={args.skip}")
+        run(package, "test", test_args, Path(directory))
     return int(any(row.exit != 0 for row in results))
 
 
