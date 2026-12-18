@@ -299,13 +299,12 @@ func TestRunTemporaryFilesFollowOwnerAndPurge(t *testing.T) {
 							t.Fatal(err)
 						}
 					}
-					parent, child, other := createTestRun(t, a), createTestRun(t, a), createTestRun(t, a)
-					if _, err := store.Update(child, func(s *Snapshot) error {
-						s.Run.ParentRunID, s.Run.ParentTaskID = parent, "scratch-child"
-						return nil
-					}); err != nil {
+					parent, other := createTestRun(t, a), createTestRun(t, a)
+					if _, err := a.SetPlan(parent, capacityTasks(1)); err != nil {
 						t.Fatal(err)
 					}
+					_, worker := capacityFixtureChild(t, a, parent, "0")
+					child := worker.RunID
 					paths := map[string]string{}
 					for _, id := range []string{parent, child, other} {
 						arguments, err := json.Marshal(map[string]string{"command": command})
@@ -316,8 +315,28 @@ func TestRunTemporaryFilesFollowOwnerAndPurge(t *testing.T) {
 						if mode != "exec" {
 							call.Name, call.Arguments = manifest.StableID(), `{}`
 						}
-						responsibilityPending(t, a, id, call)
-						snap, err := a.executePendingTool(context.Background(), id, call)
+						execute := func(owner *Agent, ctx context.Context, runID string) (Snapshot, error) {
+							responsibilityPending(t, owner, runID, call)
+							snap, err := owner.executePendingTool(ctx, runID, call)
+							if err != nil || runID != child {
+								return snap, err
+							}
+							return store.Update(runID, func(s *Snapshot) error {
+								s.Run.Status, s.Run.PauseReason = StatusPaused, "operator_pause"
+								return nil
+							})
+						}
+						var snap Snapshot
+						if id == child {
+							unlock, lockErr := store.AcquireRunLock(child)
+							if lockErr != nil {
+								t.Fatal(lockErr)
+							}
+							snap, err = a.runChildOperation(context.Background(), parent, worker, execute)
+							unlock()
+						} else {
+							snap, err = execute(a, context.Background(), id)
+						}
 						if err != nil || len(snap.Actions) != 1 || snap.Actions[0].Result == nil {
 							t.Fatalf("execute scratch: %v", err)
 						}
@@ -345,6 +364,16 @@ func TestRunTemporaryFilesFollowOwnerAndPurge(t *testing.T) {
 						if err != nil || info.Mode().Perm() != 0700 {
 							t.Fatalf("temporary directory permissions: %v %v", info, err)
 						}
+					}
+					settled, err := store.Load(child)
+					if err != nil || !settled.WorkerSettlement.matches(parent, worker) || settled.WorkerSettlement.CleanupStatus != "completed" {
+						t.Fatalf("worker cleanup did not settle: %+v %v", settled.WorkerSettlement, err)
+					}
+					if _, err := store.Update(parent, func(s *Snapshot) error {
+						s.Run.Status, s.Run.PauseReason = StatusPaused, "operator_pause"
+						return nil
+					}); err != nil {
+						t.Fatal(err)
 					}
 					result, err := store.PurgeRunWithOptions(parent, PurgeRunOptions{DeleteFiles: files})
 					if err != nil || !result.Permanent || result.CleanupWarning != "" {
