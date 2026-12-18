@@ -56,6 +56,8 @@ HTTP/API 优先使用 curl-cffi；原生 curl 可用于需要其参数或协议�
 
 ## 回归测试
 
+维护变更通过 GitHub Pull Request 运行 `.github/workflows/pr-tests.yml`。PR 检查包含 Go 全包隔离回归、进程恢复专项、`go vet` 和 Node 测试；逐包日志与 `results.json` 作为 Actions 产物保留 30 天。发布使用同轮 CI 构建的 Linux 二进制。后续回归在 PR 中执行，以下命令说明 CI 复用的运行器及专项参数。
+
 在已准备冻结工具运行时的 Linux/systemd 验收目录运行；输出目录放在源码之外：
 
 ```sh

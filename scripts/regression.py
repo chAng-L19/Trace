@@ -32,6 +32,7 @@ def main() -> int:
     parser.add_argument("--run", default=".")
     parser.add_argument("--skip", default="")
     parser.add_argument("--race", action="store_true")
+    parser.add_argument("--root-tests", action="store_true", help="run test binaries as root; compile as the caller")
     parser.add_argument("--timeout", default="35m")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -55,25 +56,28 @@ def main() -> int:
     go = shutil.which("go", path=env["PATH"])
     if go is None:
         parser.error("go executable not found in PATH")
-    listing = subprocess.check_output(
+    listing = subprocess.run(
         [go, "list", "-f", '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{"\t"}}{{.Dir}}{{end}}',
-         *(args.packages or ["./..."])], cwd=root, env=env, text=True,
+         *(args.packages or ["./..."])], cwd=root, env=env, text=True, capture_output=True,
     )
-    if not listing.strip():
+    (output / "packages.log").write_text(listing.stdout + listing.stderr)
+    listing.check_returncode()
+    if not listing.stdout.strip():
         parser.error("no test packages matched")
     results: list[Result] = []
 
     def run(package: str, phase: str, command: list[str], cwd: Path) -> int:
         log = output / f"{package.replace('/', '-')}-{phase}.log"
         unit = ["sudo", "-n", "systemd-run", "--quiet", "--wait", "--pipe", "--collect",
-                f"--uid={os.getuid()}", "-p", f"WorkingDirectory={cwd}",
+                f"--uid={0 if phase == 'test' and args.root_tests else os.getuid()}", "-p", f"WorkingDirectory={cwd}",
                 "-p", "MemoryMax=2G", "-p", "MemorySwapMax=0", "-p", "TasksMax=512"]
         if phase == "test":
             unit += ["-p", "Delegate=yes"]
         # Only test resources and frozen runtime paths cross the service boundary.
         forwarded = {
             "PATH", "HOME", "TMPDIR", "GOTOOLCHAIN", "GOPROXY", "GOSUMDB", "GOFLAGS",
-            "GOMAXPROCS", "GOMEMLIMIT", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE",
+            "GOPATH", "GOMODCACHE", "GOCACHE",
+            "GOMAXPROCS", "GOMEMLIMIT", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "LD_LIBRARY_PATH",
             "CLOAKBROWSER_BINARY_PATH", "CLOAKBROWSER_AUTO_UPDATE", "LIGHTPANDA_BINARY_PATH",
             "LIGHTPANDA_DISABLE_TELEMETRY", "TRACE_CONTROLLER_MEMORY_BYTES",
             "TRACE_CONTROLLER_PIDS", "TRACE_EXEC_AGGREGATE_MEMORY_BYTES",
@@ -102,9 +106,11 @@ def main() -> int:
         results.append(row)
         (output / "results.json").write_text(json.dumps([asdict(r) for r in results], indent=2) + "\n")
         print(f"{phase} {package}: exit={row.exit} {row.seconds}s {log}", flush=True)
+        if exit_code != 0:
+            print("\n".join(log.read_text(errors="replace").splitlines()[-80:]), flush=True)
         return exit_code
 
-    for line in listing.splitlines():
+    for line in listing.stdout.splitlines():
         if not line.strip():
             continue
         package, directory = line.split("\t")
