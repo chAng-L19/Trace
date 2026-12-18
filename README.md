@@ -54,6 +54,12 @@ HTTP/API 优先使用 curl-cffi；原生 curl 可用于需要其参数或协议�
 任务凭据通过已配置工具环境传给命令；工具环境中的 `TRACE_TASK_SECRET_*` 或凭据名称会作为脱敏来源。服务进程继承的任务变量须列入逗号分隔的 `TRACE_TASK_SECRET_ENVS`，这里列变量名。目标和交接使用环境变量引用，避免粘贴实际值；模型请求与新报告使用脱敏投影，原始证据与历史哈希保持原样。
 
 
+## 任务文件与临时目录
+
+`exec` 默认在 Store 的 `work-<RunID>` 中执行，本地工具未配置固定目录时也使用该目录。两者默认将 `TMPDIR`、`TMP`、`TEMP` 指向同一 Run 的 `.trace-tmp` 子目录；Worker 使用各自目录，重启后继续沿用。显式配置在本地工具 Manifest 中的环境变量仍优先，不改写原配置或模型命令。
+
+永久删除时勾选“删除独占工作目录（含任务专用临时目录）”，会连同 Worker 的这些目录一起删除；不勾选则保留。返回的 `workdirs_deleted` 是实际清理成功的独占工作目录数，清理失败沿用 `cleanup_warning` 回执。共享上传、原始输入、系统 `/tmp` 等目录外文件不在该选项的自动删除范围；硬编码 `/tmp/...` 或显式覆盖临时环境的工具仍可能把文件写到范围外，不能把 `TMPDIR` 当成文件系统隔离。
+
 ## 回归测试
 
 维护变更通过 GitHub Pull Request 运行 `.github/workflows/pr-tests.yml`。PR 检查包含 Go 全包隔离回归、进程恢复专项、`go vet` 和 Node 测试；逐包日志与 `results.json` 作为 Actions 产物保留 30 天。发布使用同轮 CI 构建的 Linux 二进制。后续回归在 PR 中执行，以下命令说明 CI 复用的运行器及专项参数。

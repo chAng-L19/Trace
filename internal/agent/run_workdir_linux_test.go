@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -276,5 +277,159 @@ func TestRunWorkdirMissingParentMatchesOS(t *testing.T) {
 	}
 	if _, err = os.Stat(filepath.Join(dir, "missing")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("missing parent synthesized", err)
+	}
+}
+
+func TestRunTemporaryFilesFollowOwnerAndPurge(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, files := range []bool{false, true} {
+			for _, mode := range []string{"exec", "local", "fixed-dir"} {
+				t.Run(fmt.Sprintf("%s/files=%t/%s", backend, files, mode), func(t *testing.T) {
+					t.Setenv("TMPDIR", t.TempDir())
+					t.Setenv("TMP", t.TempDir())
+					t.Setenv("TEMP", t.TempDir())
+					a, store := responsibilityAgent(t, backend, MockProvider{})
+					command := `printf '%s\n' "$TMPDIR" "$TMP" "$TEMP"; python3 -c 'import os, tempfile; fd, p = tempfile.mkstemp(); os.write(fd, b"scratch"); os.close(fd); print(p)'`
+					manifest := localtool.Manifest{Name: "scratch", Command: "/bin/sh", Args: []string{"-c", command}}
+					if mode == "fixed-dir" {
+						manifest.Dir = t.TempDir()
+					}
+					if mode != "exec" {
+						if err := a.AddLocalTools([]localtool.Manifest{manifest}); err != nil {
+							t.Fatal(err)
+						}
+					}
+					parent, child, other := createTestRun(t, a), createTestRun(t, a), createTestRun(t, a)
+					if _, err := store.Update(child, func(s *Snapshot) error {
+						s.Run.ParentRunID, s.Run.ParentTaskID = parent, "scratch-child"
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					paths := map[string]string{}
+					for _, id := range []string{parent, child, other} {
+						arguments, err := json.Marshal(map[string]string{"command": command})
+						if err != nil {
+							t.Fatal(err)
+						}
+						call := ToolCall{ID: "scratch", Name: "exec", Arguments: string(arguments)}
+						if mode != "exec" {
+							call.Name, call.Arguments = manifest.StableID(), `{}`
+						}
+						responsibilityPending(t, a, id, call)
+						snap, err := a.executePendingTool(context.Background(), id, call)
+						if err != nil || len(snap.Actions) != 1 || snap.Actions[0].Result == nil {
+							t.Fatalf("execute scratch: %v", err)
+						}
+						result := snap.Actions[0].Result
+						lines := strings.Split(strings.TrimSpace(result.Stdout), "\n")
+						dir, err := store.workdirPath(id)
+						if err != nil {
+							t.Fatal(err)
+						}
+						want := filepath.Join(dir, ".trace-tmp")
+						if result.ExitCode != 0 || len(lines) != 4 {
+							t.Fatalf("temporary file creation: %+v", result)
+						}
+						for _, value := range lines[:3] {
+							if value != want {
+								t.Fatalf("temporary environment = %q; want %q", value, want)
+							}
+						}
+						paths[id] = lines[3]
+						if filepath.Dir(lines[3]) != want {
+							t.Fatalf("Python tempfile escaped Run owner: %s", lines[3])
+						}
+						requireWorkdirContent(t, lines[3], "scratch")
+						info, err := os.Stat(want)
+						if err != nil || info.Mode().Perm() != 0700 {
+							t.Fatalf("temporary directory permissions: %v %v", info, err)
+						}
+					}
+					result, err := store.PurgeRunWithOptions(parent, PurgeRunOptions{DeleteFiles: files})
+					if err != nil || !result.Permanent || result.CleanupWarning != "" {
+						t.Fatalf("purge: %+v %v", result, err)
+					}
+					for _, id := range []string{parent, child} {
+						if files {
+							if _, err := os.Lstat(paths[id]); !errors.Is(err, os.ErrNotExist) {
+								t.Fatalf("owned scratch survived: %s %v", paths[id], err)
+							}
+						} else {
+							requireWorkdirContent(t, paths[id], "scratch")
+						}
+					}
+					if files && result.WorkdirsDeleted != 2 || !files && result.WorkdirsDeleted != 0 {
+						t.Fatalf("wrong cleanup receipt: %+v", result)
+					}
+					requireWorkdirContent(t, paths[other], "scratch")
+				})
+			}
+		}
+	}
+}
+
+func TestRunTempDirectoryRejectsExternalSymlink(t *testing.T) {
+	a, store := newTestAgent(t, successProvider{})
+	id := createTestRun(t, a)
+	dir, err := store.ensureRunWorkdir(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	external := t.TempDir()
+	if err := os.Symlink(external, filepath.Join(dir, ".trace-tmp")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := store.ensureRunProcessDirectories(id); err == nil {
+		t.Fatal("accepted another owner's directory as Run scratch")
+	}
+	entries, err := os.ReadDir(external)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("external temporary directory changed: %v %v", entries, err)
+	}
+}
+
+func TestRunTemporaryDirectoryReopenAndOperatorOverride(t *testing.T) {
+	a, store := newTestAgent(t, successProvider{})
+	id := createTestRun(t, a)
+	dir, temp, err := store.ensureRunProcessDirectories(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(temp, "before-reopen")
+	if err := os.WriteFile(marker, []byte("persisted scratch"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewStore(store.root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := reopened.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	otherDir, otherTemp, err := reopened.ensureRunProcessDirectories(id)
+	if err != nil || otherDir != dir || otherTemp != temp {
+		t.Fatalf("reopened scratch owner changed: %s %s %v", otherDir, otherTemp, err)
+	}
+	requireWorkdirContent(t, marker, "persisted scratch")
+	external := t.TempDir()
+	manifest := localtool.Manifest{Name: "operator-scratch", Command: "/bin/sh", Args: []string{"-c", `printf '%s\n' "$TMPDIR" "$TMP" "$TEMP" "$OPERATOR_VALUE"`}, Env: map[string]string{"TMPDIR": external, "TMP": external, "TEMP": external, "OPERATOR_VALUE": "preserved"}}
+	if err := a.AddLocalTools([]localtool.Manifest{manifest}); err != nil {
+		t.Fatal(err)
+	}
+	call := ToolCall{ID: "operator-scratch", Name: manifest.StableID(), Arguments: `{}`}
+	responsibilityPending(t, a, id, call)
+	snap, err := a.executePendingTool(context.Background(), id, call)
+	if err != nil || len(snap.Actions) != 1 || snap.Actions[0].Result == nil {
+		t.Fatalf("operator scratch: %v", err)
+	}
+	result := snap.Actions[0].Result
+	if result.ExitCode != 0 || result.Stdout != external+"\n"+external+"\n"+external+"\npreserved\n" {
+		t.Fatalf("operator environment overwritten: %+v", result)
+	}
+	if manifest.Env["TMPDIR"] != external {
+		t.Fatal("manifest configuration mutated")
 	}
 }
