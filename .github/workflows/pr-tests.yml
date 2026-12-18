@@ -34,7 +34,7 @@ jobs:
       # Match the project's delegated cgroup test runner: one package at a time,
       # resource-owner tests run in cgroup mode; only the explicit process-group
       # /proc visibility test is run separately with root visibility below.
-      - name: Download Go modules`n        run: go mod download`n      - name: Download Go modules
+      - name: Download Go modules
         run: go mod download
       - name: Go tests in delegated cgroups
         env:
