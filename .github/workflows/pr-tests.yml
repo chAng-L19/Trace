@@ -34,7 +34,7 @@ jobs:
       # Match the project's delegated cgroup test runner: one package at a time,
       # resource-owner tests run in cgroup mode; only the explicit process-group
       # /proc visibility test is run separately with root visibility below.
-      - name: Go tests in delegated cgroups
+      - name: Download Go modules`n        run: go mod download`n      - name: Go tests in delegated cgroups
         env:
           PYTHONPATH: ${{ github.workspace }}/runtime/site-packages
         run: python scripts/regression.py --output "$RUNNER_TEMP/trace-go-regression" --skip '^TestExecRecoveryProcessGroupCrashNoReplay$'
@@ -53,3 +53,4 @@ jobs:
           node-version: 22
       - name: Node tests
         run: node --test internal/web/*_test.mjs
+
