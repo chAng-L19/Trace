@@ -414,6 +414,23 @@ func TestRunTemporaryDirectoryReopenAndOperatorOverride(t *testing.T) {
 		t.Fatalf("reopened scratch owner changed: %s %s %v", otherDir, otherTemp, err)
 	}
 	requireWorkdirContent(t, marker, "persisted scratch")
+	a, err = New(reopened, successProvider{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed := localtool.Manifest{Name: "resumed-scratch", Command: "python3", Args: []string{"-I", "-c", "import tempfile; print(tempfile.gettempdir())"}}
+	if err := a.AddLocalTools([]localtool.Manifest{resumed}); err != nil {
+		t.Fatal(err)
+	}
+	resumedCall := ToolCall{ID: "resumed-scratch", Name: resumed.StableID(), Arguments: `{}`}
+	responsibilityPending(t, a, id, resumedCall)
+	snap, err := a.executePendingTool(context.Background(), id, resumedCall)
+	if err != nil || len(snap.Actions) != 1 || snap.Actions[0].Result == nil {
+		t.Fatalf("resumed scratch: %v", err)
+	}
+	if result := snap.Actions[0].Result; result.ExitCode != 0 || strings.TrimSpace(result.Stdout) != temp {
+		t.Fatalf("resumed Python tempfile changed owner: %+v", result)
+	}
 	external := t.TempDir()
 	manifest := localtool.Manifest{Name: "operator-scratch", Command: "/bin/sh", Args: []string{"-c", `printf '%s\n' "$TMPDIR" "$TMP" "$TEMP" "$OPERATOR_VALUE"`}, Env: map[string]string{"TMPDIR": external, "TMP": external, "TEMP": external, "OPERATOR_VALUE": "preserved"}}
 	if err := a.AddLocalTools([]localtool.Manifest{manifest}); err != nil {
@@ -421,11 +438,11 @@ func TestRunTemporaryDirectoryReopenAndOperatorOverride(t *testing.T) {
 	}
 	call := ToolCall{ID: "operator-scratch", Name: manifest.StableID(), Arguments: `{}`}
 	responsibilityPending(t, a, id, call)
-	snap, err := a.executePendingTool(context.Background(), id, call)
-	if err != nil || len(snap.Actions) != 1 || snap.Actions[0].Result == nil {
+	snap, err = a.executePendingTool(context.Background(), id, call)
+	if err != nil || len(snap.Actions) != 2 || snap.Actions[1].Result == nil {
 		t.Fatalf("operator scratch: %v", err)
 	}
-	result := snap.Actions[0].Result
+	result := snap.Actions[1].Result
 	if result.ExitCode != 0 || result.Stdout != external+"\n"+external+"\n"+external+"\npreserved\n" {
 		t.Fatalf("operator environment overwritten: %+v", result)
 	}
