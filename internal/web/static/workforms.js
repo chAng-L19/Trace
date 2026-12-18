@@ -15,7 +15,7 @@ export function resultPanel(snap){
   if(reportText(r.report).trim())summary=JSON.stringify({trace_report:r.report});
   const reason=r.terminal_reason||snap.run.pause_reason||snap.run.error||'运行尚未产生结果';
   const reasons={'run has not produced a verified final result':'运行尚未产生已验证的最终结果','operator cancelled run':'用户已取消运行','model reply completed; target success has not been verified':'模型回合结束；目标成功尚未验证','tool results remain unresolved':'仍有工具调用结果待处理','child worker completion or cleanup remains unresolved':'子任务结束或清理状态仍待核对','planned tasks remain unresolved':'计划中仍有任务未完成','structured result reports failure':'结构化结果报告失败','structured success marker and referenced execution evidence verified':'结构化成功标记及其执行证据已验证','success claim has missing, invalid or unsupported evidence':'成功声明缺少有效证据支持','structured result reports incomplete work':'结构化结果报告工作尚未完成','persisted success predicate has not matched execution evidence':'已保存的成功条件尚未匹配执行证据','persisted stdout-contains success predicate matched verified execution evidence':'成功条件已匹配经过验证的执行输出','time budget exhausted':'累计运行时间预算已用尽','model request budget exhausted':'模型请求预算已用尽','tool action budget exhausted':'工具动作预算已用尽'};
-  return `<section class="result-panel"><div class="buttons">${reportDownloads(snap)}${btn('export','完整 JSON ↓','data-format="json"')}${btn('export','证据 JSON ↓','data-format="evidence"')}</div><div class="section-label">运行结论 <span>${status(r.status)}</span></div>${summaryLabel?`<p class="note">${esc(summaryLabel)}</p>`:''}<div class="result-summary">${messageBody({id:'run-result-'+snap.run.id,content:summary})}</div><dl class="result-meta"><dt>Run 状态</dt><dd>${status(snap.run.status)}</dd><dt>业务结果</dt><dd>${status(r.status)}</dd><dt>登记答案</dt><dd>${Object.hasOwn(r,'answers')?(r.answers||[]).length:'未记录'}</dd><dt>结束 / 等待原因</dt><dd title="${esc(reason)}">${esc(reasons[reason]||reason)}</dd><dt>清理状态</dt><dd>${status(cleanup)}${cleanup==='unknown'?' · 尚无清理验证结论，运行结束不代表清理完成。':''}</dd><dt>外部接受回执</dt><dd>未作自动判定。请核对 <a href="${esc(runLink(snap.run.id,{tab:'events'}))}">原始事件 / Action 输出</a>；结算与清理不是外部接受。</dd></dl>${(r.answers||[]).map(a=>`<article class="answer"><header><b>${esc(a.title||({answer:'结论',flag:'结果标记'}[a.kind]||'结论条目'))}</b>${status(a.verified?'verified':'unverified')}</header>${a.summary?`<p>${esc(a.summary)}</p>`:''}<pre>${esc(a.value)}</pre><div class="buttons">${evidenceLinks(a.evidence_ids)}</div></article>`).join('')}<div class="buttons">${evidenceLinks(r.evidence_ids)}</div>${r.reproduction_steps?.length?`<details class="request-details" open><summary>复现步骤 / ${r.reproduction_steps.length}</summary><ol>${r.reproduction_steps.map(step=>`<li>${esc(step)}</li>`).join('')}</ol></details>`:''}${verificationPanel(snap)}</section>`;
+  return `<section class="result-panel"><div class="buttons">${reportDownloads(snap)}${btn('export','完整 JSON ↓','data-format="json"')}${btn('export','证据 JSON ↓','data-format="evidence"')}</div><div class="section-label">运行结论 <span>${status(r.status)}</span></div>${summaryLabel?`<p class="note">${esc(summaryLabel)}</p>`:''}<div class="result-summary">${messageBody({id:'run-result-'+snap.run.id,content:summary})}</div><dl class="result-meta"><dt>记录状态</dt><dd>${status(snap.run.status)}</dd><dt>业务结果</dt><dd>${status(r.status)}</dd><dt>登记答案</dt><dd>${Object.hasOwn(r,'answers')?(r.answers||[]).length:'未记录'}</dd><dt>结束 / 等待原因</dt><dd title="${esc(reason)}">${esc(reasons[reason]||reason)}</dd><dt>清理状态</dt><dd>${status(cleanup)}${cleanup==='unknown'?' · 尚无清理验证结论，运行结束不代表清理完成。':''}</dd><dt>外部接受回执</dt><dd>未作自动判定。请核对 <a href="${esc(runLink(snap.run.id,{tab:'events'}))}">原始事件 / Action 输出</a>；结算与清理不是外部接受。</dd></dl>${(r.answers||[]).map(a=>`<article class="answer"><header><b>${esc(a.title||({answer:'结论',flag:'结果标记'}[a.kind]||'结论条目'))}</b>${status(a.verified?'verified':'unverified')}</header>${a.summary?`<p>${esc(a.summary)}</p>`:''}<pre>${esc(a.value)}</pre><div class="buttons">${evidenceLinks(a.evidence_ids)}</div></article>`).join('')}<div class="buttons">${evidenceLinks(r.evidence_ids)}</div>${r.reproduction_steps?.length?`<details class="request-details" open><summary>复现步骤 / ${r.reproduction_steps.length}</summary><ol>${r.reproduction_steps.map(step=>`<li>${esc(step)}</li>`).join('')}</ol></details>`:''}${verificationPanel(snap)}</section>`;
 }
 
 export function budgetPanel(run){
@@ -68,7 +68,77 @@ export function mcpTools(config,tools,index){
   const m=config.mcp[index],items=toolIndex(tools).mcp.get(m.name)||[];
   return `<div class="toolbar"><div>${btn('mcp-detail','← 服务详情',`data-index="${index}" data-service="${esc(m.name)}"`)}</div><label>搜索 ${esc(m.name)} 的工具<input id="service-tool-filter" type="search" placeholder="名称、用途或接口 ID…"></label><span id="service-tool-count" class="note">${items.length} 个接口</span></div><div class="service-tools" data-name="${esc(m.name)}">${m.disabled?'<p class="note">服务已禁用，目录未加载。</p>':items.map(({t,i,search})=>`<button class="tool-card" data-service-search="${esc(search)}" data-action="tool-detail" data-index="${i}" data-mcp-index="${index}" data-service="${esc(m.name)}" data-tool-name="${esc(t.definition.function.name)}"><h3>${esc(t.local_name||t.remote_name||t.definition.function.name)}</h3><p>${esc(t.definition.function.description)}</p><small class="mono">${esc(t.definition.function.name)}</small></button>`).join('')||'<p class="note">此服务当前未发现工具接口。</p>'}</div><p id="service-tool-empty" class="empty" hidden>没有匹配的工具接口；调整搜索条件后重试。</p>`;
 }
-export function mcpForm(config,tools=[],statuses=[]){const groups=toolIndex(tools).mcp;return `<section class="mcp-management"><div class="section-label">MCP 服务 <span>${(config.mcp||[]).length} 个服务</span></div><div class="mcp-services"><button class="mcp-add" type="button" data-action="mcp-new"><b>＋</b><span>添加 MCP 服务</span></button>${(config.mcp||[]).map((m,i)=>`<article class="mcp-service" data-integration-kind="mcp" data-integration-search="${esc([m.name,m.description,m.github_url,m.local_path,...(groups.get(m.name)||[]).map(entry=>entry.search)].join(' ').toLowerCase())}"><button type="button" class="skill-title" data-action="mcp-detail" data-index="${i}" data-service="${esc(m.name)}" aria-label="查看 ${esc(m.name)} 服务详情"><header><b>${esc(m.name)}</b><span class="badge">${m.url?'HTTP':'STDIO'}</span></header><p>${esc(mcpDescription(m))}</p></button><footer><label class="availability-switch"><input type="checkbox" role="switch" data-switch data-action="mcp-toggle" data-index="${i}" data-service="${esc(m.name)}" ${m.disabled?'':'checked'} aria-label="${esc(m.name)} 服务启用"><span>${m.disabled?'启用服务':'停用服务'}</span></label><span class="status ${m.disabled?'unknown':'enabled'}">${m.disabled?'已禁用':'已启用 · '+esc(mcpStateLabel(statuses.find(item=>item.name===m.name)?.connection?.state))}</span><span class="note">${m.disabled?'目录未加载':`${(groups.get(m.name)||[]).length} 个工具接口`}</span></footer></article>`).join('')}</div><p class="empty catalog-empty" data-integration-empty="mcp" ${(config.mcp||[]).length?'hidden':''}>${(config.mcp||[]).length?'没有匹配的 MCP 服务；调整搜索条件后重试。':'尚未配置 MCP 协议服务；浏览器扩展见下方。'}</p><p class="note">服务卡片开关控制启用 / 停用；检测连接不改变启用状态。变更前请暂停运行和 Worker。</p></section>`}
+// ARTEX dd57f6b system/mcp: one service per card, separate switch and protocol status.
+export function mcpForm(config,tools=[],statuses=[]){
+  const services=config.mcp||[],groups=toolIndex(tools).mcp;
+  const states=new Map(statuses.map(row=>[row.name,row.connection?.state]));
+  const enabled=services.filter(m=>!m.disabled).length;
+  return `<section class="mcp-management"><div class="section-label">MCP 服务 <span>${services.length} 个服务 · ${enabled} 个已启用</span></div>
+    <div class="mcp-services"><button class="mcp-add" type="button" data-action="mcp-new"><b>＋</b><span>添加 MCP 服务</span><small>手动连接 · JSON · GitHub</small></button>
+    ${services.map((m,i)=>{
+      const transport=m.url?'HTTP':'STDIO',entries=groups.get(m.name)||[],state=states.get(m.name);
+      const attrs=`data-index="${i}" data-service="${esc(m.name)}"`;
+      const search=[m.name,transport,m.description,m.github_url,m.local_path,...entries.map(entry=>entry.search)].join(' ').toLowerCase();
+      const tone=m.disabled?'unknown':state==='connected'?'success':state==='failed'?'failed':'unknown';
+      return `<article class="mcp-service" data-integration-kind="mcp" data-integration-search="${esc(search)}"><button type="button" class="skill-title" data-action="mcp-detail" ${attrs} aria-label="查看 ${esc(m.name)} 服务详情与接口">
+        <header><b>${esc(m.name)}</b><span class="badge">${transport}</span></header><p>${esc(mcpDescription(m))}</p>
+        <span class="mcp-observation"><span class="status ${tone}">${m.disabled?'已禁用':esc(mcpStateLabel(state))}</span><span>${m.disabled?'目录未加载':`${entries.length} 个工具接口`}</span></span>
+      </button><footer>
+        <label class="availability-switch"><input type="checkbox" role="switch" data-switch data-action="mcp-toggle" ${attrs} ${m.disabled?'':'checked'} aria-label="${esc(m.name)} 服务启用" title="${m.disabled?'启用服务':'停用服务'}"><span>${m.disabled?'已停用':'已启用'}</span></label>
+        ${btn('mcp-edit','编辑连接',attrs+` aria-label="编辑 ${esc(m.name)} 连接"`)}
+      </footer></article>`;
+    }).join('')}</div>
+    <p class="empty catalog-empty" data-integration-empty="mcp" ${services.length?'hidden':''}>${services.length?'没有匹配的 MCP 服务；调整搜索条件后重试。':'尚未配置 MCP 协议服务；浏览器扩展见下方。'}</p>
+    <p class="note">点击服务查看协议状态和工具接口。开关直接保存，停用保留配置；变更前请暂停运行和 Worker。</p>
+  </section>`;
+}
+
+// cc-switch 9bdb797 mcpDraft.recognizePaste, adapted to Trace's single connection form.
+export function parseMCPPaste(text){
+  let value;
+  try{value=JSON.parse(text)}catch{throw new Error('MCP JSON 格式有误，请检查引号、括号和逗号。')}
+  const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+  const single=items=>{
+    if(items.length!==1)throw new Error('一次填入一个 MCP 服务。批量配置请使用目录下方的 JSON 编辑器。');
+    return items[0];
+  };
+  if(object(value?.mcpServers)){
+    const [name,server]=single(Object.entries(value.mcpServers));value={...server,name};
+  }else if(Array.isArray(value?.mcp)||Array.isArray(value))value=single(value.mcp||value);
+  if(!object(value)||!!value.url===!!value.command)throw new Error('请提供一个 MCP 服务，填写 url 或 command 其中一项。');
+  // cc-switch mcpDraft.normalizeSpec; Trace persists dir rather than cwd.
+  for(const [alias,field] of [['cwd','dir'],['http_headers','headers']]){
+    if(!(alias in value))continue;
+    const left=value[alias],right=value[field];
+    const same=left===right||object(left)&&object(right)&&Object.keys(left).length===Object.keys(right).length&&Object.entries(left).every(([key,v])=>Object.hasOwn(right,key)&&v===right[key]);
+    if(field in value&&!same)throw new Error(`${alias} 与 ${field} 冲突，请核对后再填入。`);
+    value[field]=left;delete value[alias];
+  }
+  const transport=value.type||value.transport;
+  if(transport&&!(value.url?['http','streamable-http'].includes(transport):transport==='stdio'))throw new Error('仅支持 stdio 和 Streamable HTTP，请核对连接方式。');
+  const line=v=>typeof v==='string'&&!/[\r\n]/.test(v);
+  if(['name','url','command','dir','github_url','local_path'].some(k=>k in value&&!line(value[k]))||'description' in value&&typeof value.description!=='string')throw new Error('MCP 连接字段须为单行文本，简介须为文本。');
+  if(['enabled','disabled'].some(k=>k in value&&typeof value[k]!=='boolean'))throw new Error('enabled 和 disabled 须为布尔值。');
+  if('enabled' in value){
+    if(value.enabled===value.disabled)throw new Error('enabled 与 disabled 冲突，请核对服务启停状态。');
+    value.disabled=!value.enabled;delete value.enabled;
+  }
+  if('args' in value&&(!Array.isArray(value.args)||value.args.some(v=>typeof v!=='string')))throw new Error('args 应为字符串数组。');
+  for(const key of ['headers','env']){
+    if(key in value&&(!object(value[key])||Object.entries(value[key]).some(([k,v])=>!line(k)||!k.trim()||k.includes('=')||!line(v))))throw new Error(`${key} 应为名称与单行文本值组成的对象。`);
+  }
+  if(value.url?(value.env||value.args||value.dir):value.headers)throw new Error('请勿混用 stdio 参数与 HTTP 请求头。');
+  return value;
+}
+
+export function fillMCPEditor(m,editing,get=id=>document.getElementById(id)){
+  get('mcp-original').value=editing?JSON.stringify(m):'';
+  get('mcp-source').value='connect';get('mcp-transport').value=m.url?'http':'stdio';
+  for(const field of ['name','description','command','dir','url','github_url','local_path'])get('mcp-'+field).value=m[field]||'';
+  get('mcp-args').value=JSON.stringify(m.args||[],null,2);
+  for(const field of ['env','headers'])get('mcp-'+field).value=Object.entries(m[field]||{}).map(([k,v])=>k+'='+v).join('\n');
+  get('mcp-name').readOnly=editing;get('mcp-enabled').checked=!m.disabled;
+}
 
 export function readMCP(form,config){
   const v=id=>form.querySelector('#'+id).value,lines=id=>v(id).split('\n').filter(line=>line.trim());
@@ -76,7 +146,12 @@ export function readMCP(form,config){
   const name=v('mcp-name').trim(),original=form.querySelector('#mcp-original')?.value||'',existing=config.mcp?.find(item=>item.name===name);
   if(existing&&!original)throw new Error('同名 MCP 服务已存在，请从服务详情进入编辑连接。');
   if(original&&JSON.stringify(existing)!==original)throw new Error('此服务配置已变化，请重新打开编辑连接后保存。');
-  const m={...existing,...(v('mcp-transport')==='http'?{name,url:v('mcp-url').trim(),headers:pairs('mcp-headers')}:{name,command:v('mcp-command').trim(),args:lines('mcp-args'),dir:v('mcp-dir').trim(),env:pairs('mcp-env')})};
+  let args=[];
+  if(v('mcp-transport')!=='http'){
+    try{args=JSON.parse(v('mcp-args').trim()||'[]')}catch{throw new Error('启动参数应为 JSON 字符串数组。')}
+    if(!Array.isArray(args)||args.some(arg=>typeof arg!=='string'))throw new Error('启动参数应为 JSON 字符串数组。');
+  }
+  const m={...existing,...(v('mcp-transport')==='http'?{name,url:v('mcp-url').trim(),headers:pairs('mcp-headers')}:{name,command:v('mcp-command').trim(),args,dir:v('mcp-dir').trim(),env:pairs('mcp-env')})};
   for(const key of v('mcp-transport')==='http'?['command','args','env','dir']:['url','headers'])delete m[key];
   m.github_url=(v('mcp-github_url')||'').trim();m.local_path=(v('mcp-local_path')||'').trim();
   m.description=v('mcp-description').trim();m.disabled=!form.querySelector('#mcp-enabled').checked;
@@ -113,5 +188,37 @@ export function pendingTools(snap,tools=[]){
   if(!calls.length)return '';
   return `<details class="pending-tools" open><summary>需要核对的调用 · ${calls.length}</summary>${snap.run.execution_active===false?'<p class="note">当前未在工作台运行；点击“恢复运行”继续处理待核对结果。</p>':''}${calls.map(call=>`<p class="note">${esc(call.name)} · ${call.status==='uncertain'?`执行状态或部分操作结果尚待核对；不会自动重放，${snap.run.execution_active===false?'恢复运行后继续处理。':'Agent 会继续处理。'}`:'工具未接入当前目录，等待实际结果。'}</p>${callDiagnostics(call)}${!call.result?.diagnostic&&call.result?.worker_resource_limit?`<p class="inline-error">${esc(resourceLimitReason(call.result.worker_resource_limit))}</p>`:''}${call.result?.error?`<p class="note">${esc(call.result.error)}</p>`:''}${btn('action-detail','调用详情',`data-id="${esc(call.call_id)}" data-request="${esc(call.request_id||'')}"`)}${call.status==='uncertain'?'<p class="note">打开调用详情查看原始输出；补充观测是可选项，原始错误保留且不会重放原调用。</p>':`<pre>${esc(`trace tool ${snap.run.id} ${call.call_id} "实际结果文本"`)}</pre>`}`).join('')}</details>`;
 }
-export function mcpEditor(){return `<div id="mcp-editor"><label class="section-gap">接入来源<select id="mcp-source"><option value="connect">连接已有服务</option><option value="github">从 GitHub 下载源码并接入</option></select></label><div data-mcp-source="connect"><p class="note">连接服务端已可运行的程序或 HTTP 服务，不下载源码。</p><form id="mcp-form" class="field-stack"><input id="mcp-original" type="hidden" value=""><div class="form-row">${field('mcp-name','连接名称','',true)}<label>连接方式<select id="mcp-transport"><option value="stdio">本地程序（stdio）</option><option value="http">HTTP 服务</option></select></label></div><label>服务简介<textarea id="mcp-description" placeholder="简述此服务提供的能力（可选）"></textarea></label><label class="checkbox-label"><input id="mcp-enabled" type="checkbox" checked>启用服务（取消勾选会保留连接配置）</label><div data-mcp-stdio class="field-stack">${field('mcp-command','程序路径或命令（例如 node / uvx）')}<label>启动参数，每行一个<textarea id="mcp-args" placeholder="C:\\tools\\server.js"></textarea></label>${field('mcp-dir','工作目录（可选）')}<label>环境变量，每行 NAME=value<textarea id="mcp-env" spellcheck="false"></textarea></label></div><div data-mcp-http class="field-stack" hidden>${field('mcp-url','服务 URL')}<label>HTTP 请求头，每行 Name=value<textarea id="mcp-headers" spellcheck="false" placeholder="Authorization=Bearer …"></textarea></label></div><div class="form-row">${field('mcp-github_url','GitHub 来源（可选）')}${field('mcp-local_path','本地项目路径（可选）')}</div><p class="note">保存启用服务时会实际连接并加载工具。GitHub 来源仅作记录，填写链接不会下载项目。保留 [stored secret] 表示沿用已保存密钥。</p><div class="buttons"><button class="primary">保存服务</button>${btn('dialog-cancel','取消')}</div></form></div><div data-mcp-source="github" hidden>${integrationImport('mcp',true)}</div></div>`}
-
+export function mcpEditor(){
+  return `<div id="mcp-editor">
+    <label class="mcp-source-choice">接入来源<select id="mcp-source"><option value="connect">连接已有服务</option><option value="json">粘贴 JSON 配置</option><option value="github">从 GitHub 下载源码并接入</option></select></label>
+    <div data-mcp-source="json" class="field-stack" hidden>
+      <label>单个 MCP 服务<textarea id="mcp-paste" class="editor" spellcheck="false" autocomplete="off" placeholder='{"mcpServers":{"docs":{"url":"https://example.org/mcp"}}}'></textarea></label>
+      <p class="note">支持单个服务对象、mcpServers 或 mcp 数组中的一项。填入会替换当前表单，可核对后再保存。保存前不会连接。</p>
+      <div class="buttons">${btn('mcp-fill','填入连接表单')}</div>
+    </div>
+    <div data-mcp-source="connect"><form id="mcp-form" class="field-stack" autocomplete="off">
+      <input id="mcp-original" type="hidden" value="">
+      <div class="form-row">${field('mcp-name','连接名称','',true)}<label>连接方式<select id="mcp-transport"><option value="stdio">本地程序 · stdio</option><option value="http">Streamable HTTP</option></select></label></div>
+      <div data-mcp-stdio class="field-stack mcp-transport-fields">
+        ${field('mcp-command','服务端程序路径或命令')}
+        <label>启动参数 · JSON 字符串数组<textarea id="mcp-args" spellcheck="false" rows="2" placeholder='["-y", "package-name"]'>[]</textarea></label>
+        ${field('mcp-dir','工作目录（可选）')}
+        <label>环境变量 · 每行 NAME=value<textarea id="mcp-env" rows="2" spellcheck="false"></textarea></label>
+      </div>
+      <div data-mcp-http class="field-stack mcp-transport-fields" hidden>
+        ${field('mcp-url','服务 URL')}
+        <label>HTTP 请求头 · 每行 Name=value<textarea id="mcp-headers" rows="2" spellcheck="false"></textarea></label>
+      </div>
+      <p class="note">保留 [stored secret] 沿用已保存的值；删除整行会移除该项。</p>
+      <label>服务简介（可选）<textarea id="mcp-description" rows="2" placeholder="描述服务用途，便于搜索"></textarea></label>
+      <details class="mcp-source-record"><summary>项目来源（可选）</summary><div class="form-row">${field('mcp-github_url','GitHub 项目链接')}${field('mcp-local_path','服务端项目路径')}</div><p class="note">此处只记录来源，不下载项目。</p></details>
+      <div class="mcp-save-row">
+        <label class="availability-switch"><input id="mcp-enabled" role="switch" type="checkbox" checked>保存后启用</label>
+        <div class="buttons">${btn('dialog-cancel','取消')}<button type="submit" class="primary">保存服务</button></div>
+      </div>
+      <p class="note mcp-save-hint">启用时连接服务并读取目录，停用仅保留配置。变更前请暂停运行和 Worker。</p>
+      <p data-form-feedback="true" role="status"></p>
+    </form></div>
+    <div data-mcp-source="github" hidden>${integrationImport('mcp',true)}</div>
+  </div>`;
+}

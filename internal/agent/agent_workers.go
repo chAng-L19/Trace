@@ -246,14 +246,15 @@ func (a *Agent) runChildOperation(parent context.Context, id string, w AgentWork
 	})
 	if settleErr == nil {
 		_, settleErr = a.store.Update(id, func(s *Snapshot) error {
-			if err := a.applyWorkerSettlementLocked(s, w); err != nil {
+			latest, err := a.store.loadLocked(w.RunID)
+			if err != nil {
 				return err
 			}
-			latest, err := a.store.loadLocked(w.RunID)
-			if err == nil {
-				child = latest
+			if err := a.applyLoadedWorkerSettlementLocked(s, w, &latest); err != nil {
+				return err
 			}
-			return err
+			child = latest
+			return nil
 		})
 	}
 	if settleErr != nil {
@@ -274,6 +275,10 @@ func (a *Agent) waitWorkers(ctx context.Context, id string, seconds int, reason 
 }
 
 func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, reason *string, baseline *Observation) (Snapshot, error) {
+	return a.waitWorkerEvents(ctx, id, seconds, reason, baseline, false)
+}
+
+func (a *Agent) waitWorkerEvents(ctx context.Context, id string, seconds int, reason *string, baseline *Observation, continued bool) (Snapshot, error) {
 	if int64(seconds) > maxBudgetSeconds {
 		return Snapshot{}, fmt.Errorf("worker wait seconds exceeds duration range (%d)", maxBudgetSeconds)
 	}
@@ -397,6 +402,17 @@ func (a *Agent) waitWorkersSince(ctx context.Context, id string, seconds int, re
 				for _, m := range parent.WorkerMessages {
 					changed = changed || (m.To == w.ID && workerMessageWakes(m))
 				}
+			}
+		}
+		// Only the builtin participates in an existing continuous selection.
+		// Public WaitWorkers stays observational, including on a reopened Run.
+		if continued {
+			started, err := a.continueObservedFrontier(ctx, ctx, snap)
+			if err != nil {
+				return Snapshot{}, err
+			}
+			if started {
+				return load("state_changed")
 			}
 		}
 		if !changed {
@@ -636,6 +652,8 @@ func (a *Agent) RecoverWorkers(id string) (Snapshot, error) {
 	return a.recoverWorkersLocked(id, map[string]bool{})
 }
 
+var errWorkerRecoveryUnchanged = errors.New("worker recovery unchanged")
+
 // Locks follow the durable worker tree from parent to child. Recursion runs
 // outside Store transactions; every application below rechecks current identity.
 func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snapshot, error) {
@@ -700,8 +718,10 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 			}
 		}
 	}
-	var attempted []AgentWorker
+	var attempted, confirmed []AgentWorker
+	var unchanged *Snapshot
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
+		through := s.Run.EventSeq
 		for i := range s.Plan.Tasks {
 			t := &s.Plan.Tasks[i]
 			if !taskAwaitingWorkerSettlement(s, *t) {
@@ -730,7 +750,7 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 				}
 				if current != nil && child.WorkerSettlement.matches(id, *current) && child.WorkerSettlement.CleanupStatus == "completed" {
 					attempted = append(attempted, *current)
-					if err := a.applyWorkerSettlementLocked(s, *current); err != nil {
+					if err := a.applyLoadedWorkerSettlementLocked(s, *current, &child); err != nil {
 						return err
 					}
 					continue
@@ -745,9 +765,36 @@ func (a *Agent) recoverWorkersLocked(id string, visiting map[string]bool) (Snaps
 				addEvent(s, "worker_lease_expired", "过期 worker 待核对，未重放", map[string]string{"task_id": t.ID, "worker_id": t.WorkerID})
 			}
 		}
+		// Settlement and expiry append events; a descendant alone may change.
+		if s.Run.EventSeq == through {
+			unchanged = s
+			for _, w := range s.Workers {
+				pending := a.workerSettlementError(id, w)
+				if pending == nil {
+					continue
+				}
+				if !errors.Is(pending, ErrSnapshotPublished) {
+					return &workerSettlementPendingError{err: pending}
+				}
+				confirmed = append(confirmed, w)
+			}
+			if err := a.store.confirmSnapshotPublicationLocked(); err != nil {
+				return err
+			}
+			return errWorkerRecoveryUnchanged
+		}
 		refreshFrontier(&s.Plan)
 		return nil
 	})
+	if err == errWorkerRecoveryUnchanged {
+		for _, w := range confirmed {
+			a.recordWorkerSettlementError(id, w, nil)
+		}
+		return *unchanged, nil
+	}
+	if unchanged != nil {
+		return *unchanged, err
+	}
 	for _, w := range attempted {
 		a.recordWorkerSettlementError(id, w, err)
 	}

@@ -100,7 +100,7 @@ func TestWebSavedConfigurationUsedByCLI(t *testing.T) {
 	if err := os.WriteFile(promptPath, []byte("saved configuration prompt"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	manifest := localtool.Manifest{Name: "saved-local", Command: "saved-command", Args: []string{"{{value}}"}, Dir: root, Env: map[string]string{"TOKEN": "saved-local-key"}, TimeoutSeconds: 12, CancelGraceSeconds: 2}
+	manifest := localtool.Manifest{Name: "saved-local", Command: filepath.Join(root, "saved-command"), Args: []string{"{{value}}"}, Dir: root, Env: map[string]string{"TOKEN": "saved-local-key"}, TimeoutSeconds: 12, CancelGraceSeconds: 2}
 	c := web.Config{
 		Provider:   web.ProviderConfig{URL: provider.URL, Model: "saved-model", APIKey: "saved-key", ImageInput: true},
 		Context:    agent.ContextConfig{WindowTokens: 64000, ModelMaxTokens: 80000, OutputReserve: 4096, KeepRecentTokens: 6000, CompactionMode: "projection"},
@@ -175,8 +175,15 @@ func TestWebSavedConfigurationUsedByCLI(t *testing.T) {
 	if _, err := runner.ReadSkill("saved-skill"); err != nil {
 		t.Fatal("saved Skill root was not loaded")
 	}
+	saved, err := agent.IndexLocalManifests(loaded.Config.LocalTools)
+	if err != nil || !reflect.DeepEqual(saved[manifest.Name], manifest) {
+		t.Fatal("CLI lost the saved local tool manifest")
+	}
+	// Registration binds the install directory to the explicit Dir when omitted.
+	want := manifest
+	want.InstallDir = root
 	tool, ok := runner.Registry().Lookup(manifest.StableID())
-	if !ok || tool.Local == nil || !reflect.DeepEqual(*tool.Local, manifest) {
+	if !ok || tool.Local == nil || !reflect.DeepEqual(*tool.Local, want) {
 		t.Fatal("CLI localtool connection parameters differ from Web save")
 	}
 	cloned, clients, err := runner.Registry().Clone(ctx)

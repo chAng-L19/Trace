@@ -7,9 +7,9 @@ import (
 	"time"
 )
 
-func TestContinuedDispatchQueuedRegistrationStopsAtToolReturn(t *testing.T) {
+func TestContinuedDispatchToolReturnDrainsOnlyReservedWork(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
-		for _, outcome := range []string{"normal", "uncertain", "cleanup"} {
+		for _, outcome := range []string{"normal", "uncertain", "cleanup", "interrupted"} {
 			for _, phase := range []string{"claim", "register"} {
 				t.Run(backend+"/"+outcome+"/"+phase, func(t *testing.T) {
 					a, store := treeCapacityAgent(t, backend, successProvider{})
@@ -33,9 +33,11 @@ func TestContinuedDispatchQueuedRegistrationStopsAtToolReturn(t *testing.T) {
 					var qualified sync.Once
 					allowQualification := func() { qualified.Do(func() { close(qualification) }) }
 					defer allowQualification()
-					if phase == "claim" {
-						a.beforeDispatchClaim = func(ctx context.Context, runID string) {
-							if runID == id {
+					var claimCtx context.Context
+					a.beforeDispatchClaim = func(ctx context.Context, runID string) {
+						if runID == id {
+							claimCtx = ctx
+							if phase == "claim" {
 								queued <- ctx
 								<-qualification
 							}
@@ -66,7 +68,7 @@ func TestContinuedDispatchQueuedRegistrationStopsAtToolReturn(t *testing.T) {
 							case <-release:
 							case <-ctx.Done():
 							}
-							result := ToolResult{Stdout: "one original result"}
+							result := ToolResult{Stdout: "one original result", Interrupted: outcome == "interrupted"}
 							if outcome == "uncertain" {
 								result.OutcomeUncertain = true
 							}
@@ -89,13 +91,16 @@ func TestContinuedDispatchQueuedRegistrationStopsAtToolReturn(t *testing.T) {
 							store.mu.Unlock()
 						}
 					}()
-					// Registration is queued on the Store mutex. Tool return must cancel it
-					// without first obtaining that mutex or any mutex held by its waiter.
+					// Claim admission must stop even when the Store writer is blocked.
 					finishTool()
 					select {
-					case <-registrationCtx.Done():
+					case <-claimCtx.Done():
 					case <-time.After(3 * time.Second):
 						t.Fatal("tool-return cancellation waits behind the Store writer")
+					}
+					drain := outcome == "normal" && phase == "register"
+					if (registrationCtx.Err() == nil) != drain {
+						t.Fatalf("unexpected preparation lifetime: %v", registrationCtx.Err())
 					}
 					if held {
 						store.mu.Unlock()
@@ -114,7 +119,7 @@ func TestContinuedDispatchQueuedRegistrationStopsAtToolReturn(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if len(snap.Workers) != 0 || len(snap.Actions) != 1 || snap.Actions[0].Result == nil || snap.Actions[0].Result.Stdout != "one original result" {
+					if len(snap.Actions) != 1 || snap.Actions[0].Result == nil || snap.Actions[0].Result.Stdout != "one original result" {
 						t.Fatalf("worker published or original result lost: workers=%d actions=%+v", len(snap.Workers), snap.Actions)
 					}
 					receipts := 0
@@ -133,7 +138,7 @@ func TestContinuedDispatchQueuedRegistrationStopsAtToolReturn(t *testing.T) {
 						if phase == "claim" && event.Type == "task_claimed" {
 							t.Fatal("cancelled claim was durably published")
 						}
-						if event.Type == "worker_started" {
+						if !drain && event.Type == "worker_started" {
 							t.Fatal("queued registration started after tool return")
 						}
 					}
@@ -142,7 +147,13 @@ func TestContinuedDispatchQueuedRegistrationStopsAtToolReturn(t *testing.T) {
 						t.Fatal("second task claimed after tool return")
 					}
 					first, _ := planTask(&snap, "first")
-					if first.Status != "pending" || first.DispatchPhase != "" || first.ChildRunID != "" {
+					if drain {
+						if len(snap.Workers) != 1 || first.DispatchPhase != "" || first.WorkerID != snap.Workers[0].ID || first.ChildRunID != snap.Workers[0].RunID {
+							t.Fatalf("reserved worker lost or duplicated: %+v %+v", first, snap.Workers)
+						}
+						return
+					}
+					if len(snap.Workers) != 0 || first.Status != "pending" || first.DispatchPhase != "" || first.ChildRunID != "" {
 						t.Fatalf("preparation not retired: %+v", first)
 					}
 					if phase == "claim" {

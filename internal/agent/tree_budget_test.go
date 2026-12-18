@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
 	"sync"
 	"testing"
 )
@@ -323,5 +326,109 @@ func TestTreeBudgetLegacyRepeatedLeaseEventsCountIdentityOnce(t *testing.T) {
 	u, err = collectTreeUsage([]*Snapshot{s}, "")
 	if err != nil || u.workers != 2 {
 		t.Fatalf("new identity not counted: %d %v", u.workers, err)
+	}
+}
+
+func TestTreeBudgetNestedAdmissionRechecksAncestors(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store := treeCapacityAgent(t, backend, MockProvider{})
+			root := createTestRun(t, a)
+			child := createTestRun(t, a)
+			leaf := createTestRun(t, a)
+			if _, err := store.Update(root, func(s *Snapshot) error {
+				s.Run.TreeBudget = TreeBudget{MaxModelRequests: 3}
+				s.Workers = []AgentWorker{{ID: "a", RunID: child, TaskID: "parent"}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Update(child, func(s *Snapshot) error {
+				s.Run.ParentRunID, s.Run.ParentTaskID = root, "parent"
+				s.Workers = []AgentWorker{{ID: "b", RunID: leaf, TaskID: "leaf"}}
+				s.Requests = []ModelRequest{{ID: "old", Messages: []Message{{ID: "m", Content: "archive"}}, ContextTokens: 1, MaxOutputTokens: 4}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			admit := func(s *Snapshot) error {
+				s.Run.ParentRunID, s.Run.ParentTaskID = child, "leaf"
+				s.Requests = []ModelRequest{{ID: "pending"}}
+				return a.admitTreeRequestLocked(s, ModelRequest{ID: "new"})
+			}
+			if _, err := store.Update(leaf, admit); err != nil {
+				t.Fatalf("exact limit should admit once: %v", err)
+			}
+			if _, err := store.Update(child, func(s *Snapshot) error {
+				s.Requests = append(s.Requests, ModelRequest{ID: "another"})
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var budget *TreeBudgetError
+			if _, err := store.Update(leaf, admit); !errors.As(err, &budget) || budget.RootRunID != root {
+				t.Fatalf("admission ignored ancestor or pending usage: %v", err)
+			}
+			dir := filepath.Join(store.root, "request_messages", child)
+			files, err := os.ReadDir(dir)
+			if err != nil || len(files) != 1 {
+				t.Fatalf("parent CAS: %d files, %v", len(files), err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, files[0].Name()), []byte(`{}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Update(leaf, admit); err == nil || errors.As(err, &budget) {
+				t.Fatalf("ancestor integrity failure hidden by cached budget: %v", err)
+			}
+		})
+	}
+}
+
+func TestTreeBudgetProjectionPreservesUsageAndDropsHistory(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		t.Run(backend, func(t *testing.T) {
+			a, store := treeCapacityAgent(t, backend, MockProvider{})
+			id := createTestRun(t, a)
+			price := &ModelPrice{Model: "fixture", ProviderID: "provider", InputPerMillion: "1", OutputPerMillion: "2", Currency: "USD", Source: "test", EffectiveAt: "2026-10-29"}
+			if _, err := store.Update(id, func(s *Snapshot) error {
+				s.Run.ElapsedMillis = 37
+				addEvent(s, "task_claimed", "claim", PlanTask{ID: "task", WorkerID: "worker"})
+				addEvent(s, "model_stream", "unused", "history")
+				for _, q := range []string{"settled", "pending"} {
+					s.Requests = append(s.Requests, ModelRequest{ID: q, ProviderID: "provider", ProviderModel: "fixture", Price: price,
+						ContextTokens: 5, MaxOutputTokens: 9, Messages: []Message{{ID: "old", Content: "private history"}}})
+				}
+				s.Responses = []ResponseRecord{{RequestID: "settled", Response: ModelResponse{Content: "reply", Usage: &TokenUsage{
+					InputTokens: int64Pointer(2), OutputTokens: int64Pointer(4), TotalTokens: int64Pointer(6),
+				}}}}
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			unlock, err := store.acquireStoreLock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unlock()
+			full, err := store.loadRawLocked(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			node, err := store.loadBudgetNodeLocked(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(node.Events) != 1 || len(node.Requests) != 2 || node.Requests[0].Messages != nil || len(node.Responses) != 1 || node.Responses[0].Response.Content != "" {
+				t.Fatal("budget node retained non-accounting history or dropped identities")
+			}
+			want, err := collectTreeUsage([]*Snapshot{&full}, "USD")
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := collectTreeUsage([]*Snapshot{&node}, "USD")
+			if err != nil || !reflect.DeepEqual(want, got) || got.workers != 1 || got.tokens != 20 || got.unknownCost {
+				t.Fatalf("projected usage differs: got %+v want %+v: %v", got, want, err)
+			}
+		})
 	}
 }

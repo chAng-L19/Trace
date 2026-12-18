@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-func TestContinuedDispatchToolReturnStopsPreparation(t *testing.T) {
+func TestContinuedDispatchCallerCancellationStopsPreparation(t *testing.T) {
 	for _, backend := range []string{"json", "sqlite"} {
 		t.Run(backend, func(t *testing.T) {
 			a, store := treeCapacityAgent(t, backend, successProvider{})
@@ -57,9 +57,7 @@ func TestContinuedDispatchToolReturnStopsPreparation(t *testing.T) {
 			case <-time.After(5 * time.Second):
 				t.Fatal("child preparation not reached")
 			}
-			// This is the same boundary used when the foreground tool returns, before
-			// its normal or uncertain result is archived. The Store writer is held in
-			// child creation, before registration has reached its Store transaction.
+			// Parent cancellation interrupts creation before its registration transaction.
 			cancel()
 			unblock()
 			select {
@@ -76,16 +74,16 @@ func TestContinuedDispatchToolReturnStopsPreparation(t *testing.T) {
 				t.Fatal(err)
 			}
 			if len(snap.Workers) != 0 {
-				t.Fatal("tool return published a prepared worker")
+				t.Fatal("cancellation published a prepared worker")
 			}
 			for _, event := range snap.Events {
 				if event.Type == "worker_started" {
-					t.Fatal("worker started after tool return")
+					t.Fatal("worker started after cancellation")
 				}
 			}
 			second, _ := planTask(&snap, "second")
 			if second.Started || second.WorkerID != "" || second.ChildRunID != "" {
-				t.Fatal("next candidate claimed after tool return")
+				t.Fatal("next candidate claimed after cancellation")
 			}
 			first, _ := planTask(&snap, "first")
 			if first.DispatchPhase != "" || first.WorkerID != "" || first.Status != "pending" {

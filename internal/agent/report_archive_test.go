@@ -332,36 +332,23 @@ func u7TranslationResponse(request ModelRequest) (ModelResponse, error) {
 			return ModelResponse{}, fmt.Errorf("expected one source-bound delivery document")
 		}
 		doc := docs[0]
-		body := doc.Existing
-		body.SourceDigest = doc.SourceDigest
-		language := ""
-		switch {
-		case len(doc.MissingLanguages) == 1:
-			language = doc.MissingLanguages[0]
-		case len(doc.MissingLanguages) == 0 && len(doc.MissingAttachments) > 0:
-			language = "en"
-			if len(reportMissingImages(ReportText{ZhCN: body.ZhCN}, doc.Source.Attachments)) != 0 {
-				language = "zh-CN"
-			}
-		}
-		switch language {
+		body := map[string]string{"source_digest": doc.SourceDigest}
+		switch reportDeliveryLanguage(doc) {
 		case "zh-CN":
-			body.ZhCN = u7Text.ZhCN
+			body["zh_cn"] = u7Text.ZhCN
 		case "en":
-			body.En = u7Text.En
+			body["en"] = u7Text.En
 		default:
 			return ModelResponse{}, fmt.Errorf("expected one language or attachment correction for %s", doc.SubjectID)
 		}
-		var submission reportSubmission
-		switch doc.Kind {
-		case "final":
-			submission.ReportText = body
-		case "stage", "finding":
-			submission.Documents = []reportTranslation{{Kind: doc.Kind, SubjectID: doc.SubjectID, ReportText: body}}
-		default:
+		var submission any = body
+		if doc.Kind == "stage" || doc.Kind == "finding" {
+			body["kind"], body["subject_id"] = doc.Kind, doc.SubjectID
+			submission = map[string]any{"documents": []map[string]string{body}}
+		} else if doc.Kind != "final" {
 			return ModelResponse{}, fmt.Errorf("unknown report kind %q", doc.Kind)
 		}
-		raw, err := json.Marshal(map[string]reportSubmission{"trace_report": submission})
+		raw, err := json.Marshal(map[string]any{"trace_report": submission})
 		return ModelResponse{Content: string(raw)}, err
 	}
 	return ModelResponse{}, fmt.Errorf("missing delivery request")

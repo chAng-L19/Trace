@@ -3,7 +3,9 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"unsafe"
 )
 
 func TestCompletedChildRevalidatesRequiredBusinessSuccess(t *testing.T) {
@@ -134,5 +136,127 @@ func TestProvenanceWindowRevalidatesRepeatedChildSources(t *testing.T) {
 				t.Fatal("source revocation was not durable/idempotent")
 			}
 		})
+	}
+}
+
+func TestProvenanceSmallSourcesReuseWithinOneFence(t *testing.T) {
+	a, store := treeCapacityAgent(t, "json", resultProvider{})
+	defer a.CloseMCP()
+	root := createTestRun(t, a)
+	if _, err := a.SetPlan(root, []PlanTask{{ID: "first", Goal: "first proof", SuccessContains: "flag{verified}"}, {ID: "second", Goal: "second proof", SuccessContains: "flag{verified}"}}); err != nil {
+		t.Fatal(err)
+	}
+	var children []Snapshot
+	for _, task := range []string{"first", "second"} {
+		w, err := a.DispatchTask(context.Background(), root, task)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := waitAllTestWorkers(a, context.Background(), root, 10); err != nil {
+			t.Fatal(err)
+		}
+		child, err := store.Load(w.RunID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		children = append(children, child)
+	}
+	for i, index := range []int{0, 1, 0} {
+		child := children[index]
+		if _, err := a.UpsertAsset(root, Asset{ID: fmt.Sprint("reuse", i), Kind: "file", Value: fmt.Sprint(i), Coverage: "verified", Predicate: "flag{verified}", SourceRunID: child.Run.ID, EvidenceIDs: child.Result.EvidenceIDs}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	samples := func() int64 {
+		for _, stage := range store.StoreDiagnostics().Stages {
+			if stage.Stage == "source_verify" {
+				return stage.Samples
+			}
+		}
+		return 0
+	}
+	before := samples()
+	loaded, err := store.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads := samples() - before; reads != 3 {
+		t.Fatalf("expected root and two child reads, got %d", reads)
+	}
+	if Coverage(loaded).ByStatus["verified"] != 3 {
+		t.Fatal("cached sources lost valid coverage")
+	}
+	if _, err := store.Update(children[1].Run.ID, func(s *Snapshot) error {
+		s.Requests = append(s.Requests, ModelRequest{ID: "large-archive", Messages: []Message{{ID: "large", Content: strings.Repeat("x", largeSnapshotBytes)}}})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before = samples()
+	if _, err := store.Load(root); err != nil {
+		t.Fatal(err)
+	}
+	// Large CAS-backed request bodies are validated but not retained in the
+	// provenance projection, so the small-source cache remains reusable.
+	if reads := samples() - before; reads != 3 {
+		t.Fatalf("omitted request history inflated the projection cache: reads=%d", reads)
+	}
+	if _, err := store.Update(children[1].Run.ID, func(s *Snapshot) error {
+		s.Messages = append(s.Messages, Message{Role: "user", Content: strings.Repeat("y", largeSnapshotBytes)})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before = samples()
+	if _, err := store.Load(root); err != nil {
+		t.Fatal(err)
+	}
+	if reads := samples() - before; reads <= 3 {
+		t.Fatalf("large retained execution history did not evict small cache: reads=%d", reads)
+	}
+	if _, err := store.Update(children[0].Run.ID, func(s *Snapshot) error { s.Actions[0].Result.ExitCode = 7; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	after, err := store.Load(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.Assets[0].Coverage != "uncertain" || after.Assets[1].Coverage != "verified" || after.Assets[2].Coverage != "uncertain" {
+		t.Fatal("transaction-local reuse hid source revocation")
+	}
+}
+
+func TestProvenanceRetentionCountsActualMessageBytes(t *testing.T) {
+	_, store := newTestAgent(t, successProvider{})
+	source, err := store.Create("source retention", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Requests = []ModelRequest{{ContextManifest: &ContextManifest{Bytes: 1}, Messages: []Message{{Content: strings.Repeat("x", largeSnapshotBytes)}}}}
+	if bytes := store.provenanceSourceBytes(&source); bytes <= largeSnapshotBytes {
+		t.Fatalf("stale manifest hid retained payload: %d", bytes)
+	}
+}
+
+func TestProvenanceRetentionCountsInlineMessageCapacity(t *testing.T) {
+	_, store := newTestAgent(t, successProvider{})
+	source, err := store.Create("inline message capacity", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Requests = []ModelRequest{{Messages: make([]Message, 0, largeSnapshotBytes/int(unsafe.Sizeof(Message{}))+1)}}
+	if bytes := store.provenanceSourceBytes(&source); bytes <= largeSnapshotBytes {
+		t.Fatalf("inline message capacity was omitted from retained source bytes: %d", bytes)
+	}
+}
+func TestProvenanceRetentionCountsMessageRefsOnlyCapacity(t *testing.T) {
+	_, store := newTestAgent(t, successProvider{})
+	source, err := store.Create("message reference capacity", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source.Requests = []ModelRequest{{MessageRefs: make([]string, 0, largeSnapshotBytes/8+1)}}
+	if bytes := store.provenanceSourceBytes(&source); bytes <= largeSnapshotBytes {
+		t.Fatalf("message_refs-only capacity was omitted from retained source bytes: %d", bytes)
 	}
 }

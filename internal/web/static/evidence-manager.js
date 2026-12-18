@@ -1,32 +1,113 @@
-import {esc,label,btn,empty,when,short} from './ui.js';
-import {evidenceReading,evidenceDetail} from './evidence.js';
+import {esc,btn,empty,short} from './ui.js';
+import {evidenceCard,evidenceReading,evidenceDetail,sourceLabel} from './evidence.js';
 import {evidencePresentation} from './evidence-report.js';
 import {chainPanel} from './evidence-chains.js';
-const context=entry=>({catalogRun:entry.run_id,reportLinks:entry.report_links||[],run:{id:entry.run_id},actions:entry.action?[entry.action]:[]});
-const presentation=entry=>evidencePresentation(entry.evidence,context(entry));
 
-// Muteki EvidenceChain.tsx (144df766) informs summary-first evidence reading;
-// ARTEX tasks/page.tsx and findings/page.tsx (e6ec569) inform scoped deletion
-// choices and a cross-task management list. Native Trace records stay authoritative.
+// Muteki EvidenceChain.tsx (144df766): summary-first reading. ARTEX tasks and
+// findings (e6ec569): scoped deletion choices and cross-task management.
+// ARTEX dd57f6b: files-tab mode switch and llm-records list/detail. Run and
+// catalog views share presentation, never their sources or selected identities.
+const context=entry=>({catalogRun:entry.run_id,reportLinks:entry.report_links||[],run:{id:entry.run_id},actions:entry.action?[entry.action]:[]});
 export const evidenceKey=entry=>entry.run_id+'/'+entry.evidence.id;
-function catalogRows(s){
-  const query=(s.catalogQuery||'').trim().toLowerCase();
-  return (s.catalog||[]).map(entry=>({entry,p:presentation(entry)})).filter(({entry,p})=>((s.catalogRelation||'report')==='all'||((s.catalogRelation||'report')==='report')===p.reportRelated)&&(!s.catalogRun||entry.run_id===s.catalogRun)&&(!s.catalogSource||(s.catalogSource==='retained'?entry.run_deleted:!entry.run_deleted))&&(!s.catalogStatus||entry.evidence.verification===s.catalogStatus)&&(!query||[p.title,p.summary,entry.run_goal,entry.run_id,entry.evidence.id,entry.action?.name,entry.action?.local_name,entry.action?.remote_name,entry.action?.server_name,evidenceReading(entry.evidence).summary,entry.evidence.content].join(' ').toLowerCase().includes(query)));
+
+// The empty select value means all; `missing` is an explicit source verdict.
+const unsetStatus='__unset__';
+function recordRows(s,runID=''){
+  const query=((runID?s.evidenceQuery:s.catalogQuery)||'').trim().toLowerCase();
+  const status=runID?s.evidenceStatus:s.catalogStatus;
+  const relation=(runID?s.evidenceRelation:s.catalogRelation)||'report';
+  const records=runID?s.snap.evidence||[]:s.catalog||[];
+  const rows=[],states=new Set(['verified','unverified','invalid']);
+  let cited=0;
+  for(const record of records){
+    const e=runID?record:record.evidence,snap=runID?s.snap:context(record);
+    const p=evidencePresentation(e,snap);
+    if(p.reportRelated)cited++;
+    states.add(e.verification||'');
+    if(!runID&&s.catalogRun&&record.run_id!==s.catalogRun)continue;
+    if(!runID&&s.catalogSource&&!!record.run_deleted!==(s.catalogSource==='retained'))continue;
+    if(relation!=='all'&&(relation==='report')!==p.reportRelated)continue;
+    if(status&&(e.verification||unsetStatus)!==status)continue;
+    if(query){
+      const action=runID?p.action:record.action;
+      const fields=[snap.run.id,runID?s.snap.run.goal:record.run_goal,e.id,e.type,e.content_hash,e.request_id,e.call_id,
+        e.source_event_sequence>0?'#'+e.source_event_sequence:'',e.verification,sourceLabel(e.verification),
+        action?.name,action?.local_name,action?.remote_name,action?.server_name,p.title,p.summary,e.content];
+      if(!fields.some(field=>String(field??'').toLowerCase().includes(query))&&
+         !JSON.stringify(runID?[e,p]:p.links).toLowerCase().includes(query)&&
+         !evidenceReading(e).summary.toLowerCase().includes(query))continue;
+    }
+    rows.push({record,e,snap,p});
+  }
+  return {rows,total:records.length,cited,states,relation,status};
 }
-export const catalogVisible=s=>catalogRows(s).map(({entry})=>entry);
-export function evidenceManager(s){
-	if(s.catalogMode!=='records')return chainPanel(s);
-  if(!s.catalog)return `<div class="toolbar"><p class="note">${s.catalogError?esc(s.catalogError):'正在读取关联证据…'}</p>${btn('catalog-refresh','重新读取')}</div>`;
-  const rows=catalogRows(s),visible=rows.map(({entry})=>entry),selected=new Set(s.catalogSelected||[]),runs=[...new Map(s.catalog.map(entry=>[entry.run_id,entry])).values()],selectedCount=s.catalog.filter(entry=>selected.has(evidenceKey(entry))).length,visibleSelected=visible.filter(entry=>selected.has(evidenceKey(entry))).length;
-  return `<div class="toolbar">${btn('catalog-mode','← 操作证据链','data-mode="chains"')}${btn('chain-compose','将所选操作整理为证据链')}</div><div class="section-label">原始操作记录 <span>${s.catalog.length} 条记录 · ${runs.length} 个来源会话</span></div><p class="note">这些是链路内部的原始操作，默认只筛选报告引用；可切换全部记录后选择整理。</p>${s.catalogError?`<p class="inline-error">${esc(s.catalogError)}</p>`:''}<div class="toolbar catalog-filters"><label>记录范围<select id="catalog-relation" data-ephemeral="true">${[["report","报告引用"],["unlinked","未关联执行记录"],["all","全部记录"]].map(([key,text])=>`<option value="${key}" ${(s.catalogRelation||"report")===key?"selected":""}>${text}</option>`).join("")}</select></label><label>搜索证据<input id="catalog-query" data-ephemeral="true" type="search" value="${esc(s.catalogQuery||'')}" placeholder="内容、工具、会话或证据 ID…"></label><label>来源会话<select id="catalog-run" data-ephemeral="true"><option value="">全部会话</option>${runs.map(entry=>`<option value="${esc(entry.run_id)}" ${s.catalogRun===entry.run_id?'selected':''}>${esc(entry.run_goal.slice(0,60))}${entry.run_deleted?'（已隐藏，证据保留）':''}</option>`).join('')}</select></label><label>会话归属<select id="catalog-source" data-ephemeral="true"><option value="">全部来源</option><option value="current" ${s.catalogSource==='current'?'selected':''}>现有会话</option><option value="retained" ${s.catalogSource==='retained'?'selected':''}>隐藏会话后保留</option></select></label><label>来源校验<select id="catalog-status" data-ephemeral="true"><option value="">全部状态</option>${[['verified','来源完整'],['unverified','来源未验证'],['invalid','来源失效']].map(([key,text])=>`<option value="${key}" ${s.catalogStatus===key?'selected':''}>${text}</option>`).join('')}</select></label></div><div class="toolbar catalog-actions"><label class="checkbox-label"><input id="catalog-all" data-ephemeral="true" type="checkbox" ${visible.length&&visible.every(entry=>selected.has(evidenceKey(entry)))?'checked':''} ${visible.length?'':'disabled'}>选择当前 ${visible.length} 条</label><span class="note" role="status">匹配 ${visible.length} / ${s.catalog.length} 条 · 已选 ${selectedCount} 条${selectedCount>visibleSelected?`（其中 ${selectedCount-visibleSelected} 条不在当前筛选中）`:''}</span><div class="buttons">${btn('catalog-refresh','刷新')}${btn('catalog-delete-selected','删除所选',selectedCount?'':'disabled')}</div></div><div class="catalog-list">${rows.map(({entry,p})=>{
-    const e=entry.evidence,key=evidenceKey(entry),reading=evidenceReading(e);
-    return `<article class="catalog-row"><label class="catalog-select"><input type="checkbox" data-catalog-key="${esc(key)}" aria-label="选择证据 ${esc(e.id)}，来源 ${esc(entry.run_goal)}" ${selected.has(key)?'checked':''}></label><button type="button" class="catalog-title" data-action="catalog-detail" data-run="${esc(entry.run_id)}" data-id="${esc(e.id)}"><h3>${esc(p.title)}</h3><p>${esc(p.summary)}</p><small>${esc(short(e.id))} · ${when(entry.created_at||e.created_at)} · ${esc(entry.run_goal.slice(0,100))}${entry.run_deleted?' · 会话已隐藏，证据保留':''}</small></button><div class="catalog-row-actions"><span class="status ${esc(e.verification)}">${esc(reading.source)}</span>${btn('catalog-detail','详情',`data-run="${esc(entry.run_id)}" data-id="${esc(e.id)}"`)}${btn('catalog-delete','删除',`data-run="${esc(entry.run_id)}" data-id="${esc(e.id)}"`)}</div></article>`;
-  }).join('')||empty(s.catalog.length?'没有匹配证据':'暂无关联证据',s.catalog.length?'调整搜索或筛选条件后重试。':'执行工具后可在此集中查看；选择“仅隐藏”可保留证据；永久删除会清除原始记录。')}</div>`;
+export const catalogVisible=s=>recordRows(s).rows.map(({record})=>record);
+
+function catalogFilters(s){
+  const runs=new Map(s.catalog.map(entry=>[entry.run_id,entry]));
+  return `<label>来源会话<select id="catalog-run" data-ephemeral="true">
+    <option value="">全部会话 · ${runs.size}</option>
+    ${s.catalogRun&&!runs.has(s.catalogRun)?`<option selected value="${esc(s.catalogRun)}">${esc(s.catalogRun)} · 已无记录</option>`:''}
+    ${[...runs.values()].map(entry=>`<option value="${esc(entry.run_id)}" ${s.catalogRun===entry.run_id?'selected':''}>${esc(short(entry.run_id))} · ${esc(entry.run_goal.slice(0,60))}${entry.run_deleted?'（已隐藏，证据保留）':''}</option>`).join('')}
+  </select></label>
+  <label>会话归属<select id="catalog-source" data-ephemeral="true"><option value="">全部来源</option><option value="current" ${s.catalogSource==='current'?'selected':''}>现有会话</option><option value="retained" ${s.catalogSource==='retained'?'selected':''}>隐藏后保留</option></select></label>`;
+}
+function recordsPanel(s,runID){
+  const error=!runID&&s.catalogError?`<p class="inline-error" role="alert">${esc(s.catalogError)}${s.catalog?' · 下方为上次读取的记录':''}</p>`:'';
+  if(!runID&&!s.catalog)return error||'<p role="status" class="note">正在读取原始操作记录…</p>';
+  if(runID&&s.snap.projection==='activity')return '<p role="status" class="note">正在读取当前任务的证据…</p>';
+  const {rows,total,cited,states,relation,status}=recordRows(s,runID);
+  const prefix=runID?'evidence':'catalog',query=runID?s.evidenceQuery:s.catalogQuery;
+  const ranges=[['report','报告引用',cited],['unlinked','未引用',total-cited],['all','全部记录',total]];
+  if(status)states.add(status===unsetStatus?'':status);
+  const filters=`<div class="catalog-filters">
+    <label>搜索证据<input id="${prefix}-query" data-ephemeral="true" type="search" value="${esc(query)}" placeholder="证据、工具、请求、#事件或哈希"></label>
+    <label>记录范围<select id="${prefix}-relation" data-ephemeral="true">${ranges.map(([key,name,count])=>`<option value="${key}" ${relation===key?'selected':''}>${name} · ${count}</option>`).join('')}</select></label>
+    <label>来源校验<select id="${prefix}-status" data-ephemeral="true"><option value="">全部状态</option>${[...states].map(value=>`<option value="${esc(value||unsetStatus)}" ${status===(value||unsetStatus)?'selected':''}>${esc(sourceLabel(value))}</option>`).join('')}</select></label>
+    ${runID?'':catalogFilters(s)}
+  </div>`;
+  let selection='',actions='',count=`匹配 ${rows.length} / ${total} 条`;
+  const selected=new Set(runID?[]:s.catalogSelected);
+  if(!runID){
+    const selectedCount=s.catalog.filter(entry=>selected.has(evidenceKey(entry))).length;
+    const visibleSelected=rows.filter(({record})=>selected.has(evidenceKey(record))).length;
+    selection=`<label class="checkbox-label"><input id="catalog-all" data-ephemeral="true" type="checkbox" ${rows.length&&visibleSelected===rows.length?'checked':''} ${rows.length?'':'disabled'}>选择当前 ${rows.length} 条</label>`;
+    count+=` · 已选 ${selectedCount} 条${selectedCount>visibleSelected?`（其中 ${selectedCount-visibleSelected} 条不在当前筛选中）`:''}`;
+    actions=btn('catalog-delete-selected','删除所选',selectedCount?'':'disabled');
+  }
+  const list=rows.map(({record,e,snap,p})=>{
+    if(runID)return evidenceCard(e,snap,p);
+    const key=evidenceKey(record);
+    return evidenceCard(e,snap,p,{entry:record,key,selected:selected.has(key)});
+  }).join('');
+  const hint=relation==='report'&&cited<total?`另有 ${total-cited} 条未被报告引用。将「记录范围」切到「全部记录」查看。`:'请调整搜索或筛选条件。';
+  return `${error}${filters}<div class="catalog-actions">${selection}<span role="status">${count}</span>${actions}</div>
+    <div class="catalog-list ${runID?'task-records':'global-records'}">${list?`<div class="catalog-columns" aria-hidden="true"><span>证据 / 摘要</span><span>工具与来源</span><span>来源校验 / 报告引用</span><span>操作</span></div>${list}`:empty(total?'没有匹配证据':'尚无证据',total?hint:'有原始操作记录后，可在这里查阅来源和报告引用。')}</div>`;
+}
+
+export function evidenceManager(s,runID=''){
+  const records=s.catalogMode==='records';
+  const modes=[['chains','操作证据链','#evidence'],['records','原始操作记录','#evidence/records']];
+  const toggle=modes.map(([mode,text,href])=>{
+    const active=records===(mode==='records');
+    const count=mode==='records'&&runID&&s.snap.projection!=='activity'?`<span>${(s.snap.evidence||[]).length}</span>`:'';
+    return runID?btn('catalog-mode',text+count,`data-mode="${mode}" aria-pressed="${active}"`):`<a href="${href}" aria-current="${active?'page':'false'}">${text}</a>`;
+  }).join('');
+  return `<section id="record-panel-evidence" class="evidence-desk" aria-label="${runID?'当前任务':'全部任务'}的证据与来源">
+    <div class="catalog-head">
+      <div class="catalog-modes" role="group" aria-label="证据视图">${toggle}</div>
+      <div class="catalog-scope">${runID?`当前任务 · <code title="${esc(runID)}">${esc(short(runID))}</code> <a href="${records?'#evidence/records':'#evidence'}">查看全部任务 ↗</a>`:'全部任务 · 含已隐藏会话保留的证据'}</div>
+      <div class="buttons">${btn('chain-compose','整理证据链')}${runID?btn('export','证据 JSON ↓','data-format="evidence"'):''}${records?(runID?'':btn('catalog-refresh','刷新')):btn('chain-refresh','刷新链路')}</div>
+    </div>
+    <div id="evidence-records" tabindex="-1">${records?recordsPanel(s,runID):chainPanel(s,runID)}</div>
+  </section>`;
 }
 export function catalogDetail(entry){
-  const back='<div class="buttons">'+btn('dialog-cancel','← 返回关联证据')+'</div>';
-  const source='<details class="request-details section-gap"><summary>来源会话 · '+esc(entry.run_goal.slice(0,60))+(entry.run_deleted?' · 会话已隐藏，证据保留':'')+'</summary><p>'+esc(entry.run_goal)+'</p><div class="buttons">'+(entry.run_deleted?'':btn('catalog-open-run','打开来源会话','data-id="'+esc(entry.run_id)+'"'))+'</div></details><div class="buttons section-gap">'+btn('catalog-delete','删除此证据','data-run="'+esc(entry.run_id)+'" data-id="'+esc(entry.evidence.id)+'"')+'</div>';
-  return back+evidenceDetail(entry.evidence,context(entry))+source;
+  const source=entry.run_deleted?'会话已隐藏，证据保留':btn('catalog-open-run','打开来源会话',`data-id="${esc(entry.run_id)}"`);
+  return `<div class="buttons catalog-detail-head">${btn('dialog-cancel','← 返回记录')}${source}</div>
+    <details class="catalog-goal"><summary>来源会话 · ${esc(entry.run_goal.slice(0,60))}</summary><p>${esc(entry.run_goal)}</p></details>
+    ${evidenceDetail(entry.evidence,context(entry))}
+    <div class="buttons section-gap">${btn('catalog-delete','删除此证据',`data-run="${esc(entry.run_id)}" data-id="${esc(entry.evidence.id)}"`)}</div>`;
 }
 globalThis.document?.addEventListener('change',({target})=>{
   if(target.id!=='run-delete-mode'||target.form?.id!=='run-delete-form')return;

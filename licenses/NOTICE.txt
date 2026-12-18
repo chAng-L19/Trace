@@ -64,3 +64,25 @@ Source: https://github.com/earendil-works/pi at 00ba0b04dd87c8b7b7db5b7c0434d327
 Adapted summary-only serialization, projected cut/turn-prefix selection and length-stop classification from
 packages/coding-agent/src/core/compaction/{utils,compaction}.ts and packages/ai/src/utils/overflow.ts.
 Copyright (c) 2026 Earendil Inc. MIT license retained in pi-MIT-2026.txt; earlier pi attribution remains above.
+
+Trace workbench layout references (2026-12-13)
+ARTEX https://github.com/RuoJi6/ARTEX at dd57f6b18a60b3831315a3395f51abc179706c7d:
+web/src/app/(main)/layout.tsx, _components/main-content.tsx, sidebar and task sessions.
+Muteki at e5aee53cd49bae5a40281fe0374021afe56351d9:
+apps/frontend/components/WorkspaceNav.tsx and workspace-rail.css.
+cc-switch at 9bdb7973b77b57e09e49d8a6422cbdde05e0613a:
+src/components/shell/Sidebar.tsx and src/index.css.
+Sapper-v2 7b75e6f and Cairn 8e7e0ea above remain the primary references.
+Trace independently implements the HTML/CSS layout and interactions; this change
+imports no upstream UI source or dependencies. Existing source licenses remain above.
+
+ARTEX research catalogs and exploration relation presentation (2026-12-14)
+Source: https://github.com/RuoJi6/ARTEX
+Commit: dd57f6b18a60b3831315a3395f51abc179706c7d.
+References: web/src/components/exploration-graph.tsx; task detail graph-tab,
+findings-tab and assets-tab; lib/finding-severity.ts. Trace adapts the
+spawns/derived_from/yields/proves relation palette and task-scoped searchable
+research lists to native SVG/HTML over its existing Snapshot references.
+No React Flow dependency, second graph ledger or execution policy is imported.
+Unknown sources and business verification remain distinct from visual links.
+License: AGPL-3.0, retained verbatim in ARTEX-AGPL-3.0.txt.

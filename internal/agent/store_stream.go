@@ -18,6 +18,10 @@ const largeSnapshotBytes = 16 << 20
 // Walk top-level arrays one record at a time. Decoder.Decode(&Snapshot) also
 // buffers the complete JSON value, even when its input is an os.File.
 func decodeSnapshot(r io.Reader, snap *Snapshot) error {
+	return decodeSnapshotRequests(r, snap, nil)
+}
+
+func decodeSnapshotRequests(r io.Reader, snap *Snapshot, requestValue func(*ModelRequest) any) error {
 	d := json.NewDecoder(r)
 	// Historical requests repeat message bodies. Share only immutable strings
 	// within this decode; every message and its mutable slices remain independent.
@@ -40,7 +44,7 @@ func decodeSnapshot(r io.Reader, snap *Snapshot) error {
 		}
 		return text
 	}
-	return readJSONObject(d, func(name string) error {
+	err := readJSONObject(d, func(name string) error {
 		value := reflect.ValueOf(snap).Elem()
 		typ := value.Type()
 		for i := 0; i < value.NumField(); i++ {
@@ -63,7 +67,11 @@ func decodeSnapshot(r io.Reader, snap *Snapshot) error {
 					v.SetLen(count + 1)
 				}
 				record := v.Index(count).Addr().Interface()
-				if err := d.Decode(record); err != nil {
+				decodeTarget := record
+				if request, ok := record.(*ModelRequest); ok && requestValue != nil {
+					decodeTarget = requestValue(request)
+				}
+				if err := d.Decode(decodeTarget); err != nil {
 					return err
 				}
 				if request, ok := record.(*ModelRequest); ok {
@@ -90,6 +98,10 @@ func decodeSnapshot(r io.Reader, snap *Snapshot) error {
 		}
 		return discardJSON(d)
 	})
+	if err == nil && requestValue != nil {
+		clear(snap.Requests[len(snap.Requests):cap(snap.Requests)])
+	}
+	return err
 }
 
 func readJSONObject(d *json.Decoder, field func(string) error) error {

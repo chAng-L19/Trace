@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import {projectEvent,mergePreview,pendingModelCalls} from './static/live.js';
 import {conversation} from './static/conversation.js';
 import {renderPage,resolveRoute} from './static/views.js';
-import {artifactsPanel,eventHistory} from './static/workspace.js';
+import {artifactsPanel,eventHistory,workspaceDialogueHead} from './static/workspace.js';
 import {budgetHelp,mcpForm,pendingTools} from './static/workforms.js';
 
 const snap={run:{id:'parent',goal:'研究目标',status:'running',event_seq:10,budget:{}},messages:[],requests:[{id:'request'}],responses:[],actions:[],evidence:[],events:[],plan:{tasks:[],capacity:5}};
@@ -47,9 +47,12 @@ assert.match(directionWorkspace,/<div class="workspace-column"><section class="p
 assert.ok(directionWorkspace.indexOf('class="task-exploration"')<directionWorkspace.indexOf('<aside class="task-inspector"'),'exploration belongs below the dialogue in the left column');
 assert.match(directionWorkspace,/data-exploration-preview="true"/,'workspace mounts the compact interactive graph');
 assert.doesNotMatch(directionWorkspace,/class="exploration-view"/,'full graph mounts only on the assets tab');
-assert.match(renderPage(withDirections),/资产与探索 · 1 方向 \/ 0 资产/);
+assert.match(renderPage(withDirections),/发现与探索 · 0 发现 \/ 0 资产/);
 const directionPage=renderPage({...withDirections,taskTab:'assets'});
-assert.ok(directionPage.indexOf('data-exploration-run=')<directionPage.indexOf('资产覆盖图'),'task assets tab leads with the actual exploration map');
+assert.match(directionPage,/role="tablist" aria-label="发现与探索视图"/,'task research follows ARTEX-style task-level views');
+assert.match(directionPage,/aria-controls="research-panel-findings" aria-selected="true" tabindex="0" data-research-tab="findings"/,'the task opens directly to findings');
+assert.match(directionPage,/data-research-panel="exploration" hidden/,'the exploration graph is available on demand, not stacked above the catalogs');
+assert.match(directionPage,/data-research-panel="coverage" hidden/,'coverage graph has its own view');
 assert.doesNotMatch(html,/class="trajectory-panel"/,'hidden trajectory and inspector are not built');
 const [reader,inspector]=html.split('<aside class="task-inspector"');
 assert.doesNotMatch(reader,/<form id="message-form"|id="run-mailbox"|id="input-files"|id="message-kind"/);
@@ -57,7 +60,8 @@ assert.match(inspector,/<section class="workspace-composer"[^>]*><form id="messa
 assert.match(inspector,/<\/details><\/section><div class="workspace-secondary" data-scroll="inspector">/);
 assert.doesNotMatch(html,/需要核对的调用|class="pending-tools"/,'only the redundant workspace warning is hidden');
 const paged=renderPage({...state,snap:{...state.snap,messages_page:{start:40,end:80,total:160,oldest:'m41',newest:'m80',has_more_before:true,has_more_after:true}}});
-assert.match(paged,/<div class="workspace-dialogue-head"><div id="workspace-notice"><\/div><header class="workspace-heading">[^]*?运行对话[^]*?<\/header><nav class="conversation-pages"[^]*?data-before="m41"[^]*?已加载消息[^]*?data-after="m80"[^]*?data-action="messages-latest"[^]*?<\/nav><\/div><div class="conversation"/);
+assert.match(paged,/<div class="workspace-dialogue-head"><div id="workspace-notice"><\/div><header class="workspace-heading">[^]*?运行对话[^]*?data-action="pause"[^]*?data-action="latest"[^]*?<\/header><nav class="conversation-pages"[^]*?41–80 \/ 160[^]*?<\/nav><\/div><div class="conversation"[^>]*id="conversation-reader"/);
+assert.doesNotMatch(paged,/data-action="messages-(?:page|latest)"|data-before=|data-after=/,'history edges are loaded by native scrolling, not paging buttons');
 const loading=renderPage({...state,runLoading:true,snap:null});
 assert.match(loading,/<div class="workspace-column"><section class="panel workspace-panel"><div class="workspace-dialogue-head"><div id="workspace-notice"><\/div>/);
 assert.match(loading,/data-action="latest"[^>]* disabled>/);
@@ -82,3 +86,9 @@ assert.equal((eventHTML.match(/class="event-row"/g)||[]).length,100);assert.matc
 const compacting={...snap,requests:[{id:'request',purpose:'conversation'},{id:'summary',purpose:'context_summary'}],responses:[{request_id:'summary',response:{content:'INTERNAL_SUMMARY'}}],events:[{sequence:13,type:'model_stream',data:{request_id:'request',delta:{kind:'text',text:'USER_VISIBLE_REPLY'}}}]};
 assert.match(conversation(compacting),/USER_VISIBLE_REPLY/);assert.doesNotMatch(conversation(compacting),/INTERNAL_SUMMARY/);
 console.log('Live workspace: duplicate/replay/final-frame identity, compact transcript, lazy inspection, sidebar, native switches and paging passed.');
+
+for(const reason of ['report_translation_missing','report_delivery_error','report_delivery_no_progress','child_report_delivery_pending']){
+ const head=workspaceDialogueHead({run:{status:'paused',pause_reason:reason}});
+ assert.match(head,/data-action="pause"[^>]*aria-label="暂停当前会话" >暂停/,'report delivery can be taken over by an operator pause: '+reason);
+}
+assert.match(workspaceDialogueHead({run:{status:'paused',pause_reason:'operator_pause'}}),/data-action="pause"[^>]* disabled>/);

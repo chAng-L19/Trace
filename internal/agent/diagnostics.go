@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"math/bits"
 	"os"
 	"sync"
 	"time"
@@ -125,6 +126,9 @@ type StoreDiagnostics struct {
 }
 
 type StoreStageDiagnostic struct {
+	P50UpperMicros    int64  `json:"duration_us_p50_upper"`
+	P95UpperMicros    int64  `json:"duration_us_p95_upper"`
+	P99UpperMicros    int64  `json:"duration_us_p99_upper"`
 	Stage             string `json:"stage"`
 	Samples           int64  `json:"samples"`
 	DurationMicros    int64  `json:"duration_us_total"`
@@ -151,6 +155,11 @@ const (
 	storeJSONIndex
 	storeUpdateAdmission
 	storeJSONIndexReadLocked
+	storeSourceVerify
+	storeUpdateCallback
+	storeRefreshDerived
+	storeReportArchive
+	storeFileLockHold
 	storeDiagnosticStageCount
 )
 
@@ -158,12 +167,14 @@ var storeDiagnosticNames = [...]string{
 	"mutex_wait", "file_lock_wait", "load_verify", "save",
 	"json_encode", "json_write_fsync", "json_publish", "json_encode_write_fsync",
 	"sqlite_write_commit", "sqlite_commit", "json_update_prefetch", "json_display_index", "update_admission_wait", "json_display_index_read_locked",
+	"source_verify", "update_callback", "refresh_derived", "report_archive", "file_lock_hold",
 }
 
 type storeDiagnosticCounters struct {
-	mu     sync.Mutex
-	since  time.Time
-	stages [storeDiagnosticStageCount]StoreStageDiagnostic
+	mu         sync.Mutex
+	since      time.Time
+	stages     [storeDiagnosticStageCount]StoreStageDiagnostic
+	histograms [storeDiagnosticStageCount][64]int64
 }
 
 func (d *storeDiagnosticCounters) record(stage storeDiagnosticStage, start time.Time, bytes int64) {
@@ -175,10 +186,25 @@ func (d *storeDiagnosticCounters) record(stage storeDiagnosticStage, start time.
 	}
 	row := &d.stages[stage]
 	row.Samples++
+	d.histograms[stage][bits.Len64(uint64(duration))]++
 	row.DurationMicros += duration
 	row.MaxDurationMicros = max(row.MaxDurationMicros, duration)
 	row.BytesTotal += bytes
 	row.MaxBytes = max(row.MaxBytes, bytes)
+}
+
+// Buckets retain counts only. Quantiles are upper bounds in power-of-two
+// microsecond buckets, not exact per-request percentiles or rolling windows.
+func storeDurationQuantile(histogram [64]int64, samples, percent int64) int64 {
+	target := (samples*percent + 99) / 100
+	var count int64
+	for bucket, n := range histogram {
+		count += n
+		if count >= target {
+			return int64(uint64(1)<<bucket) - 1
+		}
+	}
+	return 0
 }
 
 // StoreDiagnostics never acquires execution/Store locks, reads files or saves data.
@@ -189,12 +215,15 @@ func (s *Store) StoreDiagnostics() StoreDiagnostics {
 	}
 	s.diagnostics.mu.Lock()
 	defer s.diagnostics.mu.Unlock()
-	out := StoreDiagnostics{Backend: backend, Since: s.diagnostics.since, Stages: []StoreStageDiagnostic{}, Basis: "process_local_monotonic_us; completed measurements include failed waits/saves; large JSON encode/write samples require successful staging; stages overlap and are not additive; mutex_wait covers create/update/append writer mutex; update_admission_wait separately measures bounded Update admission before prefetch; file_lock_wait covers blocking Store fence acquisition, excludes finish/recovery and context-polling reads; load_verify may save revocations; save covers prepared semantic snapshots, excludes report archiving; json_update_prefetch decodes outside the writer fence; json_display_index includes auxiliary read/write index building, moved outside the fence for optimistic appends; json_display_index_read_locked is its overlapping subset for cold read builds under a Store fence; json_publish may include index preparation for semantic or fallback writes; bytes cover JSON snapshot encoding/staging only, exclude derived indexes; SQLite snapshot bytes and physical disk/WAL writes are unmeasured; not p95"}
+	out := StoreDiagnostics{Backend: backend, Since: s.diagnostics.since, Stages: []StoreStageDiagnostic{}, Basis: "process_local_monotonic_us; completed measurements include failed waits/saves; large JSON encode/write samples require successful staging; stages overlap and are not additive; mutex_wait covers create/update/append writer mutex; update_admission_wait separately measures bounded Update admission before prefetch; file_lock_wait covers blocking Store fence acquisition, excludes finish/recovery and context-polling reads; load_verify may save revocations; save covers prepared semantic snapshots, excludes report archiving; json_update_prefetch decodes outside the writer fence; json_display_index includes auxiliary read/write index building, moved outside the fence for optimistic appends; json_display_index_read_locked is its overlapping subset for cold read builds under a Store fence; json_publish may include index preparation for semantic or fallback writes; bytes cover JSON snapshot encoding/staging only, exclude derived indexes; SQLite snapshot bytes and physical disk/WAL writes are unmeasured; source_verify includes recursive loads and may overlap load_verify/refresh_derived; update_callback, refresh_derived and report_archive measure callback, derived refresh and report archival separately; message IDs, timestamps and usage refresh remain outside these stages; quantiles are process-lifetime power-of-two microsecond bucket upper bounds, not exact or rolling percentiles; file_lock_hold includes recovery and fenced work through unlock"}
 	for stage, row := range s.diagnostics.stages {
 		if row.Samples == 0 {
 			continue
 		}
 		row.Stage = storeDiagnosticNames[stage]
+		row.P50UpperMicros = storeDurationQuantile(s.diagnostics.histograms[stage], row.Samples, 50)
+		row.P95UpperMicros = storeDurationQuantile(s.diagnostics.histograms[stage], row.Samples, 95)
+		row.P99UpperMicros = storeDurationQuantile(s.diagnostics.histograms[stage], row.Samples, 99)
 		switch storeDiagnosticStage(stage) {
 		case storeJSONEncode:
 			row.ByteBasis = "encoded_snapshot"

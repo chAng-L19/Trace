@@ -16,6 +16,7 @@ try{
  await page.goto(base+'/#history/'+ids[0]);
  await page.waitForSelector('#workspace-notice>#notice',{state:'attached'});
  await page.evaluate(()=>{window.__notice=document.getElementById('notice')});
+ await page.locator('.task-file-actions .task-more > summary').click();
  await page.locator('[data-action="copy-link"]').first().click();
  await page.waitForFunction(()=>!document.getElementById('notice').hidden);
  const position=await page.evaluate(()=>{

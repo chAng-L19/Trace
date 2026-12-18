@@ -39,8 +39,19 @@ type Skill struct {
 // Roots are ordered from highest to lowest priority; the first name wins.
 func DiscoverSkills(roots []string) ([]Skill, error) {
 	byName := map[string]Skill{}
+	seenRoots := make(map[string]bool, len(roots))
 	for _, root := range roots {
-		err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		// Explicit and default roots can coincide. Keep distinct path spellings
+		// separate so a symlink or a missing component still has its own semantics.
+		if seenRoots[root] {
+			continue
+		}
+		seenRoots[root] = true
+		source, err := filepath.Abs(root)
+		if err != nil {
+			return nil, fmt.Errorf("discover skills %s: %w", root, err)
+		}
+		err = filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
 			if walkErr != nil {
 				return walkErr
 			}
@@ -63,11 +74,7 @@ func DiscoverSkills(roots []string) ([]Skill, error) {
 			if err != nil {
 				return err
 			}
-			skill := Skill{Name: filepath.Base(filepath.Dir(path)), Path: abs}
-			skill.Source, err = filepath.Abs(root)
-			if err != nil {
-				return err
-			}
+			skill := Skill{Name: filepath.Base(filepath.Dir(path)), Path: abs, Source: source}
 			scanner := bufio.NewScanner(io.LimitReader(f, maxSkillBytes+1))
 			if scanner.Scan() && strings.TrimSpace(scanner.Text()) == "---" {
 				continuation := false
@@ -241,15 +248,24 @@ func (a *Agent) ReadModelSkill(name string) (string, error) {
 	}
 	return a.ReadSkill(name)
 }
+
 func (a *Agent) skillCatalog() string {
-	skills := a.ModelSkills()
-	if len(skills) == 0 {
-		return ""
-	}
 	var b strings.Builder
-	b.WriteString("\n\nAvailable skills (metadata only; use read_skill to load instructions when needed):\n")
-	for _, skill := range skills {
-		fmt.Fprintf(&b, "- %s: %s (location: %s)\n", skill.Name, skill.Description, skill.Path)
+	for i := range a.skills {
+		skill := &a.skills[i]
+		if skill.Disabled {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString("\n\nAvailable skills (metadata only; use read_skill to load instructions when needed):\n")
+		}
+		b.WriteString("- ")
+		b.WriteString(skill.Name)
+		b.WriteString(": ")
+		b.WriteString(skill.Description)
+		b.WriteString(" (location: ")
+		b.WriteString(skill.Path)
+		b.WriteString(")\n")
 	}
 	return b.String()
 }

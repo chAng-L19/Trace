@@ -1,3 +1,5 @@
+import {providerKey} from './model-settings.js';
+
 // Results stay in memory and belong to exact fields plus the saved credential generation.
 // Credentials are never rendered, logged, or put in browser storage here.
 export function createProviderProbe({api,getState,getElement,onChange=()=>{}}){
@@ -17,8 +19,16 @@ export function createProviderProbe({api,getState,getElement,onChange=()=>{}}){
     }
     const c=getState().config,{name,storedName,fields}=draft(),next=signature(fields,name,c.revision||'',storedName),saved=profile(c,name);
     if(next!==identity){reset();identity=next;result=observed.get(name)?.identity===next?observed.get(name).result:null}
+    // Only exact saved identities belong on cards, not a same-name draft response.
+    ['default',...Object.keys(c.providers||{})].forEach(key=>{
+      const badge=getElement('profile-status-'+providerKey(key));
+      if(!badge)return;
+      const observation=savedResult(key),status=observation?.status||(key==='default'&&!c.provider?.url?'mock':'unprobed');
+      badge.dataset.status=status;
+      badge.textContent=({success:'检测通过',responded:'有响应 · 未通过',failed:observation?.detail?.startsWith('检测已取消')?'检测已取消':'检测失败',mock:'本地模拟'})[status]||'未检测';
+    });
     const mock=fields.url==='',matchesSavedConfig=storedName===name&&!!saved&&['url','model','api_key'].every(key=>fields[key]===(saved[key]||''));
-    const probeStatus=controller?'probing':result?.status||(mock?'mock':'unprobed');
+    const probeStatus=controller?'probing':result?.status||(mock&&name==='default'?'mock':'unprobed');
     onChange({provider:name,status:probeStatus,matchesSavedConfig,model:fields.model,savedResult:savedResult(name),activeResult:activeObservation(),detail:result?.detail,elapsed_ms:result?.elapsed_ms,checked_at:result?.checked_at});
     const status=getElement('provider-probe-status'),button=getElement('provider-probe-button'),cancel=getElement('provider-probe-cancel');
     if(!status||!button||!cancel)return;

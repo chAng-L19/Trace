@@ -74,10 +74,29 @@ func (a *Agent) setContinuedDispatch(ctx context.Context, id, taskID string, ena
 	return err
 }
 
-// The listener exists only for the current tool invocation. It wakes the
-// existing dispatcher, never starts another model loop or interrupts the tool.
-// At the tool boundary, join any in-flight admission before the next model turn.
+// Avoid a full admission attempt when the root's own running children already
+// fill the tree. Every actual claim still checks the entire current tree.
+func (a *Agent) continueObservedFrontier(claim, prepare context.Context, current Observation) (bool, error) {
+	if len(current.Plan.ContinuousDispatch) == 0 || workerParentStopped(current.Run) {
+		return false, nil
+	}
+	for _, id := range current.Plan.ContinuousDispatch {
+		task, err := planTask(&Snapshot{Plan: current.Plan}, id)
+		if err == nil && (task.Status == "blocked_capability" || hasString(current.Plan.Frontier, id)) {
+			result, err := a.dispatchObservedFrontier(claim, prepare, context.Background(), current, true)
+			return len(result.Workers) > 0, err
+		}
+	}
+	return false, nil
+}
+
+// Joining the listener drains a reserved preparation, but closes admission
+// immediately. Cancelling parent also interrupts the preparation itself.
 func (a *Agent) startContinuedDispatch(parent context.Context, id string) (func() error, error) {
+	return a.startContinuedDispatchWithPreparation(parent, parent, id)
+}
+
+func (a *Agent) startContinuedDispatchWithPreparation(parent, prepare context.Context, id string) (func() error, error) {
 	changes, unsubscribe := a.store.SubscribeScheduling(id)
 	before, err := a.store.Observe(id)
 	if err != nil {
@@ -88,14 +107,14 @@ func (a *Agent) startContinuedDispatch(parent context.Context, id string) (func(
 		unsubscribe()
 		return nil, nil
 	}
-	capacity, err := a.runtimeWorkerCapacityContext(parent, id)
-	if err != nil {
-		unsubscribe()
-		return nil, err
-	}
 	var rootChanges <-chan struct{}
 	var rootUnsubscribe func()
-	if capacity.RootRunID != id {
+	if before.Run.ParentTaskID != "" && before.Run.ParentRunID != "" {
+		capacity, err := a.runtimeWorkerCapacityContext(parent, id)
+		if err != nil {
+			unsubscribe()
+			return nil, err
+		}
 		rootChanges, rootUnsubscribe = a.store.SubscribeScheduling(capacity.RootRunID)
 	}
 	ctx, cancel := context.WithCancel(parent)
@@ -114,6 +133,12 @@ func (a *Agent) startContinuedDispatch(parent context.Context, id string) (func(
 				return
 			default:
 			}
+			// A child receipt can outlive a failed parent commit, with no
+			// scheduling hint or ready frontier until the receipt is applied.
+			if err := a.reconcileWorkerSettlements(id); err != nil {
+				done <- err
+				return
+			}
 			current, err := a.store.Observe(id)
 			if err != nil {
 				done <- err
@@ -123,17 +148,9 @@ func (a *Agent) startContinuedDispatch(parent context.Context, id string) (func(
 				done <- nil
 				return
 			}
-			candidates := filterContinuedFrontier(current.Plan, current.Plan.Frontier)
-			for _, task := range current.Plan.Tasks {
-				if task.Status == "blocked_capability" && hasString(current.Plan.ContinuousDispatch, task.ID) {
-					candidates = append(candidates, task.ID)
-				}
-			}
-			if len(candidates) > 0 {
-				if _, err = a.dispatchSelectedFrontier(ctx, context.Background(), id, true); err != nil {
-					done <- err
-					return
-				}
+			if _, err := a.continueObservedFrontier(ctx, prepare, current); err != nil {
+				done <- err
+				return
 			}
 			select {
 			case <-ctx.Done():

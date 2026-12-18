@@ -88,6 +88,24 @@ func contextAsset(s *Snapshot, id string) *Asset {
 	return nil
 }
 
+// Review and revocation can return full history. Keep only the request and
+// response fields needed by actionMatchesResponse after verification.
+func (a *Agent) loadWorkerContextSource(runID string) (Snapshot, error) {
+	source, err := a.store.loadVerifiedSourceProjection(runID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	for i := range source.Requests {
+		r := &source.Requests[i]
+		*r = ModelRequest{ID: r.ID, Purpose: r.Purpose}
+	}
+	for i := range source.Responses {
+		r := &source.Responses[i]
+		r.Response = ModelResponse{ToolCalls: append([]ToolCall(nil), r.Response.ToolCalls...)}
+	}
+	return source, nil
+}
+
 // Cross-run reads happen outside Store.Update and never enter the derived
 // provenance recursion, which already validates parent -> child evidence.
 func (a *Agent) workerContextSource(parent *Snapshot, runID string) (*Snapshot, error) {
@@ -98,7 +116,7 @@ func (a *Agent) workerContextSource(parent *Snapshot, runID string) (*Snapshot, 
 		if w.RunID != runID {
 			continue
 		}
-		s, err := a.store.Load(runID)
+		s, err := a.loadWorkerContextSource(runID)
 		if err != nil {
 			return nil, err
 		}
@@ -110,20 +128,21 @@ func (a *Agent) workerContextSource(parent *Snapshot, runID string) (*Snapshot, 
 	return nil, fmt.Errorf("source run is not a registered child")
 }
 
-// Each projection loads a source once, including errors; the next request revalidates it.
+// Each projection pins one verified, history-trimmed snapshot per source.
+// A later projection starts fresh so persisted revocation is reconsidered.
 func (a *Agent) workerContextSources(parent *Snapshot) func(string) (*Snapshot, error) {
-	sources := map[string]*Snapshot{parent.Run.ID: parent}
+	sources := map[string]*Snapshot{}
 	sourceErrors := map[string]error{}
 	return func(runID string) (*Snapshot, error) {
-		if runID == "" {
-			runID = parent.Run.ID
+		if runID == "" || runID == parent.Run.ID {
+			return parent, nil
 		}
-		if s, ok := sources[runID]; ok {
-			return s, sourceErrors[runID]
+		if source, ok := sources[runID]; ok {
+			return source, sourceErrors[runID]
 		}
-		s, err := a.workerContextSource(parent, runID)
-		sources[runID], sourceErrors[runID] = s, err
-		return s, err
+		source, err := a.workerContextSource(parent, runID)
+		sources[runID], sourceErrors[runID] = source, err
+		return source, err
 	}
 }
 
@@ -201,7 +220,7 @@ func (a *Agent) workerRootSource(parent *Snapshot, id string) *WorkerRootSource 
 			return nil
 		}
 		seen[parent.Run.ID] = true
-		ancestor, err := a.store.Load(parent.Run.ParentRunID)
+		ancestor, err := a.loadWorkerContextSource(parent.Run.ParentRunID)
 		if err != nil || !handoffRegistered(&ancestor, WorkerContextHandoff{SourceRunID: parent.Run.ID, SourceTaskID: parent.Run.ParentTaskID, WorkerID: c.WorkerID}) {
 			return nil
 		}
@@ -323,7 +342,7 @@ func (a *Agent) workerContextProjection(s *Snapshot) string {
 	raw, _ := json.Marshal(s.WorkerContext)
 	var c WorkerContext
 	json.Unmarshal(raw, &c)
-	parent, err := a.store.Load(c.ParentRunID)
+	parent, err := a.loadWorkerContextSource(c.ParentRunID)
 	registered := false
 	for _, w := range parent.Workers {
 		if w.RunID == s.Run.ID && w.TaskID == s.Run.ParentTaskID && (c.WorkerID == "" || c.WorkerID == w.ID) {

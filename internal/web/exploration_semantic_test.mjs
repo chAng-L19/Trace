@@ -26,7 +26,18 @@ assert.ok(graph.edges.some(e=>e.from==='evidence:retest'&&e.to==='finding:observ
 assert.ok(graph.edges.some(e=>e.from==='task:compare'&&e.to==='evidence:asset'));
 assert.equal(graph.nodes.find(n=>n.id==='requirement:response').state,'待核对');
 assert.equal(graph.nodes.find(n=>n.id==='finding:observation').state,'待补证据');
-assert.equal(graph.nodes.find(n=>n.id==='goal').state,'运行：已完成');
+assert.equal(graph.nodes.find(n=>n.id==='goal').state,'记录状态：已完成');
+// Persisted run state is not a live-execution assertion, including archived data.
+for(const [status,title] of [['running','运行中'],['waiting_tool','等待工具结果'],['completed','已完成']]){
+  for(const execution_active of [true,false,undefined]){
+    const run={...snap.run,status,...(execution_active===undefined?{}:{execution_active})};
+    const recorded={...snap,run},before=JSON.stringify(recorded);
+    assert.equal(explorationData(recorded).nodes.find(n=>n.id==='goal').state,'记录状态：'+title);
+    assert.ok(explorationGraph({snap:recorded}).includes('<p class="note">记录状态：'+title+' · 阶段验收：'));
+    assert.ok(renderExplorationDetail(recorded,'goal').includes('<p>记录状态：'+title+' · 目标验收：'));
+    assert.equal(JSON.stringify(recorded),before,'display labels must not rewrite stored or execution state');
+  }
+}
 assert.equal(graph.nodes.find(n=>n.id==='report').state,'业务：未完成','run completion does not imply business success');
 assert.ok(graph.nodes.every(n=>typeof n.title==='string'&&typeof n.summary==='string'));
 assert.match(explorationGraph({snap}),/exploration-node-summary/);
@@ -177,6 +188,7 @@ assert.equal(explorationData({...projected,child_reports:[{...receipt,source_has
 const expanded=explorationProjection(all,{expanded:new Set(['task:compare'])});
 for(const id of [old.id,latest.id,'child-source:'+childReportKey(history),'child-source:'+childReportKey(receipt),'evidence:original'])assert.ok(expanded.nodes.some(n=>n.id===id),'task disclosure retains '+id);
 assert.equal(explorationProjection(all,{expanded:new Set(['task:prepare'])}).nodes.some(n=>n.id===old.id),false,'expanding another task does not expose unrelated history');
+assert.ok(expanded.nodes.length>mainline.nodes.length,'expansion adds folded history to the graph projection');
 assert.deepEqual(explorationProjection(all),mainline,'expansion is presentation state, not a mutation of all graph data');
 assert.equal(explorationProjection(all,{projection:'all'}),all);
 assert.equal(explorationProjection(all,{query:'历史访问'}),all,'search includes folded visits and original text');

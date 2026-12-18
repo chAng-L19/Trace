@@ -128,24 +128,61 @@ func TestWorkerMethodRecallBudgetPreservesContractAndTools(t *testing.T) {
 	}
 }
 
+func TestWorkerMethodRecallScopesAutomaticSearchToParentAndReferences(t *testing.T) {
+	a, store, source, _ := catalogFixture(t)
+	entry, err := store.CreateEvidenceChain(source.Run.ID, EvidenceChain{Name: "document indexing", Summary: "prior method", Steps: []EvidenceChainStep{{EvidenceID: source.Evidence[0].ID}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := store.Load(createTestRun(t, a))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.recallWorkerMethods(&parent, "document indexing"); len(got) != 0 {
+		t.Fatalf("unrelated catalog entered dispatch: %+v", got)
+	}
+	hits, _, err := store.SearchEvidenceChains("document indexing", 10)
+	if err != nil || len(hits) != 1 || hits[0].ChainID != entry.Chain.ID {
+		t.Fatalf("explicit catalog search lost method: %v %v", hits, err)
+	}
+	parent, err = store.Update(parent.Run.ID, func(s *Snapshot) error {
+		s.EvidenceChainRefs = []EvidenceChainReference{methodTestRef(entry), methodTestRef(entry), {SourceRunID: "missing", ChainID: "missing"}}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := a.recallWorkerMethods(&parent, "document indexing"); len(got) != 1 || got[0] != chainSearchHit(entry) {
+		t.Fatalf("reference lost or missing source promoted: %+v", got)
+	}
+}
+
 func TestWorkerMethodRecallCapsAndMissingOrStaleSources(t *testing.T) {
 	a, store, source, _ := catalogFixture(t)
+	recall := func(goal string) []EvidenceChainSearchHit {
+		t.Helper()
+		parent, err := store.Load(source.Run.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a.recallWorkerMethods(&parent, goal)
+	}
 	for i := 0; i < 5; i++ {
 		_, err := store.CreateEvidenceChain(source.Run.ID, EvidenceChain{Name: "recall " + strings.Repeat("x", i+1), Summary: "bounded", Steps: []EvidenceChainStep{{EvidenceID: source.Evidence[0].ID}}})
 		if err != nil {
 			t.Fatal(err)
 		}
 	}
-	if got := a.recallWorkerMethods("recall"); len(got) != 3 {
+	if got := recall("recall"); len(got) != 3 {
 		t.Fatalf("candidate count unbounded: %+v", got)
 	}
-	if got := a.recallWorkerMethods(""); len(got) != 0 {
+	if got := recall(""); len(got) != 0 {
 		t.Fatal("empty task recalled arbitrary history")
 	}
 	if _, err := store.CreateEvidenceChain(source.Run.ID, EvidenceChain{Name: "oversized", Summary: strings.Repeat("large", 1000), Steps: []EvidenceChainStep{{EvidenceID: source.Evidence[0].ID}}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.recallWorkerMethods("oversized"); len(got) != 1 || len([]rune(got[0].Summary)) != 400 {
+	if got := recall("oversized"); len(got) != 1 || len([]rune(got[0].Summary)) != 400 {
 		t.Fatal("long summary did not produce a bounded candidate")
 	}
 	for i := 0; i < 3; i++ {
@@ -154,7 +191,7 @@ func TestWorkerMethodRecallCapsAndMissingOrStaleSources(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	bounded := a.recallWorkerMethods("unicode")
+	bounded := recall("unicode")
 	raw, _ := json.Marshal(bounded)
 	if len(bounded) != 1 || len(raw) > 4096 {
 		t.Fatalf("multi-byte candidates exceeded aggregate byte cap: %d / %d", len(bounded), len(raw))
@@ -171,13 +208,13 @@ func TestWorkerMethodRecallCapsAndMissingOrStaleSources(t *testing.T) {
 	if _, err := store.CreateEvidenceChain(source.Run.ID, EvidenceChain{Name: "large-identity", Summary: "bounded", MethodID: strings.Repeat("identity", 1000), Steps: []EvidenceChainStep{{EvidenceID: source.Evidence[0].ID}}}); err != nil {
 		t.Fatal(err)
 	}
-	if got := a.recallWorkerMethods("large-identity"); len(got) != 0 {
+	if got := recall("large-identity"); len(got) != 0 {
 		t.Fatal("oversized identity was truncated or bypassed byte cap")
 	}
 	if got := store.currentWorkerMethodCandidates([]EvidenceChainSearchHit{{SourceRunID: "missing", ChainID: "missing", ChainHash: "missing"}}); len(got) != 0 {
 		t.Fatal("missing source recommendation survived")
 	}
-	stale := a.recallWorkerMethods("recall")
+	stale := recall("recall")
 	if len(stale) == 0 {
 		t.Fatal("source candidate missing")
 	}

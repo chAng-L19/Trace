@@ -301,7 +301,7 @@ func TestExistingLocalProjectAndWrapperShareUpdatedSource(t *testing.T) {
 	var actual agent.Skill
 	for _, skill := range s.skillsWithSources() {
 		if skill.Name == "wrapper" {
-			actual = skill
+			actual = skill.Skill
 		}
 	}
 	if actual.IntegrationID == "" || !samePath(actual.LocalPath, next.LocalPath) {

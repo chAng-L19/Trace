@@ -1,12 +1,12 @@
 import {esc,btn,empty,short,when} from './ui.js';
 import {evidenceDetail} from './evidence.js';
 import {runLink} from './run-management.js';
-const sourceState=e=>({current:'当前版本',unverified:'版本固定 · 来源未验证',superseded:'历史版本',invalid:'来源失效',missing:'来源缺失',changed:'来源已变化'}[e.source_status]||'版本状态未记录');
+const sourceState=e=>({current:'当前版本',unverified:'版本固定 · 来源未验证',superseded:'历史版本',invalid:'来源失效',missing:'来源缺失',changed:'来源已变化',unknown:'来源未知',conflict:'来源冲突'}[e.source_status]||e.source_status||'版本状态未记录');
 
 // The outer step is the disclosure; show its output when that step opens.
 const operationDetail=(op)=>evidenceDetail({...op.evidence,verification:op.verification},{catalogRun:op.run_id,run:{id:op.run_id},actions:op.action?[op.action]:[],expandOutput:true});
 
-const status=value=>({verified:'来源完整',unverified:'含未验证操作',invalid:'来源失效'}[value]||'待核对来源');
+const status=value=>esc(({verified:'来源完整',unverified:'含未验证操作',invalid:'来源失效',unknown:'来源未知',conflict:'来源冲突'})[value]||value||'待核对来源');
 export const chainKey=entry=>entry.run_id+'/'+entry.chain.id+'/'+(entry.expected_hash||entry.chain.content_hash);
 export function chainVisible(s,runID=''){
   const query=(s.chainQuery||'').trim().toLowerCase(),all=s.chainsScope!==undefined&&s.chainsScope!==runID?[]:s.chains||[];
@@ -18,14 +18,55 @@ export function chainVisible(s,runID=''){
   }
   return s.chainsPage?entries:entries.filter(e=>!query||JSON.stringify([e.chain,e.run_goal,e.purpose]).toLowerCase().includes(query));
 }
+function chainRow(entry,runID){
+  const c=entry.chain,hash=entry.expected_hash||c.content_hash;
+  const attrs=`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(hash)}"`;
+  const differs=entry.expected_hash&&entry.expected_hash!==c.content_hash;
+  const missing=entry.source_status==='missing'||!c.content_hash;
+  const source=entry.run_deleted?'原会话已隐藏':missing?'来源链路缺失':entry.run_id===runID?'当前会话':`<a href="${esc(runLink(entry.run_id,{tab:'evidence'}))}">来源会话 ↗</a>`;
+  const identity=encodeURIComponent(chainKey(entry));
+  return `<article class="catalog-row" id="chain-${identity}">
+    <div class="catalog-main">
+      <button class="catalog-title" type="button" data-action="chain-detail" ${attrs}><strong>${esc(c.name)}</strong><span>${esc(c.summary)}</span></button>
+      <div class="catalog-meta"><span>${c.steps.length} 个操作</span><span>${when(c.created_at)}</span></div>
+      <span class="catalog-method">${esc(c.variant||'初始链路')} · 方法 ${esc(short(c.method_id)||'未记录')}${c.applicability?' · '+esc(c.applicability):''}</span>
+    </div>
+    <div class="catalog-origin"><strong>${entry.reference?'固定引用':'原始链路'}</strong>
+      <span class="source-goal" title="${esc(entry.run_goal)}">${esc(entry.run_goal?.slice(0,100))}</span>
+      <span>${source} · <code title="${esc(entry.run_id)}">${esc(short(entry.run_id))}</code></span>
+      ${entry.purpose?`<span>引用用途：${esc(entry.purpose)}</span>`:''}
+    </div>
+    <div class="catalog-audit"><span class="status ${esc(entry.verification)}">${differs&&!missing?'当前内容 · ':''}${status(entry.verification)}</span>
+      <span>${esc(sourceState(entry))}</span>${entry.history_readable===false?'<span>历史内容不可读取</span>':''}
+      ${entry.source_reason?`<span>${esc(entry.source_reason)}</span>`:''}${entry.reference_error?`<span>${esc(entry.reference_error)}</span>`:''}
+    </div>
+    <div class="catalog-row-actions">
+      ${entry.reference?btn('chain-unreference','取消引用',`${attrs} data-target="${esc(runID)}"`):btn('chain-detail','展开链路',attrs)}
+      ${btn('chain-reference','引用到会话',attrs)}
+    </div>
+    ${differs?`<div class="chain-conflict"><strong>${missing?'固定来源缺失':'固定引用与当前版本不一致'}</strong>
+      <span>固定 SHA256 <code>${esc(entry.expected_hash)}</code></span><span>当前 SHA256 <code>${esc(c.content_hash||'未记录')}</code></span></div>`:
+      `<details class="catalog-version" id="version-${identity}"><summary>链路 ID 与校验值</summary><code>${esc(c.id)} · SHA256 ${esc(hash||'未记录')}</code></details>`}
+  </article>`;
+}
 export function chainPanel(s,runID=''){
-  const entries=chainVisible(s,runID);
-  return `<div class="section-label">操作证据链 <span>${entries.length}${s.chainsPage?' / '+s.chainsPage.total:''} 条链路</span></div><p class="note">一条链路是一份证据，按顺序保存可复用的操作与结果。展开任意一步查看输入、输出和来源；引用不会重新执行。</p><div class="toolbar">${btn('chain-refresh','刷新链路')}${btn('chain-compose','整理操作为证据链')}${btn('catalog-mode','查看原始操作记录','data-mode="records"')}</div><label>搜索链路、方法或经验（服务端分页检索）<input id="chain-query" value="${esc(s.chainQuery||'')}" placeholder="名称、变体、适用条件、经验"></label>${s.chainsError?`<p role="alert" class="inline-error">${esc(s.chainsError)}</p>`:''}${s.chains&&(s.chainsScope===undefined||s.chainsScope===runID)?`<div class="catalog-list">${entries.map(e=>`<article class="catalog-row"><button class="catalog-title" data-action="chain-detail" data-run="${esc(e.run_id)}" data-id="${esc(e.chain.id)}" data-hash="${esc(e.expected_hash||e.chain.content_hash)}"><h3>${esc(e.chain.name)}</h3><p>${esc(e.chain.summary)}</p><p class="note">${esc(sourceState(e))}${e.source_reason?' · '+esc(e.source_reason):''} · SHA256 ${esc(e.expected_hash||e.chain.content_hash||'未记录')}</p><p class="note">${esc(e.chain.variant||'初始链路')} · 方法 ${esc(short(e.chain.method_id))}${e.chain.applicability?' · '+esc(e.chain.applicability):''}</p>${e.purpose?`<p>引用用途：${esc(e.purpose)}</p>`:''}<small>${e.chain.steps.length} 个操作 · ${esc(e.run_goal)} · ${when(e.chain.created_at)}${e.run_deleted?' · 原会话已隐藏':''}${e.reference_error?' · '+esc(e.reference_error):''}</small></button><div class="catalog-row-actions"><span class="status ${esc(e.verification)}">${status(e.verification)}</span>${e.reference?btn('chain-unreference','取消引用',`data-run="${esc(e.run_id)}" data-id="${esc(e.chain.id)}" data-hash="${esc(e.expected_hash)}" data-target="${esc(runID)}"`):btn('chain-detail','展开链路',`data-run="${esc(e.run_id)}" data-id="${esc(e.chain.id)}" data-hash="${esc(e.expected_hash||e.chain.content_hash)}"`)}${btn('chain-reference','引用到会话',`data-run="${esc(e.run_id)}" data-id="${esc(e.chain.id)}" data-hash="${esc(e.expected_hash||e.chain.content_hash)}"`)}</div></article>`).join('')||empty('暂无操作证据链','从原始操作中选择相关步骤，填写链路名称和用途后保存；原始记录仍完整保留。')}</div>` :'<p class="note">正在加载操作证据链…</p>'}${s.chainsPage?`<div class="buttons">${btn('chain-page','最新一页')}${s.chainsPage.next_before?btn('chain-page','更早一页',`data-before="${esc(s.chainsPage.next_before)}"`):''}</div>`:''}`;
+  const scoped=s.chainsScope===undefined||s.chainsScope===runID;
+  const ready=scoped&&s.chains,entries=ready?chainVisible(s,runID):[];
+  const page=ready&&s.chainsPage,error=scoped&&s.chainsError;
+  const search=`<div class="catalog-filters chain-filters"><label>搜索证据链<input type="search" id="chain-query" data-ephemeral="true" value="${esc(s.chainQuery)}" placeholder="名称、会话目标、方法、经验或引用用途"></label>
+    <p class="note">按操作顺序核对输入、输出和来源。引用不会重新执行，也不代表结论通过。</p></div>`;
+  if(!ready)return search+(error?`<p role="alert" class="inline-error">${esc(error)}</p>`:'<p class="note" role="status">正在读取操作证据链…</p>');
+  const pagination=page?`<div class="buttons">${btn('chain-page','最新一页')}${page.next_before?btn('chain-page','更早一页',`data-before="${esc(page.next_before)}"`):''}</div>`:'';
+  const none=s.chainQuery?.trim()?empty('没有匹配的证据链','请调整搜索词，或切换到原始操作记录。'):empty('暂无操作证据链','原始操作单独保存。切换到「原始操作记录」即可查阅，不必先整理成链。');
+  return `${search}${error?`<p role="alert" class="inline-error">${esc(error)} · 下方为上次读取的链路</p>`:''}
+    <div class="catalog-actions"><span role="status">${page?`本页 ${entries.length} / ${page.total}`:entries.length} 条链路</span>${pagination}</div>
+    <div class="catalog-list">${entries.length?`<div class="catalog-columns" aria-hidden="true"><span>证据链 / 操作</span><span>来源与用途</span><span>来源校验 / 版本</span><span>操作</span></div>${entries.map(entry=>chainRow(entry,runID)).join('')}`:none}</div>`;
 }
 export function chainDetail(entry){
   const c=entry.chain;
+  const history=entry.history_readable===false?'不可读取':entry.history_readable===true?'可读取':'状态未记录';
   const usages=`<section><h4>方法与经验</h4><p>${esc(c.variant||'初始链路')} · ${esc(c.method_id||'独立方法')}</p>${c.applicability?`<p>适用条件：${esc(c.applicability)}</p>`:''}${c.lesson?`<p>经验：${esc(c.lesson)}</p>`:''}${c.derived_from?.length?`<p class="note">吸收 ${c.derived_from.length} 条来源链路的经验；保留各自固定版本。</p>`:''}${btn('chain-evolve','吸收新经验 / 新建方法变体',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(c.content_hash)}"`)}</section>`+(entry.referenced_by||[]).map(r=>`<p>${esc(r.run_goal)}${r.purpose?' · 用途：'+esc(r.purpose):''}${r.run_deleted?' · 会话已隐藏':''} ${btn('chain-unreference','取消此引用',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(r.chain_hash)}" data-target="${esc(r.run_id)}"`)}</p>`).join('');
-  return `<div class="evidence-readable"><h3>${esc(c.name)}</h3><p>${esc(c.summary)}</p><p class="note">${esc(sourceState(entry))} · ${esc(entry.source_reason||'来源与版本分别核对')} · 历史内容${entry.history_readable===false?'不可读取':'可读取'}</p><div class="toolbar">${btn('copy-link','复制固定版本链接',`data-href="${esc(runLink(entry.run_id,{tab:'evidence',chain:c.id,chain_run:entry.run_id,chain_hash:c.content_hash}))}"`)}<span class="status ${esc(entry.verification)}">${status(entry.verification)}</span><span>${c.steps.length} 个操作</span>${btn('chain-reference','引用到会话',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(c.content_hash)}"`)}${btn('chain-export','导出整条链路',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(c.content_hash)}"`)}${btn('chain-delete','移除链路组织记录',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(c.content_hash)}"`)}</div>${usages?`<section><h4>整链引用</h4>${usages}</section>`:''}<ol class="evidence-chain-steps">${(entry.operations||[]).map((op,i)=>`<li><details id="chain-step-${i}" class="request-details"><summary>${i+1}. ${esc(op.label||op.action?.local_name||op.action?.remote_name||op.action?.name||'操作记录')} · ${status(op.verification)}</summary><p class="note">来源 ${esc(short(op.run_id))} / ${esc(op.evidence_id)}</p>${op.error?`<p class="inline-error">${esc(op.error)}</p>`:''}${op.action?`<h4>操作输入</h4><pre>${esc(op.action.arguments)}</pre>`:''}${op.evidence?operationDetail(op):'<p class="note">来源记录已缺失。</p>'}</details></li>`).join('')}</ol><details class="request-details"><summary>整链来源与校验值</summary><pre>${esc(JSON.stringify({source_run_id:entry.run_id,chain:c},null,2))}</pre></details></div>`;
+  return `<div class="evidence-readable"><h3>${esc(c.name)}</h3><p>${esc(c.summary)}</p><div class="evidence-identity"><p>来源会话 · <code>${esc(entry.run_id)}</code>${entry.run_deleted?' · 已隐藏':''}</p><p>${esc(entry.run_goal)}</p><p class="note">${esc(sourceState(entry))} · ${esc(entry.source_reason||'来源与版本分别核对')} · 历史内容${history}</p><code>SHA256 ${esc(c.content_hash||'未记录')}</code></div><div class="toolbar">${btn('copy-link','复制固定版本链接',`data-href="${esc(runLink(entry.run_id,{tab:'evidence',chain:c.id,chain_run:entry.run_id,chain_hash:c.content_hash}))}"`)}<span class="status ${esc(entry.verification)}">${status(entry.verification)}</span><span>${c.steps.length} 个操作</span>${btn('chain-reference','引用到会话',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(c.content_hash)}"`)}${btn('chain-export','导出整条链路',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(c.content_hash)}"`)}${btn('chain-delete','移除链路组织记录',`data-run="${esc(entry.run_id)}" data-id="${esc(c.id)}" data-hash="${esc(c.content_hash)}"`)}</div>${usages?`<section><h4>整链引用</h4>${usages}</section>`:''}<ol class="evidence-chain-steps">${(entry.operations||[]).map((op,i)=>`<li><details id="chain-step-${i}" class="request-details"><summary>${i+1}. ${esc(op.label||op.action?.local_name||op.action?.remote_name||op.action?.name||'操作记录')} · ${status(op.verification)}</summary><p class="note">来源 ${esc(op.run_id)} / ${esc(op.evidence_id)}</p>${op.error?`<p class="inline-error">${esc(op.error)}</p>`:''}${op.action?`<h4>操作输入</h4><pre>${esc(op.action.arguments)}</pre>`:''}${op.evidence?operationDetail(op):'<p class="note">来源记录已缺失。</p>'}</details></li>`).join('')}</ol><details class="request-details"><summary>整链来源与校验值</summary><pre>${esc(JSON.stringify({source_run_id:entry.run_id,chain:c},null,2))}</pre></details></div>`;
 }
 export function chainComposeForm(entries,runs,selected=[],priorSteps=[]){
   const keys=new Set(selected);

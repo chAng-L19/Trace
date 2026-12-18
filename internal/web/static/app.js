@@ -3,6 +3,7 @@ export {esc} from './ui.js';
 import {projectEvent,mergePreview,isPreviewEvent} from './live.js';
 import {workerMessageInput} from './workers.js';
 import {renderExplorationDetail,resolveEvidenceReference,updateExplorationSearch,locateExploration,mountExploration,explorationControl,selectExplorationChain} from './exploration.js';
+import {filterResearchCatalog,mountResearchCatalog,activateResearchTab,prepareResearchExpansion} from './research-catalog.js';
 import {evidenceDetail} from './evidence.js';
 import {timelineSources,readTimeline,recordedActionDetail} from './event-timeline.js';
 import {createChainEvents} from './evidence-chain-events.js';
@@ -16,7 +17,7 @@ import {readConfigForm} from './settings.js';
 import {messageDeliveryDetail,runDiagnosticsDetail} from './run-diagnostics.js';
 import {measureUI,performanceSample,performanceDiagnostics,uiNow} from './performance.js';
 export {performanceDiagnostics} from './performance.js';
-import {addModelRow,resetModelRows,syncModelFields} from './model-settings.js';
+import {addModelRow,resetModelRows,syncModelFields,providerKey} from './model-settings.js';
 import {rememberConfigRevision,configRevision,forgetConfigRevision,configHeaders,configConflictMessage,mergeToolSelection} from './config-revision.js';
 import {syncReconFields} from './recon-settings.js';
 import {createWorkerCapacity} from './worker-capacity.js';
@@ -24,11 +25,11 @@ import {createSearchSourceProbe} from './search-source-probe.js';
 import {createSettingsLoader} from './settings-loader.js';
 import {createMCPStatus} from './mcp-status.js';
 import {createProviderProbe} from './provider-probe.js';
-import {activeProvider,switchProviderProfile,providerEditorName,providerEditorSelection} from './provider-profiles.js';
+import {activeProvider,syncProviderCards,switchProviderProfile,providerSaveFeedback,providerEditorName,providerEditorSelection} from './provider-profiles.js';
 import {paintAttachments,chooseAttachments,removeAttachment,uploadAttachments,clearAttachments} from './attachments.js';
 import {sourceLinks,integrationActions,readIntegration,integrationResult} from './integrations.js';
-import {readTask,readMCP,mcpEditor,recordDetail,budgetHelp,mcpDetail,mcpTools,toolDetail} from './workforms.js';
-import {patchLive,patchConversationPreview,redraw,rememberInput,forgetForm,captureWorkerForm,acknowledgeWorkerForm,setField,filterTools,filterServiceTools,mcpTransport,viewScope,formFeedback,locateGraph} from './interactions.js';
+import {readTask,readMCP,mcpEditor,parseMCPPaste,fillMCPEditor,recordDetail,budgetHelp,mcpDetail,mcpTools,toolDetail} from './workforms.js';
+import {patchLive,patchConversationPreview,redraw,rememberInput,forgetForm,captureWorkerForm,acknowledgeWorkerForm,setField,filterTools,filterServiceTools,mcpTransport,bindMCPToggleTargets,viewScope,formFeedback,locateGraph} from './interactions.js';
 import {createRunManagement,readCreationOptions,runLink} from './run-management.js';
 import {createDelivery,copyText} from './delivery.js';
 import {graphSnapshot,replayEvents,detailSnapshot,historyDetail} from './history-projection.js';
@@ -43,7 +44,7 @@ const mcpStatus=createMCPStatus({api,getState:()=>state,getElement:id=>document.
 const providerProbe=createProviderProbe({api,getState:()=>state,getElement:id=>document.getElementById(id),onChange:modelConnection});
 const workerCapacity=createWorkerCapacity({api,getRun:()=>state.page==='history'&&state.historyDetail?state.selected:'',getElement:()=>document.querySelector('[data-worker-tree-capacity]')});
 const searchSourceProbe=createSearchSourceProbe({api,getState:()=>state,getElement:id=>document.getElementById(id)});
-const chainEvents=createChainEvents({state,api,showDetail,render,refresh,notice,captureNotice:scopedNotice,beginDetail:()=>({nav:navigation,detail:++detailRevision,run:state.selected}),isCurrent:token=>token.nav===navigation&&token.detail===detailRevision&&token.run===state.selected});
+const chainEvents=createChainEvents({state,api,showDetail,render,refresh,notice,captureNotice:scopedNotice,beginDetail:owner=>({nav:navigation,detail:++detailRevision,run:state.selected,requireDialog:!!owner?.closest?.('#detail-dialog')}),isCurrent:token=>token.nav===navigation&&token.detail===detailRevision&&token.run===state.selected&&(!token.requireDialog||$('#detail-dialog').open)});
 const runManagement=createRunManagement({state,api,showDetail,refresh,refreshRun,render,notice,captureNotice:scopedNotice});
 const delivery=createDelivery({state,showDetail,refreshRun,notice,captureNotice:scopedNotice,token:()=>({nav:navigation,detail:detailRevision,run:state.selected}),isCurrent:t=>t.nav===navigation&&t.detail===detailRevision&&t.run===state.selected&&$('#detail-dialog').open});
 const conversationHistory=createConversationHistory({state,api:(...args)=>workerCapacity.foreground(()=>api(...args)),render});
@@ -69,14 +70,23 @@ function modelConnection(result={}){
   el.textContent=text;el.dataset.status=status;el.title=text+'\n'+detail;
 }
 function renderRunCount(){
-  const running=$('#running-count');if(running){running.textContent=state.runsLoaded===false?'正在读取任务':state.listError?'任务状态待更新':state.runs.filter(r=>r.status==='running').length+' 正在运行'+(state.runs.some(r=>r.status==='waiting_tool')?' · '+state.runs.filter(r=>r.status==='waiting_tool').length+' 等待结果':'');running.dataset.active=String(state.runs.some(r=>r.status==='running'))}
+  const running=$('#running-count');if(!running)return;
+  // The overview already has primary-session counts. Keep list failures and
+  // loading visible here, but don't repeat a differently scoped global total.
+  const pendingText=state.runsLoaded===false?'正在读取任务':state.listError?'任务状态待更新':'';
+  running.hidden=state.page==='overview'&&!pendingText;
+  if(running.hidden)return;
+  const executing=state.runs.filter(r=>r.status==='running').length,waiting=state.runs.filter(r=>r.status==='waiting_tool').length;
+  running.textContent=pendingText||executing+' 正在运行'+(waiting?' · '+waiting+' 等待结果':'');
+  running.dataset.active=String(!pendingText&&executing>0);
 }
 function render(force=false){
   const info=state.page==='settings'?{provider:['模型与 API','07 / MODEL CONNECTION'],tools:['MCP 管理','08 / MCP'],local:['MCP 管理','08 / MCP'],skills:['Skill 管理','09 / SKILLS']}[state.settingTab]:pageInfo[state.page]||pageInfo.overview;$('#page-title').textContent=info[0];$('#section-code').textContent=info[1].split(' / ').slice(1).join(' / ')||info[1];
   renderRunCount();
   document.querySelectorAll('[data-page]').forEach(el=>el.setAttribute('aria-current',el.dataset.page===state.page&&(!el.dataset.tab||el.dataset.tab===state.settingTab||el.dataset.tab==='tools'&&state.settingTab==='local')?'page':'false'));
-  const html=measureUI('page-serialize',()=>renderPage(state)),changed=measureUI('page-reconcile',()=>redraw(state,html,force));if(changed!==false){mountExploration();document.querySelectorAll('[data-switch]').forEach(el=>el.checked=el.hasAttribute('checked'));filterIntegrationCatalog();paintAttachments(state);if(state.config){syncReconFields(state.config);syncModelFields(state.config)}}applyPending();providerProbe.sync();
+  const html=measureUI('page-serialize',()=>renderPage(state)),changed=measureUI('page-reconcile',()=>redraw(state,html,force));if(changed!==false){mountResearchCatalog();mountExploration();bindMCPToggleTargets($('#page'),state.config);filterIntegrationCatalog();paintAttachments(state);if(state.config){syncReconFields(state.config);syncModelFields(state.config);if(state.page==='settings'&&state.settingTab==='provider')syncProviderCards()}}applyPending();providerProbe.sync();
   for(const form of document.querySelectorAll('#config-form,#mcp-form,#integration-form'))form.dataset.configRevision??=state.config?.revision||'';
+  if(changed!==false)conversationHistory.bind();
   workerCapacity.paint();searchSourceProbe.sync();
   $('#event-seq').textContent=state.snap?.run.event_seq??'—';
   renderProviderLabel();
@@ -84,7 +94,7 @@ function render(force=false){
 function renderProviderLabel(){const {name,provider}=activeProvider(state.config);$('#provider-label').textContent=!state.config?'配置尚未加载':provider?.url?`${provider.model||'MODEL'} / ${name} / OPENAI COMPATIBLE`:'MOCK PROVIDER / 本地验证'}
 const pending=new Set();
 const serviceViews=boundedCache(32);
-function operationKey(el){if(el.id==='message-form')return 'message:'+state.selected;if(['config-form','mcp-form','integration-form'].includes(el.id)||['mcp-edit','mcp-new','mcp-toggle','local-toggle','skill-toggle','discard-config','integration-check','integration-update','provider-profile-switch','provider-profile-edit','provider-profile-new'].includes(el.dataset.action))return 'config-save';return viewScope(state)+':'+state.selected+':'+((el.id?[el.id,el.dataset.run,el.dataset.keys].join(':'):'')||el.dataset.worker||[el.dataset.action,el.dataset.run,el.dataset.id,el.dataset.task,el.dataset.worker,el.dataset.index,el.dataset.hash,el.dataset.offset].join(':'))}
+function operationKey(el){if(el.id==='message-form')return 'message:'+state.selected;if(['config-form','mcp-form','integration-form'].includes(el.id)||['mcp-edit','mcp-new','mcp-fill','mcp-toggle','local-toggle','skill-toggle','discard-config','integration-check','integration-update','provider-profile-switch','provider-profile-edit','provider-profile-new'].includes(el.dataset.action))return 'config-save';return viewScope(state)+':'+state.selected+':'+((el.id?[el.id,el.dataset.run,el.dataset.keys].join(':'):'')||el.dataset.worker||[el.dataset.action,el.dataset.run,el.dataset.id,el.dataset.task,el.dataset.worker,el.dataset.index,el.dataset.hash,el.dataset.offset].join(':'))}
 function applyPending(){
   document.querySelectorAll('#page form,#detail-dialog form,#page [data-action],#detail-dialog [data-action]').forEach(el=>{
     if(el.dataset.action==='worker-cancel'&&el.dataset.expectedVisit===undefined){const worker=state.snap?.workers?.find(w=>w.id===el.dataset.worker);if(worker)el.dataset.expectedVisit=String(worker.visit??0)}
@@ -93,7 +103,7 @@ function applyPending(){
     for(const control of controls){if(busy){control.dataset.pendingDisabled??=String(control.disabled);control.disabled=true}else if(control.dataset.pendingDisabled!==undefined&&!control.closest('form[aria-busy="true"]')){control.disabled=control.dataset.pendingDisabled==='true';delete control.dataset.pendingDisabled}}
   });
 }
-async function saveConfig(next,quiet=false,options={}){const notice=scopedNotice();const result=await api('/config','PUT',next,{headers:configHeaders(options.revision??state.config?.revision)});searchSourceProbe.invalidate();providerProbe.saved(next,result.config);settingsLoader.saved(result.config,{...options,modelOnly:!!result.model_only});await loadSettings();if(!quiet)notice(result.cleanup_error?`配置已保存；旧连接清理异常：${result.cleanup_error}`:state.settingsError?'配置已保存；本页资源刷新失败，请重试':result.model_only?'模型配置已保存；新运行使用当前默认，已有运行保留模型绑定，后续恢复读取该连接最新密钥。':'配置已保存；相关工具目录与连接状态已更新',!!result.cleanup_error||!!state.settingsError);return result}
+async function saveConfig(next,quiet=false,options={}){const notice=scopedNotice();const result=await api('/config','PUT',next,{headers:configHeaders(options.revision??state.config?.revision)});searchSourceProbe.invalidate();providerProbe.saved(next,result.config);settingsLoader.saved(result.config,{...options,modelOnly:!!result.model_only});await loadSettings();if(!quiet)notice(result.cleanup_error?`配置已保存；旧连接清理异常：${result.cleanup_error}`:state.settingsError?'配置已保存；本页资源刷新失败，请重试':result.model_only?'模型配置已保存；新运行中未单独指定模型的角色继承默认，已有运行保留模型绑定，后续恢复读取该连接最新密钥。':'配置已保存；相关工具目录与连接状态已更新',!!result.cleanup_error||!!state.settingsError);return result}
 
 const dirtyRuns=new Set(),runLoads=new Map(),runViews=boundedCache(32),requestDetails=boundedCache(24,4*1024*1024),requestLoads=new Map(),runControllers=new Map();
 function cancelRunReads(){state.jointHistory?.controller.abort();state.jointHistory=null;workerCapacity.reset();delivery.close();conversationHistory.cancel();for(const controller of runControllers.values())controller.abort();runControllers.clear();runLoads.clear();for(const flight of requestLoads.values())flight.controller.abort();requestLoads.clear();dirtyRuns.clear();state.workspaceReadAt=undefined}
@@ -163,22 +173,23 @@ function subscribe(){
     }
   });
 }
-const runViewFields=['taskTab','graphFilter','eventFilter','eventQuery','evidenceQuery','evidenceStatus','evidenceRelation','messageCursor'];
+const runViewFields=['taskTab','graphFilter','eventFilter','eventQuery','evidenceQuery','evidenceStatus','evidenceRelation','messageCursor','messageAnchor'];
 async function selectRun(id,page=state.page,{replace=false,deepLink,force=false}={}){
   if(!force&&!deepLink&&id===state.selected&&page===state.page&&state.historyDetail&&state.snap&&!state.runLoading)return;
   // Plain hash/back routes carry empty parsed link fields. They must restore
   // the saved cursor, unlike an actual tab/message/event locator. Normalize
   // after the no-op guard: hashchange already closed the old SSE connection.
   if(deepLink&&!Object.values(deepLink).some(Boolean))deepLink=undefined;
+  if(state.selected&&state.snap)conversationHistory.remember();
   if(state.selected&&state.snap)runViews.set(state.selected,Object.fromEntries(runViewFields.map(key=>[key,state[key]])));
   cancelRunReads();const rev=++revision,nav=++navigation;source?.close();source=null;clearTimeout(refreshTimer);refreshTimer=null;
   state.selected=id;state.snap=null;state.replaySnapshot=null;state.replaySequence=undefined;state.replayLoading=false;state.replayError='';state.usageSummary=null;state.usageError='';state.deepLink=deepLink;state.page=page;state.historyDetail=true;state.runLoading=true;state.runError='';
-  Object.assign(state,{taskTab:'activity',graphFilter:'',eventFilter:'',eventQuery:'',evidenceQuery:'',evidenceStatus:'',evidenceRelation:'report',messageCursor:null,workerActivityExpanded:false},runViews.get(id)||{});
+  Object.assign(state,{taskTab:'activity',graphFilter:'',eventFilter:'',eventQuery:'',evidenceQuery:'',evidenceStatus:'',evidenceRelation:'report',messageCursor:null,messageAnchor:null,workerActivityExpanded:false},runViews.get(id)||{});
   if(deepLink?.tab)state.taskTab=deepLink.tab;if(deepLink?.message||deepLink?.call||deepLink?.request)state.taskTab='activity';if(deepLink?.event)state.taskTab='events';
   state.eventHistory=null;state.eventHistoryRequest=(state.eventHistoryRequest||0)+1;sessionStorage.setItem('trace.run',id);
   const hash=page==='history'?runLink(id,deepLink):'#'+(page==='settings'?settingsRoutes[state.settingTab]:page);if(location.hash!==hash)history[replace?'replaceState':'pushState'](null,'',hash);
   render();
-  try{await refreshRun(id);if(rev!==revision||nav!==navigation)return;if(!source)subscribe();if(!deepLink&&state.messageCursor&&state.taskTab==='activity')await conversationHistory.load(state.messageCursor);if(rev!==revision||nav!==navigation)return;if(state.taskTab==='events'&&!deepLink?.event)await loadEventHistory();if(state.taskTab==='evidence'){await loadCatalog();if(rev!==revision||nav!==navigation)return;render()}if(rev!==revision||nav!==navigation)return;await revealDeepLink();runManagement.reconcile(id).then(ack=>{if(ack&&state.selected===id&&rev===revision&&nav===navigation){state.messageAck={run:id,text:'上次提交已核对：'+ack.status};render()}}).catch(()=>{})}
+  try{await refreshRun(id);if(rev!==revision||nav!==navigation)return;if(!source)subscribe();if(!deepLink&&state.messageCursor&&state.taskTab==='activity')await conversationHistory.load(state.messageCursor,'restore');if(rev!==revision||nav!==navigation)return;if(state.taskTab==='events'&&!deepLink?.event)await loadEventHistory();if(state.taskTab==='evidence'){await loadCatalog();if(rev!==revision||nav!==navigation)return;render()}if(rev!==revision||nav!==navigation)return;await revealDeepLink();runManagement.reconcile(id).then(ack=>{if(ack&&state.selected===id&&rev===revision&&nav===navigation){state.messageAck={run:id,text:'上次提交已核对：'+ack.status};render()}}).catch(()=>{})}
   catch(error){if(rev===revision){state.runLoading=false;state.runError=error.message;render()}}
 }
 async function loadEventHistory(before,event){
@@ -189,7 +200,7 @@ async function loadEventHistory(before,event){
   catch(error){if(id===state.selected&&request===state.eventHistoryRequest){state.eventsLoading=false;state.eventsError=error.message;render()}}
 }
 
-function showDetail(title,content,preserveMedia=false){if(!preserveMedia)delivery.close();mcpStatus.close();detailRevision++;$('#dialog-title').textContent=title;$('#dialog-content').innerHTML=content;for(const form of $('#dialog-content').querySelectorAll?.('#mcp-form,#integration-form')||[])form.dataset.configRevision=state.config?.revision||'';if(!$('#detail-dialog').open)$('#detail-dialog').showModal();applyPending();const panel=$('#mcp-connection-status');if(panel)mcpStatus.open(panel.dataset.name)}
+function showDetail(title,content,preserveMedia=false){if(!preserveMedia)delivery.close();mcpStatus.close();detailRevision++;$('#dialog-title').textContent=title;$('#dialog-content').innerHTML=content;bindMCPToggleTargets($('#dialog-content'),state.config);for(const form of $('#dialog-content').querySelectorAll?.('#mcp-form,#integration-form')||[])form.dataset.configRevision=state.config?.revision||'';if(!$('#detail-dialog').open)$('#detail-dialog').showModal();applyPending();const panel=$('#mcp-connection-status');if(panel)mcpStatus.open(panel.dataset.name)}
 async function copyPath(path){return copyText(path)}
 async function revealDeepLink(){
   const link=state.deepLink,id=state.selected,rev=revision,nav=navigation,detail=detailRevision;if(!link)return;
@@ -212,11 +223,20 @@ async function revealDeepLink(){
 }
 async function mutate(path,body={},method='POST'){const result=await api(path,method,body);await refresh();return result}
 async function dispatch(action,el){const notice=scopedNotice();
-  if(action==='provider-profile-edit'){state.providerEditor=el.dataset.editor;render(true);return}
-  if(action==='provider-profile-new'){rememberConfigRevision(state,$('#config-form'));state.providerEditor=String(Object.keys(state.config.providers||{}).length+addModelRow('providers'));render(true);$('#model-provider-'+state.providerEditor+'-name')?.focus();return}
-  if(action==='provider-profile-switch'){const current={...state},form=el.closest('#config-form'),next=switchProviderProfile(state.config,el.dataset.provider,form);await saveConfig(next,false,{revision:configRevision(current,form)});forgetForm(current,form);forgetConfigRevision(current,form);formFeedback(current,form,`已将「${el.dataset.provider}」设为默认；新运行使用此配置。`);return}
-  if(action==='messages-page'){await conversationHistory.load(el.dataset.before?{before:el.dataset.before}:{after:el.dataset.after},el.dataset.before?'end':'start');return}
-  if(action==='messages-latest'){await conversationHistory.load({},'end');return}
+  if(action==='provider-profile-edit'||action==='provider-profile-new'){
+    if(action==='provider-profile-new'){
+      rememberConfigRevision(state,$('#config-form'));
+      state.providerEditor=addModelRow('providers');
+    }else state.providerEditor=el.dataset.editor;
+    return;
+  }
+  if(action==='provider-profile-switch'){
+    const current={...state},form=el.closest('#config-form'),next=switchProviderProfile(state.config,el.dataset.provider,form);
+    const saved=await saveConfig(next,false,{revision:configRevision(current,form)});
+    forgetForm(current,form);forgetConfigRevision(current,form);
+    const feedback=providerSaveFeedback(saved,state.settingsError,true);
+    formFeedback(current,form,feedback.message,feedback.error);return;
+  }
   if(action==='message-detail'){const id=state.selected,rev=revision,nav=navigation,token=++detailRevision,message=await api(`/runs/${id}/messages/${encodeURIComponent(el.dataset.message)}`);if(id===state.selected&&rev===revision&&nav===navigation&&token===detailRevision)showDetail('完整消息',`${readable(message.content)}${rawDetails('message-full',message,'完整账本记录')}`);return}
   if(['tool-detail','mcp-detail','mcp-tools','mcp-toggle','mcp-edit','mcp-new','skill-toggle','local-toggle','local-detail','local-tools','local-tool-detail'].includes(action)&&['config','tools',...(['tool-detail','mcp-detail','mcp-tools','mcp-toggle','mcp-edit','mcp-new'].includes(action)?['mcpStatuses']:[])].some(field=>state.settingsResources?.[field]?.loading))throw new Error('工具目录正在更新，请稍后重试');
   if(['mcp-detail','mcp-tools','mcp-toggle','mcp-edit','tool-detail'].includes(action)&&el.dataset.service!==undefined){const index=(state.config.mcp||[]).findIndex(m=>m.name===el.dataset.service);if(index<0)throw new Error('此服务已更新，请返回目录');if(action==='tool-detail')el.dataset.mcpIndex=String(index);else el.dataset.index=String(index)}
@@ -232,7 +252,7 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='archive-delete'){const target=[...state.runs,...(state.hiddenRuns||[])].find(r=>r.id===el.dataset.id);if(!target)return;showDetail('删除会话',runDeleteForm(target,state.snap?.run.id===target.id?state.snap.evidence?.length:undefined));return}
   if(action==='model-row-add'){rememberConfigRevision(state,$('#config-form'));addModelRow(el.dataset.group);render(true);return}
   if(action==='dialog-cancel'){$('#detail-dialog').close();return}
-  if(action==='message-deliveries'||action==='run-diagnostics'){const target=el.dataset.run||state.selected,request=++detailRevision,nav=navigation,path=action==='message-deliveries'?'message-deliveries':'diagnostics',params=new URLSearchParams({limit:'40'});if(el.dataset.before)params.set('before',el.dataset.before);const data=await api('/runs/'+encodeURIComponent(target)+'/'+path+'?'+params);if(request!==detailRevision||nav!==navigation||state.selected!==target)return;showDetail(action==='message-deliveries'?'消息投递与归档回执':'请求身份、分段用时与费用',action==='message-deliveries'?messageDeliveryDetail(data,target):runDiagnosticsDetail(data));return}
+  if(action==='message-deliveries'||action==='run-diagnostics'){const target=el.dataset.run||state.selected,request=++detailRevision,nav=navigation,refreshing=$('#detail-dialog').open,path=action==='message-deliveries'?'message-deliveries':'diagnostics',params=new URLSearchParams({limit:'40'});if(el.dataset.before)params.set('before',el.dataset.before);const data=await api('/runs/'+encodeURIComponent(target)+'/'+path+'?'+params);if(request!==detailRevision||nav!==navigation||state.selected!==target||refreshing&&!$('#detail-dialog').open)return;showDetail(action==='message-deliveries'?'消息投递与归档回执':'请求身份、分段用时与费用',action==='message-deliveries'?messageDeliveryDetail(data,target):runDiagnosticsDetail(data));return}
   if(action.startsWith('chain-')||action==='catalog-mode'){await chainEvents.action(el);return}
   if(action==='catalog-refresh'){await loadCatalog();render();return}
   if(action==='catalog-open-run'){$('#detail-dialog').close();await selectRun(el.dataset.id,'history');return}
@@ -247,7 +267,15 @@ async function dispatch(action,el){const notice=scopedNotice();
   }
   if(action==='exploration-detail'){selectExplorationChain(el);const snap=el.closest?.('[data-history-sequence]')?detailSnapshot(state,el):el.dataset.current==='true'||(state.taskTab||'activity')==='activity'?state.snap:graphSnapshot(state);showDetail('探索节点',renderExplorationDetail(snap,el.dataset.id));return}
   if(action==='exploration-chain'){selectExplorationChain(el);return}
-  if(action==='exploration-control'){explorationControl(el);return}
+  if(action==='exploration-control'){
+    if(el.dataset.command==='expand'&&prepareResearchExpansion(state,el)){
+      activateResearchTab($('#page [data-research-workbench]'),'exploration',true);render();
+      explorationControl(el);
+      document.querySelector("#detail-dialog").close();
+      return;
+    }
+    explorationControl(el);return
+  }
   if(action==='exploration-locate'){if(!locateExploration())notice('没有匹配节点；输入目标、方向、观测内容或 ID');return}
   if(action==='integration-catalog'){$('#detail-dialog').close();return}
   if(action==='local-detail'||action==='local-tools'){const index=Number(el.dataset.index),group=localToolGroups(state.config,state.tools)[index];if(!group)throw new Error('工具目录已更新，请重新选择');const filter=$('#service-tool-filter');if(filter&&$('.service-tools'))serviceViews.set('local:'+group.key,{query:filter.value,top:$('.service-tools').scrollTop});showDetail(group.name,action==='local-detail'?localDetail(state.config,state.tools,index):localTools(state.config,state.tools,index));if(action==='local-tools'){const view=serviceViews.get('local:'+group.key),input=$('#service-tool-filter');if(view&&input){input.value=view.query;filterServiceTools();$('.service-tools').scrollTop=view.top}}return}
@@ -260,8 +288,8 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='provider-probe')return providerProbe.start();
   if(action==='search-source-probe')return searchSourceProbe.start(el.dataset.source);
   if(action==='provider-probe-cancel'){providerProbe.cancel();return}
-  if(action==='open-evidence'){conversationHistory.cancel();state.evidenceTab=el.dataset.tab||'evidence';state.taskTab=state.evidenceTab;state.historyDetail=true;state.page='history';navigation++;history.replaceState(null,'','#history/'+encodeURIComponent(state.selected));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}return}
-  if(action==='task-tab'){conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!=='events'){state.jointHistory?.controller.abort();state.jointHistory=null}if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
+  if(action==='open-evidence'){conversationHistory.cancel();const tab=el.dataset.tab||'evidence';if(state.page!=='history'||!state.historyDetail||tab!==(state.taskTab||'activity'))chainEvents.invalidateView();state.evidenceTab=tab;state.taskTab=state.evidenceTab;state.historyDetail=true;state.page='history';navigation++;history.replaceState(null,'','#history/'+encodeURIComponent(state.selected));render();await refreshRun();if(state.taskTab==='evidence'){await loadCatalog();render()}return}
+  if(action==='task-tab'){const previousTab=state.taskTab||'activity';if(previousTab==='activity')conversationHistory.remember();conversationHistory.cancel();const tab=el.dataset.tab||'activity';if(tab!==previousTab)chainEvents.invalidateView();if(tab!=='events'){state.jointHistory?.controller.abort();state.jointHistory=null}if(tab!==(state.taskTab||'activity'))runControllers.get(state.selected)?.abort();state.taskTab=tab;state.deepLink=null;history.replaceState(null,'',runLink(state.selected,{tab:state.taskTab}));render();if(el.dataset.researchView)activateResearchTab($('#page [data-research-workbench]'),el.dataset.researchView,true);await refreshRun();if(state.taskTab==='activity'&&state.messageCursor)await conversationHistory.load(state.messageCursor,'restore');if(state.taskTab==='evidence'){await loadCatalog();render()}if(state.taskTab==='events')await loadEventHistory();return}
   if(action==='run-retry'){await selectRun(id,'history',{replace:true,force:true});return}
   if(action==='joint-history'){
     state.jointHistory?.controller.abort();const sources=timelineSources(state),job={run:state.selected,loading:true,total:sources.length,controller:new AbortController()};
@@ -294,7 +322,8 @@ async function dispatch(action,el){const notice=scopedNotice();
     if(requestRev!==revision||state.selected!==id||nav!==navigation||token!==detailRevision)return;
     showDetail('模型请求 / 工具 schema',`${rawDetails('request-body',detail,'完整模型请求与 schema')}${rawDetails('request-response',(state.snap.responses||[]).find(r=>r.request_id===request),'模型响应记录')}`);return;
   }
-  if(action==='latest'){if(el.dataset.scrollTarget==='conversation'&&(state.snap?.historyWindow||state.snap?.messages_page?.has_more_after)){await conversationHistory.load({},'end');return}const pane=document.querySelector(`[data-scroll="${el.dataset.scrollTarget}"]`);if(pane)pane.scrollTop=pane.scrollHeight;return}
+  if(action==='latest'){if(el.dataset.scrollTarget==='conversation'){await conversationHistory.latest();return}const pane=document.querySelector(`[data-scroll="${el.dataset.scrollTarget}"]`);if(pane)pane.scrollTop=pane.scrollHeight;return}
+  if(action==='messages-retry'){const retry=state.messageRetry;if(retry)await conversationHistory.load(retry.query,retry.position);return}
   if(action==='artifact-back'&&artifactOrigin){showDetail(artifactOrigin.title,artifactOrigin.content);artifactOrigin=null;return}
   if(action==='artifact'&&!el.dataset.offset)artifactOrigin=$('#detail-dialog').open?{title:$('#dialog-title').textContent,content:$('#dialog-content').innerHTML}:null;
   if(action==='jump-records'){const section=document.getElementById(el.dataset.target);section?.scrollIntoView({block:'start'});section?.focus({preventScroll:true});return}
@@ -310,9 +339,19 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='clear-tools'){const ids=mergeToolSelection(state.snap?.run.tool_selection?.ids,state.tools,catalogTools(state.config,state.tools).map(t=>t.definition.function.name),[]);await mutate(`/runs/${id}/tools`,{ids,replace:true},'PUT');notice('本页接口选择已清空；其他来源选择保留');return}
   if(action==='mcp-detail'||action==='mcp-tools'){const current=$('#service-tool-filter'),service=$('.service-tools');if(current&&service)serviceViews.set(service.dataset.name,{query:current.value,top:service.scrollTop});const index=Number(el.dataset.index),m=state.config.mcp[index];showDetail(m.name,action==='mcp-detail'?mcpDetail(state.config,state.tools,index,state.mcpStatuses):mcpTools(state.config,state.tools,index));if(action==='mcp-tools'){const view=serviceViews.get(m.name),input=$('#service-tool-filter');if(view&&input){input.value=view.query;filterServiceTools();$('.service-tools').scrollTop=view.top}}return}
   if(action==='skill-toggle'){const saved=await api('/skills/'+encodeURIComponent(el.dataset.name)+'/availability','PUT',{disabled:el.dataset.disabled!=='true'},{headers:configHeaders(state.config?.revision)});settingsLoader.saved(saved.config,{skills:true});await loadSettings();state.extensionFeedback={message:saved?.cleanup_error?'状态已保存；旧连接清理异常：'+saved?.cleanup_error:state.settingsError?'Skill 状态已保存；目录刷新失败，请重试':'Skill 模型可用状态已保存',error:!!saved?.cleanup_error||!!state.settingsError};return}
-  if(action==='mcp-toggle'){const index=Number(el.dataset.index),request=++detailRevision,nav=navigation,name=state.config.mcp[index].name,next=structuredClone(state.config);next.mcp[index].disabled=!next.mcp[index].disabled;const saved=await saveConfig(next,el.dataset.switch!==undefined);state.extensionFeedback={message:saved?.cleanup_error?'状态已保存；旧连接清理异常：'+saved?.cleanup_error:state.settingsError?'服务状态已保存；目录刷新失败，请重试':'服务启用状态已保存',error:!!saved?.cleanup_error||!!state.settingsError};if(request!==detailRevision||nav!==navigation||!$('#detail-dialog').open||$('#dialog-title').textContent!==name)return;if(state.settingsResources.tools.available===false){$('#detail-dialog').close();return}showDetail(name,mcpDetail(state.config,state.tools,index,state.mcpStatuses));return}
+  if(action==='mcp-toggle'){
+    const index=Number(el.dataset.index),nav=navigation,name=state.config.mcp[index].name,next=structuredClone(state.config);
+    next.mcp[index].disabled=el.dataset.targetDisabled==='true';
+    const saved=await saveConfig(next,el.dataset.switch!==undefined);
+    if(nav!==navigation)return;
+    const current=state.config.mcp.findIndex(m=>m.name===name);
+    state.extensionFeedback={message:saved?.cleanup_error?'状态已保存；旧连接清理异常：'+saved.cleanup_error:state.settingsError?'服务状态已保存；目录刷新失败，请重试':current<0?'服务目录已变化':`「${name}」已${state.config.mcp[current].disabled?'停用，配置已保留':'启用'}。`,error:!!saved?.cleanup_error||!!state.settingsError||current<0};
+    if(!$('#detail-dialog').open||$('#dialog-content').querySelector('[data-action="mcp-toggle"]')?.dataset.service!==name)return;
+    if(current<0||state.settingsResources.tools.available===false){$('#detail-dialog').close();return}
+    showDetail(name,mcpDetail(state.config,state.tools,current,state.mcpStatuses));return;
+  }
   if(action==='tool-detail'){const tool=el.dataset.toolName!==undefined?state.tools.find(t=>t.definition.function.name===el.dataset.toolName):state.tools[Number(el.dataset.index)];if(!tool)throw new Error('此工具已更新，请返回目录');const input=$('#service-tool-filter');if(input&&el.dataset.mcpIndex!==undefined)serviceViews.set(state.config.mcp[Number(el.dataset.mcpIndex)].name,{query:input.value,top:$('.service-tools').scrollTop});showDetail(tool.local_name||tool.remote_name||tool.definition.function.name,toolDetail(tool,el.dataset.mcpIndex!==undefined?`data-index="${esc(el.dataset.mcpIndex)}" data-service="${esc(state.config.mcp[Number(el.dataset.mcpIndex)].name)}"`:""));return}
-  if(action==='skill-detail'){const request=++detailRevision,nav=navigation,skill=await api('/skills/'+encodeURIComponent(el.dataset.name)),meta=state.skills.find(t=>t.name===el.dataset.name)||{};if(request!==detailRevision||nav!==navigation)return;showDetail(el.dataset.name,`${sourceLinks(meta)}${integrationActions(meta,'skill',meta.name)}<pre>${esc(skill.content)}</pre>`);return}
+  if(action==='skill-detail'){const request=++detailRevision,nav=navigation,skill=await api('/skills/'+encodeURIComponent(el.dataset.name)),meta=state.skills.find(t=>t.name===el.dataset.name)||{};if(request!==detailRevision||nav!==navigation)return;showDetail(el.dataset.name,`${sourceLinks(meta,'skill')}${integrationActions(meta,'skill',meta.name)}<pre>${esc(skill.content)}</pre>`);return}
   if(action==='copy-path'){await copyPath(el.dataset.path);notice('服务器路径已复制');return}
   if(action==='integration-check'||action==='integration-update'){const body={id:el.dataset.id||undefined,kind:el.dataset.kind,name:el.dataset.name};await runIntegration(action==='integration-check'?'check':'update',body);return}
   if(action==='evidence-detail'){
@@ -349,19 +388,18 @@ async function dispatch(action,el){const notice=scopedNotice();
     setField(state,'asset-evidence',(asset.evidence_ids||[]).join(', '));$('#asset-editor').open=true;$('#asset-id').focus();return;
   }
   if(action==='mcp-edit'||action==='mcp-new'){
-    const m=action==='mcp-edit'?state.config.mcp?.[Number(el.dataset.index)]||{}:{};
-    showDetail(m.name?'编辑 MCP · '+m.name:'添加 MCP 服务',mcpEditor());
-    setField(state,'mcp-original',m.name?JSON.stringify(m):'');setField(state,'mcp-source','connect');
-    for(const field of ['name','description','command','dir','url','github_url','local_path'])setField(state,'mcp-'+field,m[field]||'');
-    $('#mcp-enabled').checked=!m.disabled;rememberInput(state,$('#mcp-enabled'));
-    setField(state,'mcp-transport',m.url?'http':'stdio');setField(state,'mcp-args',(m.args||[]).join('\n'));
-    for(const field of ['env','headers'])setField(state,'mcp-'+field,Object.entries(m[field]||{}).map(([k,v])=>k+'='+v).join('\n'));
-    $('#mcp-name').readOnly=!!m.name;rememberInput(state,$('#mcp-name'));mcpTransport();$('#mcp-name').focus();return;
+    const editing=action==='mcp-edit',m=editing?state.config.mcp[Number(el.dataset.index)]:{};
+    showDetail(editing?'编辑 MCP · '+m.name:'添加 MCP 服务',mcpEditor());
+    fillMCPEditor(m,editing);return;
+  }
+  if(action==='mcp-fill'){
+    const input=$('#mcp-paste'),m=parseMCPPaste(input.value);
+    fillMCPEditor(m,false);input.value='';$('#dialog-error')?.remove();return;
   }
   if(action==='plan-edit'){const editor=$('#plan-json');setField(state,'plan-json',JSON.stringify(state.snap.plan?.tasks||[],null,2));editor.focus();return}
   if(action==='snapshot'){const rev=revision,nav=navigation,request=++detailRevision,snap=await api('/runs/'+id);if(rev!==revision||nav!==navigation||request!==detailRevision)return;showDetail('持久运行快照',`<pre>${esc(JSON.stringify(snap,null,2))}</pre>`);return}
   if(action==='reload-settings'){await loadSettings(true);render(true);notice(state.settingsError||'已重新读取配置；未保存草稿仍保留',!!state.settingsError);return}
-  if(action==='discard-config'){resetModelRows();state.providerEditor=providerEditorSelection(state.config);for(const id of ['config-form','mcp-form','integration-form']){forgetConfigRevision(state,$('#'+id));forgetForm(state,$('#'+id))}render(true);formFeedback(state,$('#config-form'),'本页草稿已丢弃，显示已保存配置。');notice('当前配置页草稿已丢弃');return}
+  if(action==='discard-config'){if(state.settingTab==='provider'){resetModelRows();state.providerEditor=providerEditorSelection(state.config)}for(const id of ['config-form','mcp-form','integration-form']){forgetConfigRevision(state,$('#'+id));forgetForm(state,$('#'+id))}render(true);formFeedback(state,$('#config-form'),'本页草稿已丢弃，显示已保存配置。');notice('当前配置页草稿已丢弃');return}
 }
 async function submit(form){const notice=scopedNotice();
   if(form.id==='tool-observation-form'){
@@ -397,8 +435,14 @@ async function submit(form){const notice=scopedNotice();
     const models=state.settingTab==='provider',activateProvider=form.dataset.configActivate==='true',name=models?providerEditorName(state.config,$('#provider-editor-selection')?.value):'',next=readConfigForm(state.config,state.settingTab);
     if(models&&activateProvider){if(name!=='default'&&!Object.hasOwn(next.providers||{},name))throw new Error('请先填写有效模型配置，再保存并设为默认。');next.active_provider=name==='default'?'':name}
     const result=await saveConfig(next,false,{skills:state.settingTab==='skills',revision:configRevision(state,form)});
-    if(models){const index=Object.keys(result.config.providers||{}).indexOf(name);state.providerEditor=name==='default'?'default':index>=0?String(index):providerEditorSelection(result.config);form.dataset.saveMessage=result.cleanup_error?`配置已保存；旧连接清理异常：${result.cleanup_error}`:state.settingsError?'配置已保存；本页资源刷新失败，请重试':activateProvider?`已保存并将「${name}」设为默认；新运行使用此配置。`:`本页配置已保存；当前默认为「${result.config.active_provider||'default'}」。`;form.dataset.saveError=String(!!result.cleanup_error||!!state.settingsError)}
-    resetModelRows();return;
+    if(models){
+      const exists=name==='default'||Object.hasOwn(result.config.providers||{},name);
+      state.providerEditor=exists?providerKey(name):providerEditorSelection(result.config);
+      const feedback=providerSaveFeedback(result,state.settingsError,activateProvider);
+      form.dataset.saveMessage=feedback.message;form.dataset.saveError=String(feedback.error);
+      resetModelRows();
+    }
+    return;
   }
   if(form.id==='budget-form'){const body=Object.fromEntries(['max_model_requests','max_actions','max_seconds'].map(key=>[key,Number(form.elements[key].value)]));await api(`/runs/${id}/budget`,'PUT',body);await refreshRun(id);return}
   if(form.id==='capacity-form'){await mutate(`/runs/${id}/plan/capacity`,{capacity:Number($('#plan-capacity').value)});notice('Worker 容量已保存');return}
@@ -419,7 +463,7 @@ async function runIntegration(action,body,baseRevision=state.config?.revision){c
     if(action==='update'&&dialogOpen&&dialogRequest===detailRevision&&$('#detail-dialog').open&&$('#dialog-title').textContent===body.name){
       if(body.kind==='mcp'&&state.settingsResources.tools.available===false){$('#detail-dialog').close()}
       else if(body.kind==='mcp'){const index=state.config.mcp.findIndex(m=>m.name===body.name);if(index>=0)showDetail(body.name,mcpDetail(state.config,state.tools,index,state.mcpStatuses))}
-      if(body.kind==='skill'){const meta=state.skills.find(t=>t.name===body.name);if(meta){const skill=await api('/skills/'+encodeURIComponent(body.name));if(dialogRequest===detailRevision&&$('#detail-dialog').open)showDetail(body.name,`${sourceLinks(meta)}${integrationActions(meta,'skill',meta.name)}<pre>${esc(skill.content)}</pre>`)}}
+      if(body.kind==='skill'){const meta=state.skills.find(t=>t.name===body.name);if(meta){const skill=await api('/skills/'+encodeURIComponent(body.name));if(dialogRequest===detailRevision&&$('#detail-dialog').open)showDetail(body.name,`${sourceLinks(meta,'skill')}${integrationActions(meta,'skill',meta.name)}<pre>${esc(skill.content)}</pre>`)}}
     }
     if(dialogOpen&&$('#detail-dialog').open){const status=$('#integration-dialog-status');if(status)status.textContent=state.integrationFeedback.message}
     notice(state.integrationFeedback.message,!!result.cleanup_error);
@@ -443,7 +487,16 @@ document.addEventListener('toggle',e=>{const el=e.target;
 document.addEventListener('click',async e=>{
   if(e.target.closest('a[data-page="history"]')){cancelRunReads();source?.close();source=null;clearTimeout(refreshTimer);refreshTimer=null;navigation++;state.page='history';state.historyDetail=false;render()}
   const el=e.target.closest('[data-action]');if(!el)return;e.preventDefault();const key=operationKey(el);if(el.disabled||pending.has(key))return;
-  const notice=scopedNotice(),dialogRequest=detailRevision,dialogNav=navigation;pending.add(key);applyPending();try{if(!await runManagement.dispatch(el.dataset.action,el)&&!await delivery.dispatch(el.dataset.action,el))await dispatch(el.dataset.action,el)}catch(error){if(el.dataset.action==='provider-profile-switch')formFeedback(state,el.closest('#config-form'),error.message,true);if(el.matches('[data-switch]'))state.extensionFeedback={message:error.message,error:true};else notice(error.message,true,dialogNav===navigation&&dialogRequest===detailRevision)}finally{pending.delete(key);if(['select','run-retry','catalog-open-run'].includes(el.dataset.action))applyPending();else render();if(["mcp-edit","mcp-new"].includes(el.dataset.action))mcpTransport()}
+  const notice=scopedNotice(),dialogRequest=detailRevision,dialogNav=navigation;pending.add(key);applyPending();try{if(!await runManagement.dispatch(el.dataset.action,el)&&!await delivery.dispatch(el.dataset.action,el))await dispatch(el.dataset.action,el)}catch(error){if(el.dataset.action==='provider-profile-switch')formFeedback(state,el.closest('#config-form'),error.message,true);if(el.matches('[data-switch]')){if(dialogNav===navigation)state.extensionFeedback={message:error.message,error:true}}else notice(error.message,true,dialogNav===navigation&&dialogRequest===detailRevision)}finally{pending.delete(key);if(['select','run-retry','catalog-open-run'].includes(el.dataset.action))applyPending();else render();
+    if(['mcp-edit','mcp-new','mcp-fill'].includes(el.dataset.action)&&$('#mcp-editor')){
+      mcpTransport();
+      if($('#mcp-source').value==='connect')$($('#mcp-name').readOnly?'#mcp-transport':'#mcp-name').focus();
+    }
+    if(['provider-profile-new','provider-profile-edit'].includes(el.dataset.action)){
+      const panel=$('#provider-panel-'+state.providerEditor);
+      panel?.scrollIntoView({block:'nearest'});panel?.querySelector('input')?.focus({preventScroll:true});
+    }
+  }
 });
 document.addEventListener('submit',async e=>{
   if(!e.target.closest('#page,#detail-dialog'))return;e.preventDefault();const form=e.target,key=operationKey(form);if(pending.has(key))return;
@@ -455,15 +508,17 @@ document.addEventListener('submit',async e=>{
   }finally{pending.delete(key);for(const control of form.querySelectorAll('[data-pending-disabled]')){control.disabled=control.dataset.pendingDisabled==='true';delete control.dataset.pendingDisabled;if(control.dataset.pendingLabel!==undefined){control.textContent=control.dataset.pendingLabel;delete control.dataset.pendingLabel}}render(true)}
 });
 document.addEventListener('change',e=>{
+  if(e.target.matches('[data-research-search],[data-research-filter]'))filterResearchCatalog(e.target);
   if(e.target.id.startsWith('model-')||e.target.id.startsWith('caps-')){syncModelFields(state.config,e.target.id);if(/model-role-.+-(provider|model)$/.test(e.target.id))for(const suffix of ['model','effort'])rememberInput(state,document.getElementById(e.target.id.replace(/-(provider|model)$/,'-'+suffix)))}
   if(e.target.id.startsWith('recon-')){syncReconFields(state.config,e.target.id);if(e.target.id==='recon-provider')for(const id of ['recon-model','recon-effort'])rememberInput(state,document.getElementById(id))}
   if(e.target.id==='input-files'){try{chooseAttachments(state,e.target)}catch(error){notice(error.message,true)}return}
+  const panel=e.target.closest('[data-profile-panel]');if(panel)syncProviderCards([panel]);
   if(e.target.id.startsWith('provider-')||e.target.id.startsWith('model-provider-'))providerProbe.sync();
   if(e.target.id==='theme-select'){applyTheme(e.target.value);return}
   if(e.target.id==='catalog-all'){const keys=new Set(state.catalogSelected||[]);for(const entry of catalogVisible(state)){if(e.target.checked)keys.add(evidenceKey(entry));else keys.delete(evidenceKey(entry))}state.catalogSelected=[...keys];render();return}
   if(e.target.dataset.catalogKey){const keys=new Set(state.catalogSelected||[]);if(e.target.checked)keys.add(e.target.dataset.catalogKey);else keys.delete(e.target.dataset.catalogKey);state.catalogSelected=[...keys];render();return}
   if(['catalog-run','catalog-source','catalog-status','catalog-relation'].includes(e.target.id)){state[{'catalog-run':'catalogRun','catalog-source':'catalogSource','catalog-status':'catalogStatus','catalog-relation':'catalogRelation'}[e.target.id]]=e.target.value;render();return}
-  if(e.target.closest('#page,#detail-dialog')){rememberConfigRevision(state,e.target.form);rememberInput(state,e.target)}
+  if(e.target.closest('#page,#detail-dialog')){rememberConfigRevision(state,e.target.form);if(!e.target.closest('#mcp-editor'))rememberInput(state,e.target)}
   if(e.target.id==='replay-position'){const event=replayEvents(state.replaySnapshot)[Number(e.target.value)];if(event){state.replaySequence=event.sequence;render()}return}
   if(e.target.id==='run-selector')selectRun(e.target.value);
   if(e.target.id==='history-status'){state.historyStatus=e.target.value;render()}
@@ -474,8 +529,10 @@ document.addEventListener('change',e=>{
   if(e.target.id==='tool-source'||e.target.dataset.toolId)filterTools();if(['mcp-transport','mcp-source'].includes(e.target.id))mcpTransport();
 });
 document.addEventListener('input',e=>{
+  if(e.target.matches('[data-research-search],[data-research-filter]'))filterResearchCatalog(e.target);
+  const panel=e.target.closest('[data-profile-panel]');if(panel)syncProviderCards([panel]);
   if(e.target.id.startsWith('provider-')||e.target.id.startsWith('model-provider-'))providerProbe.sync();
-  if(e.target.closest('#page,#detail-dialog')){rememberConfigRevision(state,e.target.form);rememberInput(state,e.target)}
+  if(e.target.closest('#page,#detail-dialog')){rememberConfigRevision(state,e.target.form);if(!e.target.closest('#mcp-editor'))rememberInput(state,e.target)}
   if(e.target.id==='history-filter'){state.historyFilter=e.target.value;render()}
   if(e.target.id==='catalog-query'){state.catalogQuery=e.target.value;render();return}
   if(e.target.id==='chain-query'){state.chainQuery=e.target.value;clearTimeout(state.chainSearchTimer);state.chainSearchTimer=setTimeout(()=>chainEvents.load(true).then(()=>render()),250);return}
@@ -487,8 +544,13 @@ document.addEventListener('input',e=>{
   if(e.target.id==='tool-filter'||e.target.id==='skill-filter')filterTools();
   if(e.target.id==='service-tool-filter')filterServiceTools();
 });
+// Native validation must reveal the invalid URL even if a different profile is open.
+document.addEventListener('invalid',e=>{
+  const panel=e.target.closest('[data-profile-panel]');
+  if(panel?.hidden){state.providerEditor=panel.dataset.profilePanel;render(true)}
+},true);
 $('#close-dialog').onclick=()=>$('#detail-dialog').close();
-$('#detail-dialog').addEventListener('close',()=>{detailRevision++;mcpStatus.close();delivery.close();if($('#mcp-editor'))for(const form of $('#dialog-content').querySelectorAll('form')){forgetForm(state,form);forgetConfigRevision(state,form);form.reset()}});
+$('#detail-dialog').addEventListener('close',()=>{detailRevision++;mcpStatus.close();delivery.close();if(!$('#detail-dialog').open&&$('#mcp-editor')){for(const form of $('#dialog-content').querySelectorAll('form')){forgetForm(state,form);forgetConfigRevision(state,form)}$('#dialog-content').replaceChildren()}});
 $('.skip').onclick=e=>{e.preventDefault();$('#workspace').focus();$('#workspace').scrollIntoView({block:'start'})};
 $('#detail-dialog').addEventListener('click',e=>{if(e.target===$('#detail-dialog'))$('#detail-dialog').close()});
 window.addEventListener('hashchange',()=>{cancelRunReads();navigation++;const route=resolveRoute(location.hash,state.selected);if(route.runID){selectRun(route.runID,'history',{replace:true,deepLink:route.deepLink});return}Object.assign(state,route);if(!state.historyDetail){source?.close();source=null;clearTimeout(refreshTimer);refreshTimer=null}render();if(state.page==='settings')loadSettings().then(()=>{modelConnection();render()});if(state.page==='evidence')refresh()});

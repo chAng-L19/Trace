@@ -32,6 +32,35 @@ console.log('Operation evidence chains: one row per path, independent steps, run
 assert.equal(chainVisible({...state,chains:[]},'target')[0].verification,'invalid');
 assert.equal(chainVisible({...state,snap:{...state.snap,evidence_chain_refs:[{source_run_id:'one',chain_id:'chain-one',chain_hash:'changed'}]}},'target')[0].verification,'invalid');
 
+// Page metadata describes current content, while actions must retain the
+// referenced hash. A verified current row cannot overwrite the conflict.
+{
+  const changed={...entry,reference:true,expected_hash:'fixed-v1',source_status:'changed',source_reason:'<content changed>',verification:'verified',history_readable:false};
+  const page={chainsScope:'target',chains:[changed],chainsPage:{total:73,next_before:'opaque-cursor'}};
+  const html=chainPanel(page,'target');
+  assert.match(html,/固定引用与当前版本不一致/);
+  assert.match(html,/固定 SHA256 <code>fixed-v1<\/code>/);
+  assert.match(html,/当前 SHA256 <code>hash<\/code>/);
+  assert.match(html,/当前内容 · 来源完整/);
+  assert.match(html,/历史内容不可读取/);
+  assert.match(html,/&lt;content changed&gt;/);
+  assert.match(html,/data-action="chain-unreference"[^>]*data-hash="fixed-v1" data-target="target"/);
+  assert.doesNotMatch(html,/data-hash="hash"/);
+  assert.match(html,/本页 1 \/ 73 条链路/);
+  assert.match(html,/data-before="opaque-cursor"/);
+  assert.doesNotMatch(chainPanel({...page,chainsError:'target error'},'another'),/target error|73 条链路|opaque-cursor|fixed-v1|入口→响应核对/);
+  assert.match(chainPanel({chains:[],chainQuery:'absent'}),/没有匹配的证据链/);
+  assert.doesNotMatch(chainDetail(entry),/历史内容可读取/,'missing metadata cannot assert readable history');
+}
+{
+  const current={page:'history',selected:'second',chainsScope:'first',chains:[entry],chainsPage:{total:73}};
+  const controller=createChainEvents({state:current,api:async()=>{throw new Error('second failed')},render(){}});
+  await controller.load();
+  const html=chainPanel(current,'second');
+  assert.match(html,/role="alert"[^>]*>second failed/);
+  assert.doesNotMatch(html,/暂无操作证据链|正在读取操作证据链|73 条链路|入口→响应核对/);
+}
+
 // Exercise actual asynchronous detail controller: latest click/close wins.
 for(const mode of ['second','close','navigation']){
   let revision=0,shown='',resolveA;
@@ -58,6 +87,107 @@ for(const page of ['evidence','history'])for(const mode of ['chains','records'])
   assert.equal(gets.filter(p=>p==='/evidence').length,mode==='records'&&page==='evidence'?1:0);
   assert.equal(calls.filter(c=>c.method==='DELETE').length,1);
 }
+// Use the application's real token callbacks and task-tab dispatcher, not a
+// second implementation of dialog ownership in the test.
+function detailHarness(api,{open=false,refresh=async()=>{}}={}){
+  const dialog={open},shown=[],messages=[];
+  const state={page:'history',historyDetail:true,selected:'target',taskTab:'evidence',catalogMode:'chains',runs:[],catalogSelected:[]};
+  const ctx=createContext({state,api,createChainEvents,navigation:0,detailRevision:0,runControllers:new Map(),
+    conversationHistory:{cancel(){}},history:{replaceState(){}},runLink:()=>'',loadCatalog:async()=>{},loadEventHistory:async()=>{},
+    refresh,refreshRun:async()=>{},render(){},notice:message=>messages.push(message),$:()=>dialog,
+    showDetail(title,html){dialog.open=true;ctx.detailRevision++;shown.push({title,html})}});
+  const start=app.indexOf('const chainEvents=createChainEvents('),end=app.indexOf('const runManagement=',start);
+  assert.ok(start>=0&&end>start,'production chain event wiring must remain discoverable');
+  vm.runInContext(app.slice(start,end),ctx);
+  vm.runInContext(app.slice(app.indexOf('async function dispatch('),app.indexOf('async function submit(')),ctx);
+  return {state,dialog,shown,messages,ctx,controller:vm.runInContext('chainEvents',ctx)};
+}
+const deferredDetail=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve}};
+const chainAction=(action,dialog)=>({dataset:{action,run:'one',id:'first',hash:'hash'},closest:()=>dialog||null});
+for(const action of ['chain-detail','chain-compose'])for(const switchTo of ['records','records-roundtrip','task-tab','task-roundtrip']){
+  const pending=deferredDetail();
+  const h=detailHarness(path=>path==='/evidence?run=target'||path==='/evidence-chains/one/first?hash=hash'?pending.promise:Promise.resolve([]));
+  const request=h.controller.action(chainAction(action));
+  if(switchTo.startsWith('records')){
+    await h.controller.action({dataset:{action:'catalog-mode',mode:'records'}});
+    if(switchTo==='records-roundtrip')await h.controller.action({dataset:{action:'catalog-mode',mode:'chains'}});
+  }else{
+    await vm.runInContext("dispatch('task-tab',{dataset:{tab:'assets'}})",h.ctx);
+    if(switchTo==='task-roundtrip')await vm.runInContext("dispatch('task-tab',{dataset:{tab:'evidence'}})",h.ctx);
+  }
+  pending.resolve(action==='chain-compose'?rows:entry);await request;
+  assert.equal(h.shown.length,0,action+' '+switchTo+' invalidates an old view even after A -> B -> A');
+  assert.equal(h.dialog.open,false);
+}
+{
+  const pending=deferredDetail(),h=detailHarness(path=>path.startsWith('/evidence-chains/one/')?pending.promise:Promise.resolve([]));
+  const request=h.controller.action(chainAction('chain-detail'));
+  await h.controller.action({dataset:{action:'catalog-mode',mode:'chains'}});
+  pending.resolve(entry);await request;
+  assert.equal(h.shown.length,1,'clicking the current mode does not cancel an owned detail');
+}
+for(const action of ['chain-detail','chain-reference','chain-evolve','chain-delete','chain-compose']){
+  const pending=deferredDetail(),h=detailHarness(()=>pending.promise,{open:true});
+  const request=h.controller.action(chainAction(action,h.dialog)),revision=h.ctx.detailRevision;
+  h.dialog.open=false; // Native close is synchronous; its close event is queued.
+  pending.resolve(action==='chain-compose'?rows:entry);await request;
+  assert.equal(h.ctx.detailRevision,revision,'no delayed close event has run');
+  assert.equal(h.shown.length,0,action+' must retain its original open dialog owner');
+  assert.equal(h.dialog.open,false);
+}
+// Evolving a chain has a second read phase after its original detail.
+for(const dismissal of ['native-close','view-roundtrip']){
+  const pending=deferredDetail(),reading=deferredDetail();
+  const h=detailHarness(path=>{
+    if(path==='/evidence'){reading.resolve();return pending.promise}
+    return Promise.resolve(path.startsWith('/evidence-chains/one/')?entry:[]);
+  },{open:true});
+  const request=h.controller.action(chainAction('chain-evolve',h.dialog));
+  await reading.promise;
+  if(dismissal==='native-close')h.dialog.open=false;
+  else{
+    await h.controller.action({dataset:{action:'catalog-mode',mode:'records'}});
+    await h.controller.action({dataset:{action:'catalog-mode',mode:'chains'}});
+  }
+  pending.resolve(rows);await request;
+  assert.equal(h.shown.length,0,'second-phase evolve read must respect '+dismissal);
+}
+function chainForm(id,dialog){
+  const values={'#chain-target':'target','#chain-owner':'target','#chain-parents':'[]','#chain-name':'owned chain','#chain-summary':'source',
+    '#chain-method':'','#chain-variant':'','#chain-applicability':'','#chain-lesson':'','#chain-purpose':'source'};
+  return {id,dataset:{run:'one',chain:'chain-one',hash:'hash'},closest:()=>dialog,
+    querySelector:selector=>({value:values[selector]}),
+    querySelectorAll:selector=>selector==='input[name="chain-step"]:checked'?[{value:'one/same',dataset:{hash:'a'},
+      closest:()=>({querySelector:selector=>({value:selector==='[name="chain-order"]'?'1':'source'})})}]:[]};
+}
+for(const formID of ['chain-delete-form','chain-compose-form','chain-reference-form'])for(const dismissed of [false,true]){
+  const pending=deferredDetail(),calls=[];let refreshes=0;
+  const h=detailHarness((path,method='GET')=>{calls.push({path,method});return method==='GET'?Promise.resolve(entry):pending.promise},
+    {open:true,refresh:async()=>{refreshes++}});
+  h.state.catalogMode='records';
+  const request=h.controller.submit(chainForm(formID,h.dialog)),revision=h.ctx.detailRevision;
+  if(dismissed)h.dialog.open=false;
+  pending.resolve(entry);await request;
+  assert.equal(calls.filter(call=>call.method!=='GET').length,1,'accepted mutations are not retried or gated');
+  assert.equal(refreshes,1,'refresh actual current data even if the originating dialog closed');
+  assert.equal(h.shown.length,dismissed?0:1,formID+' uses dialog.open before the close event');
+  assert.equal(h.dialog.open,!dismissed);
+  if(dismissed){
+    assert.equal(h.ctx.detailRevision,revision);
+    assert.equal(h.state.catalogMode,'records','dismissed saves cannot change the current view');
+    assert.equal(h.messages.length,0);
+    assert.equal(calls.filter(call=>call.method==='GET').length,0,'no stale detail follow-up read');
+  }
+}
+{
+  const pending=deferredDetail(),h=detailHarness((path,method='GET')=>method==='GET'?pending.promise:Promise.resolve({}),{open:true});
+  const request=h.controller.submit(chainForm('chain-reference-form',h.dialog));
+  await new Promise(resolve=>setImmediate(resolve));
+  h.dialog.open=false;pending.resolve(entry);await request;
+  assert.equal(h.shown.length,0,'closing during the post-save detail read cannot reopen the dialog');
+}
+console.log('Evidence detail ownership: real view switches, A -> B -> A, native close windows and accepted mutations covered.');
+
 // Concurrent reads are coalesced; a late Run A response never replaces Run B.
 {
   let resolveA,resolveB;const calls=[],s={page:'history',selected:'A'};

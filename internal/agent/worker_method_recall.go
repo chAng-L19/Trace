@@ -6,27 +6,32 @@ import (
 	"unicode"
 )
 
-// sapper-v2 ba3d3d49 (MIT), render_intent_prompt: recall prior work before
-// initial dispatch. Candidates are advisory, never accepted references/proof.
-func (a *Agent) recallWorkerMethods(goal string) []EvidenceChainSearchHit {
-	if strings.TrimSpace(goal) == "" {
+// Dispatch uses the claimed parent's catalog and explicit references. A global
+// search remains available through evidence_chain_search, outside admission.
+func (a *Agent) recallWorkerMethods(parent *Snapshot, goal string) []EvidenceChainSearchHit {
+	if len(parent.EvidenceChains)+len(parent.EvidenceChainRefs) == 0 || len(workerMethodTerms(goal)) == 0 {
 		return nil
 	}
-	hits, _, err := a.store.searchEvidenceChains(goal, 12, true)
+	entries, err := a.store.ListRunEvidenceChains(parent.Run.ID)
 	if err != nil {
 		return nil // Optional discovery must not block unrelated child work.
 	}
+	relevant := entries[:0]
+	for _, entry := range entries {
+		c := entry.Chain
+		if entry.Verification != "invalid" && workerMethodRelevant(goal, c.Name+" "+c.Summary+" "+c.Applicability+" "+c.Lesson+" "+c.Variant) {
+			relevant = append(relevant, entry)
+		}
+	}
+	hits := rankedEvidenceChains(relevant, goal)
 	var candidates []EvidenceChainSearchHit
-	for _, hit := range hits {
+	for _, hit := range hits[:min(12, len(hits))] {
 		if len(candidates) == 3 {
 			break
 		}
-		if hit.Verification == "invalid" {
-			continue
-		}
 		next := append(append([]EvidenceChainSearchHit(nil), candidates...), hit)
-		raw, _ := json.Marshal(next)
-		if len(raw) <= 4096 {
+		raw, err := json.Marshal(next)
+		if err == nil && len(raw) <= 4096 {
 			candidates = next
 		}
 	}

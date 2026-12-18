@@ -18,6 +18,7 @@ import (
 )
 
 type Snapshot struct {
+	sourcePrefetch *sourcePrefetch // Detached JSON candidates for this Load only.
 	// Rebuilt under the Store lock through provenance sourceFor; never serialized.
 	delegatedAcceptance         map[string]delegatedObservation
 	delegatedDescendantsRetired bool
@@ -59,7 +60,8 @@ type Snapshot struct {
 }
 
 type Store struct {
-	reportSecrets       atomic.Pointer[[]string] // Runtime configuration only; never serialized.
+	reportSecrets       atomic.Pointer[[]string]                   // Runtime configuration only; never serialized.
+	pendingSnapshotSync atomic.Pointer[snapshotDirectorySyncError] // One root directory, not per-Run execution state.
 	sqlite              bool
 	sqlitePool          *sql.DB
 	sqliteDisplayConn   *sql.Conn // Reserved read connection; activityReadMu protects its generation.
@@ -221,12 +223,38 @@ func (s *Store) createInitializedIDLocked(id, goal, prompt, promptHash string, i
 }
 
 func (s *Store) Load(id string) (Snapshot, error) {
+	var prepared *updatePrefetch
+	if !s.sqlite && validRequestMessageRunID(id) {
+		// Share one detached root with Update. AppendEvents can take viewReadMu
+		// inside the file lock, so a reader waiting for that lock must not hold it.
+		s.updateReadMu.Lock()
+		defer s.updateReadMu.Unlock()
+		prepared = s.prefetchRootJSON(id)
+		if prepared != nil {
+			prepared.snap.sourcePrefetch = s.prefetchSources(&prepared.snap)
+			defer prepared.snap.sourcePrefetch.close()
+			defer prepared.file.Close()
+			if s.afterUpdatePrefetch != nil {
+				s.afterUpdatePrefetch()
+			}
+		}
+	}
 	unlock, err := s.acquireStoreLock()
 	if err != nil {
 		return Snapshot{}, err
 	}
 	defer unlock()
-	return s.loadLocked(id)
+	// Purge recovery in acquireStoreLock can replace the pinned generation.
+	started := time.Now()
+	if prepared == nil || !s.validateUpdateLocked(prepared) {
+		if prepared != nil {
+			prepared.snap.sourcePrefetch.close()
+		}
+		return s.loadLocked(id)
+	}
+	defer s.diagnostics.record(storeLoadVerify, started, 0)
+	defer s.diagnostics.record(storeSourceVerify, started, 0)
+	return s.verifyLoadedSourceLocked(prepared.snap, map[string]bool{id: true}, commitSourceChanges)
 }
 
 func (s *Store) loadLocked(id string) (Snapshot, error) {
@@ -420,10 +448,7 @@ func (s *Store) publishSnapshotViewsLocked(id string, staged *stagedSnapshot, vi
 	}
 	s.observations.Store(id, &storedView{info: info, observation: metadata})
 	s.eventViewMu.Unlock()
-	if err := s.syncStoreDirectory(s.root); err != nil {
-		return &snapshotDirectorySyncError{err: err}
-	}
-	return nil
+	return s.syncSnapshotPublicationLocked()
 }
 
 type stagedSnapshot struct {
@@ -476,10 +501,7 @@ func (s *Store) publishSnapshotLocked(id string, staged *stagedSnapshot) (os.Fil
 	if err != nil {
 		return nil, err
 	}
-	if err := s.syncStoreDirectory(s.root); err != nil {
-		return info, &snapshotDirectorySyncError{err: err}
-	}
-	return info, nil
+	return info, s.syncSnapshotPublicationLocked()
 }
 
 func (s *Store) publishSnapshotRenameLocked(id string, staged *stagedSnapshot) (os.FileInfo, error) {
@@ -512,6 +534,28 @@ func snapshotWasPublished(err error) bool {
 	return errors.As(err, &syncErr)
 }
 
+// Callers hold the Store fence. A successful root sync confirms every earlier
+// JSON rename in this Store, even when a different Run supplies that sync.
+func (s *Store) syncSnapshotPublicationLocked() error {
+	if err := s.syncStoreDirectory(s.root); err != nil {
+		current := &snapshotDirectorySyncError{err: err}
+		if pending := s.pendingSnapshotSync.Load(); pending != nil {
+			return errors.Join(pending, current)
+		}
+		s.pendingSnapshotSync.Store(current)
+		return current
+	}
+	s.pendingSnapshotSync.Store(nil)
+	return nil
+}
+
+func (s *Store) confirmSnapshotPublicationLocked() error {
+	if s.pendingSnapshotSync.Load() == nil {
+		return nil
+	}
+	return s.syncSnapshotPublicationLocked()
+}
+
 func (s *Store) syncStoreDirectory(path string) error {
 	if s.syncDirectory != nil {
 		return s.syncDirectory(path)
@@ -520,39 +564,58 @@ func (s *Store) syncStoreDirectory(path string) error {
 }
 
 func (s *Store) Update(id string, fn func(*Snapshot) error) (Snapshot, error) {
-	admissionStarted := time.Now()
-	s.updateReadMu.Lock()
-	s.diagnostics.record(storeUpdateAdmission, admissionStarted, 0)
-	defer s.updateReadMu.Unlock()
-	prepared, source, generation := s.prefetchUpdate(id)
-	if source != nil {
-		defer source.Close()
-		if s.afterUpdatePrefetch != nil {
-			s.afterUpdatePrefetch()
+	var prepared *updatePrefetch
+	admissionHeld := !s.sqlite
+	if admissionHeld {
+		admissionStarted := time.Now()
+		s.updateReadMu.Lock()
+		s.diagnostics.record(storeUpdateAdmission, admissionStarted, 0)
+		defer func() {
+			if admissionHeld {
+				s.updateReadMu.Unlock()
+			}
+		}()
+		prepared = s.prefetchUpdate(id)
+		if prepared != nil {
+			defer prepared.file.Close()
+			if s.afterUpdatePrefetch != nil {
+				s.afterUpdatePrefetch()
+			}
 		}
 	}
-	waitStarted := time.Now()
-	s.mu.Lock()
-	s.diagnostics.record(storeMutexWait, waitStarted, 0)
+	s.lockUpdateWriter()
+	// A preceding writer may have published this same Run during prefetch.
+	// Refresh once outside both writer locks, then use the normal fenced fallback.
+	if prepared != nil && !prepared.currentGeneration() {
+		s.mu.Unlock()
+		prepared = s.prefetchUpdate(id)
+		if prepared != nil {
+			defer prepared.file.Close()
+		}
+		s.lockUpdateWriter()
+	}
 	defer s.mu.Unlock()
 	unlock, err := s.acquireStoreLock()
 	if err != nil {
 		return Snapshot{}, err
 	}
 	defer unlock()
-	if generation != nil {
-		current, statErr := os.Stat(filepath.Join(s.root, id+".json"))
-		if statErr == nil && sameGeneration(generation, current) {
-			started := time.Now()
-			prepared, err = s.verifyLoadedSourceLocked(prepared, map[string]bool{id: true}, commitSourceChanges)
-			s.diagnostics.record(storeLoadVerify, started, 0)
-			if err != nil {
-				return Snapshot{}, err
-			}
-			return s.updateLoadedLocked(prepared, fn)
-		}
+	started := time.Now()
+	if prepared == nil || !s.validateUpdateLocked(prepared) {
+		return s.updateLocked(id, fn)
 	}
-	return s.updateLocked(id, fn)
+	// Only one detached reader can wait behind this writer. Keep admission
+	// through publication for large histories, including external messages.
+	if prepared.small {
+		s.updateReadMu.Unlock()
+		admissionHeld = false
+	}
+	snap, err := s.verifyLoadedSourceLocked(prepared.snap, map[string]bool{id: true}, commitSourceChanges)
+	s.diagnostics.record(storeLoadVerify, started, 0)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	return s.updateLoadedLocked(snap, fn)
 }
 
 func (s *Store) acquireStoreLock() (func(), error) {
@@ -566,6 +629,12 @@ func (s *Store) acquireStoreLock() (func(), error) {
 func (s *Store) finishStoreLock(unlock func(), err error) (func(), error) {
 	if err != nil {
 		return nil, err
+	}
+	held := time.Now()
+	release := unlock
+	unlock = func() {
+		release()
+		s.diagnostics.record(storeFileLockHold, held, 0)
 	}
 	if !s.sqlite {
 		if _, e := os.Stat(filepath.Join(s.root, sqliteStoreMarker)); e == nil {
@@ -615,15 +684,23 @@ func (s *Store) updateLoadedLocked(snap Snapshot, fn func(*Snapshot) error) (Sna
 	if snap.Run.Deleted {
 		return Snapshot{}, fmt.Errorf("run was deleted from archive")
 	}
-	if err := fn(&snap); err != nil {
-		return Snapshot{}, err
+	callbackStarted := time.Now()
+	callbackErr := fn(&snap)
+	s.diagnostics.record(storeUpdateCallback, callbackStarted, 0)
+	if callbackErr != nil {
+		return Snapshot{}, callbackErr
 	}
 	assignMessageIDs(&snap)
 	snap.Run.UpdatedAt = time.Now().UTC()
 	refreshUsage(&snap)
+	derivedStarted := time.Now()
 	s.refreshDerivedLocked(&snap, map[string]bool{snap.Run.ID: true})
-	if err := s.archiveReports(&snap); err != nil {
-		return Snapshot{}, err
+	s.diagnostics.record(storeRefreshDerived, derivedStarted, 0)
+	archiveStarted := time.Now()
+	archiveErr := s.archiveReports(&snap)
+	s.diagnostics.record(storeReportArchive, archiveStarted, 0)
+	if archiveErr != nil {
+		return Snapshot{}, archiveErr
 	}
 	if err := s.savePreparedLocked(snap); err != nil {
 		return Snapshot{}, err

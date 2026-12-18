@@ -71,7 +71,8 @@ func TestStandaloneMCPCLI(t *testing.T) {
 		t.Fatalf("build: %v %s", err, out)
 	}
 	env := standaloneEnv(os.Environ())
-	env = append(env, "TRACE_DATA_DIR="+filepath.Join(deploy, "state"))
+	state := filepath.Join(deploy, "state")
+	env = append(env, "TRACE_DATA_DIR="+state)
 	call := func(extra []string, wantErr bool, args ...string) []byte {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -138,20 +139,21 @@ func TestStandaloneMCPCLI(t *testing.T) {
 	if err := json.Unmarshal(call(mcpEnv, false, "tools"), &tools); err != nil {
 		t.Fatalf("tools: %v %+v", err, tools)
 	}
-	found := false
+	var definition agent.ToolDefinition
 	for _, tool := range tools {
 		if tool.Definition.Function.Name == toolID && tool.Adapter == "mcp" && tool.ServerName == "cli" && tool.RemoteName == "echo" {
-			found = true
+			definition = tool.Definition
 		}
 	}
-	if !found {
+	if definition.Function.Name == "" {
 		t.Fatalf("MCP tool missing: %+v", tools)
 	}
 	var created agent.Run
 	if err := json.Unmarshal(call(nil, false, "create", "MCP CLI smoke"), &created); err != nil {
 		t.Fatal(err)
 	}
-	call(providerEnv, false, "run", created.ID) // without registration stays pending
+	checkStandaloneUnavailable(t, call(providerEnv, false, "run", created.ID), "cli-call")
+	created = standalonePendingCall(t, state, provider.URL, call(nil, false, "create", "explicit MCP"), definition)
 	before := call(nil, false, "show", created.ID)
 	for _, args := range [][]string{{"tool", created.ID, "cli-call", "--mcp"}, {"tool", created.ID, "cli-call", "--mcp", ""}, {"tool", created.ID, "cli-call", "--mcp", toolID, "extra"}, {"tool", created.ID, "cli-call", "--mcp", "unknown"}} {
 		call(mcpEnv, true, args...)

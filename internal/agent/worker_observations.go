@@ -32,10 +32,13 @@ type workerObservationBaseline struct {
 // saved facts. Cairn 8e7e0ea6 keeps task outcomes separate from project status.
 // These are previews of original child ledgers, never new acceptance evidence.
 type WorkerObservation struct {
+	BusinessStatus string                  `json:"business_status,omitempty"`
+	CleanupStatus  string                  `json:"cleanup_status,omitempty"`
 	WorkerID       string                  `json:"worker_id"`
 	TaskID         string                  `json:"task_id"`
 	RunID          string                  `json:"source_run_id"`
 	Visit          uint64                  `json:"visit"`
+	Historical     bool                    `json:"historical,omitempty"` // Parent no longer lists this worker as running.
 	SourceSequence int                     `json:"source_event_sequence"`
 	SourceStatus   string                  `json:"source_status"`
 	Available      bool                    `json:"available"`
@@ -125,6 +128,7 @@ func (a *Agent) readWorkerObservation(ctx context.Context, parent string, w Agen
 		return row, fmt.Errorf("invalid child observation source identity")
 	}
 	var run Run
+	var receipt *WorkerSettlement
 	var source io.ReadCloser
 	if a.store.sqlite {
 		db, err := a.store.sqliteDB()
@@ -178,6 +182,17 @@ func (a *Agent) readWorkerObservation(ctx context.Context, parent string, w Agen
 				return discardJSON(decoder)
 			}
 			return decoder.Decode(&run)
+		case "result":
+			var result struct {
+				Status string `json:"status"`
+			}
+			if err := decoder.Decode(&result); err != nil {
+				return err
+			}
+			row.BusinessStatus = result.Status
+			return nil
+		case "worker_settlement":
+			return decoder.Decode(&receipt)
 		case "worker_checkpoint":
 			var checkpoint *WorkerCheckpoint
 			if err := decoder.Decode(&checkpoint); err != nil {
@@ -268,6 +283,9 @@ func (a *Agent) readWorkerObservation(ctx context.Context, parent string, w Agen
 	}
 	if run.ID != w.RunID || run.Deleted || run.ParentRunID != parent || run.ParentTaskID != w.TaskID {
 		return row, fmt.Errorf("saved observation source does not match registered worker")
+	}
+	if receipt.matches(parent, w) {
+		row.CleanupStatus = receipt.CleanupStatus
 	}
 	if latestEvidence != nil {
 		preview := savedEvidenceObservation(*latestEvidence, previewText)
@@ -369,7 +387,8 @@ func (a *Agent) modelWorkerObservationContext(ctx context.Context, id string, re
 			row = WorkerObservation{WorkerID: w.ID, TaskID: w.TaskID, RunID: w.RunID, Visit: w.Visit, SourceStatus: "unavailable", Error: a.workerObservationText(err.Error())}
 			batch = workerObservationBatch{WorkerID: w.ID, TaskID: w.TaskID, RunID: w.RunID, From: cursors[w.RunID], Through: cursors[w.RunID], Error: row.Error}
 		}
-		if w.Status == "running" {
+		row.Historical = w.Status != "running"
+		if !row.Historical || len(batch.Evidence) > 0 || len(batch.Actions) > 0 || batch.Error != "" {
 			rows = append(rows, row)
 		}
 		if len(batch.Evidence) > 0 || len(batch.Actions) > 0 || batch.Error != "" {
@@ -443,6 +462,9 @@ func workerObservationContext(ctx context.Context, id string, request ModelReque
 	}
 	baseline := workerObservationBaseline{observations: make(map[string]string, len(rows)), wakeups: make(map[string]string, len(rows))}
 	for _, row := range rows {
+		if row.Historical {
+			continue
+		}
 		baseline.observations[row.WorkerID] = workerObservationFingerprint(row)
 		baseline.wakeups[row.WorkerID] = workerObservationWakeFingerprint(row)
 	}

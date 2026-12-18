@@ -17,7 +17,7 @@ const outerScope=s=>s.page==='history'&&s.historyDetail!==false&&!s.runLoading&&
 const fieldKey=(s,el)=>`${el.form?.id==='message-form'?'message:'+s.selected:viewScope(s)}:${el.dataset.toolId?s.selected+':':''}${el.id}`;
 // Keep keyed messages, disclosures, and scroll containers alive during SSE paints.
 // Native details.open belongs to the reader once mounted, not to the renderer.
-const nodeKey=node=>node.nodeType===1&&(node.id||node.getAttribute('data-scroll'));
+const nodeKey=node=>node.nodeType===1&&(node.id||node.getAttribute('data-scroll')||(node.hasAttribute('data-input-draft')?'input-draft':null));
 function restoreSelectValue(element,value,config=element.hasAttribute('data-config-base')){
   if([...element.options].some(option=>option.value===value))element.value=value;
   else if(config){const missing=element.ownerDocument.createElement('option');missing.value=value;missing.textContent=(value||'空值')+'（选项已移除，请重新选择）';missing.disabled=true;missing.dataset.configMissing='true';element.appendChild(missing);element.value=value;element.dataset.configConflict='true'}
@@ -41,7 +41,11 @@ function reconcile(parent,next,first=parent.firstChild,end=null){
         for(const attr of [...old.attributes])if(!fresh.hasAttribute(attr.name)&&attr.name!=='data-config-conflict'&&!(old.tagName==='DETAILS'&&attr.name==='open'))old.removeAttribute(attr.name);
         for(const attr of fresh.attributes)if(!(old.tagName==='DETAILS'&&attr.name==='open')&&old.getAttribute(attr.name)!==attr.value)old.setAttribute(attr.name,attr.value);
         if(phaseChanged)old.open=fresh.open;
-        if(!['INPUT','TEXTAREA','SELECT'].includes(old.tagName))reconcile(old,fresh);
+        // Native dirty checkbox properties do not follow changes to checked attributes.
+        // These controls are projections of existing state, not editable form drafts.
+        if(old.tagName==='INPUT'&&(old.hasAttribute('data-switch')||old.id==='catalog-all'||old.hasAttribute('data-catalog-key')))old.checked=fresh.hasAttribute('checked');
+        // Attachment rows belong to paintAttachments, not the empty page template.
+        if(!['INPUT','TEXTAREA','SELECT'].includes(old.tagName)&&!old.hasAttribute('data-input-draft'))reconcile(old,fresh);
         else if(old.tagName==='SELECT'){
           // A new baseline may not exist in the old option list. Apply the
           // chosen baseline/draft only after installing the current options.
@@ -58,18 +62,32 @@ function reconcile(parent,next,first=parent.firstChild,end=null){
 // fcc0ad462172 use-scroll-follow and Muteki 3b8fd7abe4ee reading position.
 // Programmatic compensation is not a reader request to resume following.
 const scrollIntent=new WeakMap();
-export function captureScroll(el){
+// Only native movement away from the last restored position consumes a cursor.
+export function readerDirection(el){
+ const previous=scrollIntent.get(el);if(!previous){scrollIntent.set(el,{top:el.scrollTop,follow:el.scrollHeight-el.scrollTop-el.clientHeight<45});return 0}
+ const delta=el.scrollTop-previous.top;
+ if(Math.abs(delta)<=.5)return 0;
+ scrollIntent.set(el,{top:el.scrollTop,follow:el.scrollHeight-el.scrollTop-el.clientHeight<45});
+ return Math.sign(delta);
+}
+const readerAnchors='[data-message-id],[data-tool-key]';
+function visibleAnchor(node){
+ while(node){const bounds=node.getBoundingClientRect();if(bounds.bottom>bounds.top)return node;node=node.parentElement?.closest('details:not([open])')}
+ return null;
+}
+export function captureScroll(el,keepAnchor=false){
  const previous=scrollIntent.get(el),moved=!previous||Math.abs(el.scrollTop-previous.top)>.5;
  const follow=moved?el.scrollHeight-el.scrollTop-el.clientHeight<45:previous.follow;
  // Following restores from scrollHeight; historical geometry is only needed
  // for a reader who has left the live edge.
- const edge=!follow&&el.dataset?.scroll==='conversation'?el.getBoundingClientRect?.().top:undefined;
- const node=el.dataset?.scroll==='conversation'&&edge!==undefined?[...el.querySelectorAll('[data-message-id]')].find(n=>n.getBoundingClientRect().bottom>=edge):null;
- return {top:el.scrollTop,left:el.scrollLeft,follow,id:node?.dataset.messageId,offset:node?node.getBoundingClientRect().top-edge:0,height:el.dataset?.scroll==='conversation'?el.style?.height:undefined};
+ const edge=(keepAnchor||!follow)&&el.dataset?.scroll==='conversation'?el.getBoundingClientRect?.().top:undefined;
+ const nodes=el.dataset?.scroll==='conversation'&&edge!==undefined?[...el.querySelectorAll(readerAnchors)].filter(node=>{const bounds=node.getBoundingClientRect();return bounds.bottom>bounds.top&&bounds.bottom>edge&&bounds.top<edge+el.clientHeight}):[];
+ const node=nodes[0],last=nodes.at(-1);
+ return {top:el.scrollTop,left:el.scrollLeft,follow,id:node?.dataset.messageId,tool:node?.dataset.toolKey,endId:last?.dataset.messageId,endTool:last?.dataset.toolKey,offset:node?node.getBoundingClientRect().top-edge:0,height:el.dataset?.scroll==='conversation'?el.style?.height:undefined};
 }
 export function restoreScroll(el,saved,{follow=saved.follow}={}){
  if(el.dataset?.scroll==='conversation'&&saved.height)el.style.height=saved.height;
- const node=saved.id?[...el.querySelectorAll('[data-message-id]')].find(n=>n.dataset.messageId===saved.id):null;
+ const node=!follow&&(saved.id||saved.tool)?visibleAnchor([...el.querySelectorAll(readerAnchors)].find(n=>saved.tool?n.dataset.toolKey===saved.tool:n.dataset.messageId===saved.id)):null;
  el.scrollTop=follow?el.scrollHeight:node?el.scrollTop+node.getBoundingClientRect().top-el.getBoundingClientRect().top-saved.offset:saved.top;
  el.scrollLeft=saved.left||0;
  scrollIntent.set(el,{follow,top:el.scrollTop});
@@ -156,7 +174,14 @@ export function acknowledgeWorkerForm(s,form,revision){
 export function setField(s,id,value){const el=document.getElementById(id);if(!el)return;el.value=value;rememberInput(s,el)}
 function syncDialogueTabs(){
   const tabs=document.querySelector('.task-tabs');
-  if(tabs)document.getElementById('workspace').style.setProperty('--dialogue-tabs',tabs.getBoundingClientRect().height+'px');
+  if(!tabs)return;
+  const rect=tabs.getBoundingClientRect();
+  document.getElementById('workspace').style.setProperty('--dialogue-tabs',rect.height+'px');
+  const active=tabs.querySelector('[aria-current="page"]');if(!active)return;
+  const selected=active.getBoundingClientRect(),left=rect.left+tabs.clientLeft,right=left+tabs.clientWidth;
+  // Reveal only within the tab strip; scrollIntoView would also move its ancestors.
+  if(selected.left<left)tabs.scrollLeft+=selected.left-left;
+  else if(selected.right>right)tabs.scrollLeft+=selected.right-right;
 }
 if(typeof window!=='undefined')window.addEventListener('resize',syncDialogueTabs);
 export function redraw(s,html,force=false){
@@ -184,7 +209,7 @@ export function redraw(s,html,force=false){
   if(view){const details=new Map(view.details.map(([key,open,phase])=>[key,{open,phase}]));for(const el of page.querySelectorAll('details')){const saved=details.get(el.id||el.querySelector('summary')?.textContent);if(saved&&saved.phase===el.dataset?.reasoningPhase)el.open=saved.open}
     const scrolls=new Map([...page.querySelectorAll('[data-scroll]')].map(el=>[el.dataset.scroll,el]));for(const [key,saved]of view.scrolls){const el=scrolls.get(key);if(el)restoreScroll(el,saved,{follow:saved.follow&&!['execution-lineage','workspace-lineage'].includes(key)})}
     workspace.scrollTo({top:sameOuter?outerTop:view.top,left:0,behavior:'instant'});
-  }else{if(!sameOuter)workspace.scrollTo({top:0,left:0,behavior:'instant'});for(const el of page.querySelectorAll('[data-scroll="conversation"],[data-scroll="stream"],[data-scroll="events"]'))el.scrollTop=el.scrollHeight;if(sameOuter)workspace.scrollTo({top:outerTop,left:0,behavior:'instant'})}
+  }else{if(!sameOuter)workspace.scrollTo({top:0,left:0,behavior:'instant'});for(const el of page.querySelectorAll('[data-scroll="conversation"],[data-scroll="stream"],[data-scroll="events"]'))restoreScroll(el,{follow:true});if(sameOuter)workspace.scrollTo({top:outerTop,left:0,behavior:'instant'})}
   syncDialogueTabs();
   // Keep the reader, not the editor, in place when run controls replace the skeleton.
   if(loadingHead&&!view&&loadingHead.top>=0&&loadingHead.bottom<=window.innerHeight){
@@ -212,6 +237,13 @@ export function filterTools(){
 export function filterServiceTools(){
   const query=(document.getElementById('service-tool-filter')?.value||'').trim().toLowerCase(),cards=[...document.querySelectorAll('[data-service-search]')];
   for(const card of cards)card.hidden=!!(query&&!card.dataset.serviceSearch.includes(query));const count=document.getElementById('service-tool-count');if(count)count.textContent=`匹配 ${cards.filter(card=>!card.hidden).length} / ${cards.length} 个接口`;const empty=document.getElementById('service-tool-empty');if(empty)empty.hidden=!cards.length||cards.some(card=>!card.hidden);
+}
+// Capture the operation represented by newly painted controls, not a later config's inverse.
+export function bindMCPToggleTargets(root,config){
+ for(const el of root?.querySelectorAll?.('[data-action="mcp-toggle"]')||[]){
+  const service=config?.mcp?.find(m=>m.name===el.dataset.service);
+  if(service)el.dataset.targetDisabled=String(!service.disabled);
+ }
 }
 export function mcpTransport(){
   const source=document.getElementById('mcp-source'),editing=!!document.getElementById('mcp-original')?.value;if(source){source.disabled=editing;if(editing)source.value='connect';document.querySelectorAll('[data-mcp-source]').forEach(el=>el.hidden=el.dataset.mcpSource!==source.value)}

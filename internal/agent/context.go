@@ -1,9 +1,13 @@
 package agent
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
+	"reflect"
 	"strconv"
 	"strings"
 	"time"
@@ -93,6 +97,15 @@ type Compaction struct {
 	CreatedAt          time.Time `json:"created_at"`
 }
 
+func contextJSONHash(parts ...[]byte) string {
+	h := sha256.New()
+	for _, part := range parts {
+		h.Write(part) // hash.Hash writes always succeed.
+	}
+	var digest [sha256.Size]byte
+	return hex.EncodeToString(h.Sum(digest[:0]))
+}
+
 // EstimateContextTokens uses UTF-8 wire text bytes and 4096 tokens per native
 // image. The image allowance is a heuristic, not a model-specific tokenizer;
 // actual provider usage stays separate.
@@ -112,14 +125,39 @@ func EstimateContextTokens(messages []Message, tools []ToolDefinition) int {
 	return estimate
 }
 
+// Archive metadata can differ without changing provider input. Only encode
+// differing messages, and let the actual wire projection decide those cases.
+func sameContextWire(a, b []Message) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if reflect.DeepEqual(&a[i], &b[i]) {
+			continue
+		}
+		previous, _ := json.Marshal(wireMessages(a[i : i+1]))
+		current, _ := json.Marshal(wireMessages(b[i : i+1]))
+		if !bytes.Equal(previous, current) {
+			return false
+		}
+	}
+	return true
+}
+
+func calibratedContextTokens(s *Snapshot, messages []Message, tools []ToolDefinition) int {
+	tokens, _ := contextTokenEstimate(s, messages, tools)
+	return tokens
+}
+
+// The boolean reports whether the estimate used a provider usage anchor.
 // pi 8a7b0c0 harness/compaction/compaction.ts uses reported usage plus a
 // separately estimated new tail. Anchor only to an unchanged request prefix;
 // compaction, edited history, failed responses and unknown usage fall back to
 // the conservative byte bound. Changed system/catalog/tools are charged in full;
 // equal byte lengths do not imply equal tokenization after a replacement.
-func calibratedContextTokens(s *Snapshot, messages []Message, tools []ToolDefinition) int {
-	if len(messages) == 0 || messages[0].Role != "system" {
-		return EstimateContextTokens(messages, tools)
+func contextTokenEstimate(s *Snapshot, messages []Message, tools []ToolDefinition) (int, bool) {
+	if len(s.Responses) == 0 || len(messages) == 0 || messages[0].Role != "system" {
+		return EstimateContextTokens(messages, tools), false
 	}
 	// Request-only observations are not durable history. Compare the exact
 	// history prefix without them, retaining ALL previous reported usage and
@@ -140,20 +178,16 @@ func calibratedContextTokens(s *Snapshot, messages []Message, tools []ToolDefini
 			if q.Purpose != "" || n < 2 || n > len(currentRequired) || previousRequired[0].Role != "system" || previousRequired[0].Content == summaryPrompt {
 				break
 			}
-			previous, _ := json.Marshal(wireMessages(previousRequired[1:]))
-			current, _ := json.Marshal(wireMessages(currentRequired[1:n]))
-			if string(previous) != string(current) {
+			if !sameContextWire(previousRequired[1:], currentRequired[1:n]) {
 				break
 			}
 			fixedDelta := 0
-			oldFixed, _ := json.Marshal(wireMessages(previousRequired[:1]))
-			newFixed, _ := json.Marshal(wireMessages(currentRequired[:1]))
-			if string(oldFixed) != string(newFixed) {
+			if !sameContextWire(previousRequired[:1], currentRequired[:1]) {
 				fixedDelta += EstimateContextTokens(currentRequired[:1], nil)
 			}
 			oldTools, _ := json.Marshal(q.Tools)
 			newTools, _ := json.Marshal(tools)
-			if string(oldTools) != string(newTools) {
+			if !bytes.Equal(oldTools, newTools) {
 				fixedDelta += EstimateContextTokens(nil, tools)
 			}
 			tail := 0
@@ -163,10 +197,10 @@ func calibratedContextTokens(s *Snapshot, messages []Message, tools []ToolDefini
 			if len(currentCandidates) > 0 {
 				tail += EstimateContextTokens(currentCandidates, nil)
 			}
-			return int(*r.Response.Usage.InputTokens) + fixedDelta + tail
+			return int(*r.Response.Usage.InputTokens) + fixedDelta + tail, true
 		}
 	}
-	return EstimateContextTokens(messages, tools)
+	return EstimateContextTokens(messages, tools), false
 }
 func excerpt(s string, n int) string {
 	if len(s) <= n {
@@ -325,14 +359,18 @@ func projectRequiredContext(s *Snapshot, tools []ToolDefinition, catalog string,
 	system := contextSystem(s, catalog)
 	prefix := contextPrefix(s, system)
 	projected := appendContextHistory(s, prefix, requestToolHistory(s.Messages, tools), runtime)
-	before := calibratedContextTokens(s, projected, tools)
+	before, anchored := contextTokenEstimate(s, projected, tools)
 	if before <= limit {
 		return projected, before, "", nil
 	}
 	chosen := projected
 	summary := ""
 	firstKept := ""
-	if EstimateContextTokens(chosen, tools) > limit {
+	after := before
+	if anchored {
+		after = EstimateContextTokens(chosen, tools)
+	}
+	if after > limit {
 		// Only cut between complete batches; carry every user instruction across the cut.
 		excerptHistory := s.Messages
 		if s.projectionMask != nil {
@@ -351,23 +389,33 @@ func projectRequiredContext(s *Snapshot, tools []ToolDefinition, catalog string,
 		}
 		pending := map[string]bool{}
 		found := false
+		// A cut removes only non-user wire elements and their commas. Count
+		// them once, then materialize and recheck the first fitting candidate.
+		remaining, empty := after, EstimateContextTokens(nil, nil)
 		for cut := 1; cut < len(s.Messages); cut++ {
 			m := s.Messages[cut-1]
+			if m.Role != "user" {
+				remaining -= EstimateContextTokens(projected[cut:cut+1], nil) - empty + 1
+			}
 			for _, call := range m.ToolCalls {
 				pending[call.ID] = true
 			}
 			if m.Role == "tool" {
 				delete(pending, m.ToolCallID)
 			}
-			if len(pending) > 0 {
+			if len(pending) > 0 || remaining >= limit {
 				continue
 			}
 			summary = contextSummary(excerptHistory[:cut], min(4096, limit/5))
 			history := []Message{{Role: "user", Content: summary}}
+			if remaining+EstimateContextTokens(history, nil)-empty+1 > limit {
+				continue
+			}
 			history = appendUserInstructions(history, s.Messages[:cut])
 			history = append(history, projected[cut+1:len(s.Messages)+1]...)
 			candidate := appendContextHistory(s, prefix, history, runtime)
-			if EstimateContextTokens(candidate, tools) <= limit {
+			after = EstimateContextTokens(candidate, tools)
+			if after <= limit {
 				chosen = candidate
 				firstKept = s.Messages[cut].ID
 				found = true
@@ -378,9 +426,7 @@ func projectRequiredContext(s *Snapshot, tools []ToolDefinition, catalog string,
 			return nil, before, "", fmt.Errorf("context budget exceeded: system/tools/latest turn need more than %d estimated tokens; increase context limit or reduce input", limit)
 		}
 	}
-	after := EstimateContextTokens(chosen, tools)
-	raw, _ := json.Marshal(s.Messages)
-	sourceHash := promptHash(string(raw))
+	sourceHash := messageHash(s.Messages)
 	// CreatedAt of the synthetic system message must not change compaction identity.
 	identity := promptHash(sourceHash + summary + strconv.Itoa(after) + strconv.Itoa(limit))
 	id := "compact-" + identity[:16]

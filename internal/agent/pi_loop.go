@@ -97,8 +97,8 @@ func (l *piTurns) Model(ctx context.Context) (agentloop.Turn, error) {
 	// Retry only a failed provider attempt; the loop alone schedules assistant turns.
 	for {
 		request := l.request
-		response, callErr := a.complete(ctx, id, request)
-		snap, decision, err := a.settlePiResponse(ctx, id, request, response, callErr, &l.retries)
+		response, callErr, dispatchErr := a.completeConversation(ctx, id, request)
+		snap, decision, err := a.settlePiResponse(ctx, id, request, response, callErr, &l.retries, dispatchErr)
 		delay := decision.retryDelay
 		if err != nil {
 			return agentloop.Turn{}, errors.Join(callErr, err)
@@ -446,8 +446,8 @@ func (a *Agent) preparePiConversation(ctx context.Context, id string, retries *i
 		if request.Purpose != "context_summary" {
 			return request, nil
 		}
-		response, callErr := a.complete(ctx, id, request)
-		snap, decision, err := a.settlePiResponse(ctx, id, request, response, callErr, retries)
+		response, callErr, dispatchErr := a.completeConversation(ctx, id, request)
+		snap, decision, err := a.settlePiResponse(ctx, id, request, response, callErr, retries, dispatchErr)
 		delay := decision.retryDelay
 		if err != nil {
 			return ModelRequest{}, errors.Join(callErr, err)
@@ -674,7 +674,7 @@ type piResponseDisposition struct {
 	budgetPaused bool
 }
 
-func (a *Agent) settlePiResponse(ctx context.Context, id string, request ModelRequest, response ModelResponse, callErr error, requestRetries *int) (Snapshot, piResponseDisposition, error) {
+func (a *Agent) settlePiResponse(ctx context.Context, id string, request ModelRequest, response ModelResponse, callErr error, requestRetries *int, dispatchErrors ...error) (Snapshot, piResponseDisposition, error) {
 	providerErr := callErr
 	decision := piResponseDisposition{}
 	snap, err := a.store.Update(id, func(s *Snapshot) error {
@@ -700,6 +700,11 @@ func (a *Agent) settlePiResponse(ctx context.Context, id string, request ModelRe
 			record.Response.Diagnostics.FailureReason = string(classifyProviderFailure(callErr))
 		}
 		s.Responses = append(s.Responses, record)
+		for _, dispatchErr := range dispatchErrors {
+			if dispatchErr != nil {
+				addEvent(s, "worker_dispatch_error", "后台派发异常，模型响应独立归档", map[string]string{"request_id": request.ID, "error": dispatchErr.Error()})
+			}
+		}
 		summaryCallErr := callErr
 		if isStopped(s.Run.Status) {
 			// A complete summary remains reusable across an operator/budget

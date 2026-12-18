@@ -17,7 +17,13 @@ func (a *Agent) DispatchTask(ctx context.Context, id, taskID string) (AgentWorke
 }
 
 func (a *Agent) dispatchTask(ctx, lifetime context.Context, id, taskID string) (AgentWorker, error) {
-	if err := ctx.Err(); err != nil {
+	return a.dispatchTaskWithClaim(ctx, ctx, lifetime, id, taskID)
+}
+
+// A normal foreground return stops new claims. Once the reservation is durable,
+// preparation still follows the caller's cancellation and the worker lifecycle.
+func (a *Agent) dispatchTaskWithClaim(claim, ctx, lifetime context.Context, id, taskID string) (AgentWorker, error) {
+	if err := claim.Err(); err != nil {
 		return AgentWorker{}, err
 	}
 	workerCtx, release, err := a.workers.begin(lifetime)
@@ -41,7 +47,7 @@ func (a *Agent) dispatchTask(ctx, lifetime context.Context, id, taskID string) (
 	if err != nil {
 		return AgentWorker{}, err
 	}
-	snap, unlock, err := a.reserveDispatchTask(ctx, id, taskID, wid, childID)
+	snap, unlock, err := a.reserveDispatchTask(claim, id, taskID, wid, childID)
 	if err != nil {
 		return AgentWorker{}, err
 	}
@@ -59,7 +65,7 @@ func (a *Agent) dispatchTask(ctx, lifetime context.Context, id, taskID string) (
 		return abort(err)
 	}
 	workerContext.WorkerID, workerContext.RunID = wid, childID
-	workerContext.MethodCandidates = a.recallWorkerMethods(task.Goal)
+	workerContext.MethodCandidates = a.recallWorkerMethods(&snap, task.Goal)
 	inputs, err := taskInputAttachments(&snap, task.InputAttachmentIDs)
 	if err != nil {
 		return abort(err)

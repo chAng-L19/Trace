@@ -48,46 +48,73 @@ func sameAssistant(m agent.Message, r agent.ResponseRecord) bool {
 	return true
 }
 
-// Old ledgers lack message.request_id. Bind only a unique ordinary response
-// consistent with the request's history boundary and recorded timestamps.
-func historicalRequest(snap agent.Snapshot, requests map[string]agent.ModelRequest, index int, used map[string]bool) string {
+type historicalCandidate struct {
+	request  *agent.ModelRequest
+	response *agent.ResponseRecord
+}
+
+// A history ID points to the first assistant after its last occurrence. The
+// latest such boundary wins; -1 means the request has no known prior message.
+type historicalResponses map[int][]historicalCandidate
+
+func indexHistoricalResponses(snap *agent.Snapshot) historicalResponses {
+	next := len(snap.Messages)
+	after := make(map[string]int, next)
+	for i := len(snap.Messages) - 1; i >= 0; i-- {
+		m := &snap.Messages[i]
+		if _, seen := after[m.ID]; m.ID != "" && !seen {
+			after[m.ID] = next
+		}
+		if m.Role == "assistant" {
+			next = i
+		}
+	}
+	requests := make(map[string]*agent.ModelRequest, len(snap.Requests))
+	for i := range snap.Requests {
+		r := &snap.Requests[i]
+		requests[r.ID] = r
+	}
+	candidates := historicalResponses{}
+	for i := range snap.Responses {
+		response := &snap.Responses[i]
+		request := requests[response.RequestID]
+		if request == nil || !conversationRequest(*request) || response.Error != "" {
+			continue
+		}
+		first := -1
+		for j := range request.Messages {
+			if index, ok := after[request.Messages[j].ID]; ok {
+				first = max(first, index)
+			}
+		}
+		if first < len(snap.Messages) {
+			candidates[first] = append(candidates[first], historicalCandidate{request, response})
+		}
+	}
+	return candidates
+}
+
+// Only a unique matching ordinary response can supply a missing request ID.
+func (h *historicalResponses) owner(snap *agent.Snapshot, index int, used map[string]bool) string {
+	if *h == nil {
+		*h = indexHistoricalResponses(snap)
+	}
 	m := snap.Messages[index]
 	found := ""
-	for _, response := range snap.Responses {
-		request, ok := requests[response.RequestID]
-		if !ok || !conversationRequest(request) || used[request.ID] || !sameAssistant(m, response) {
-			continue
-		}
-		if !m.CreatedAt.IsZero() && ((!request.CreatedAt.IsZero() && m.CreatedAt.Before(request.CreatedAt)) || (!response.CreatedAt.IsZero() && m.CreatedAt.Before(response.CreatedAt))) {
-			continue
-		}
-		boundary := -1
-		for _, prior := range request.Messages {
-			if prior.ID == "" {
+	for _, key := range []int{index, -1} {
+		for _, c := range (*h)[key] {
+			request, response := c.request, c.response
+			if used[request.ID] || !sameAssistant(m, *response) {
 				continue
 			}
-			for j, original := range snap.Messages {
-				if original.ID == prior.ID && j > boundary {
-					boundary = j
-				}
-			}
-		}
-		if boundary >= index {
-			continue
-		}
-		if boundary >= 0 {
-			first := boundary + 1
-			for first < len(snap.Messages) && snap.Messages[first].Role != "assistant" {
-				first++
-			}
-			if first != index {
+			if !m.CreatedAt.IsZero() && ((!request.CreatedAt.IsZero() && m.CreatedAt.Before(request.CreatedAt)) || (!response.CreatedAt.IsZero() && m.CreatedAt.Before(response.CreatedAt))) {
 				continue
 			}
+			if found != "" {
+				return ""
+			}
+			found = request.ID
 		}
-		if found != "" {
-			return ""
-		}
-		found = request.ID
 	}
 	return found
 }
@@ -104,13 +131,20 @@ func workspaceSnapshotPage(snap agent.Snapshot, query agent.MessagePageQuery, ac
 }
 
 func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bounded bool, activity ...[]agent.WorkerActivity) (any, error) {
-	if !bounded {
-		snap.Reports = agent.ReportReceipts(snap)
-	}
 	var workers []agent.WorkerActivity
 	if len(activity) > 0 {
 		workers = activity[0]
 	}
+	if bounded {
+		// Planner supplies identity headers, unlike the already paged activity view.
+		selected, page, err := agent.PageMessages(snap, query)
+		if err != nil {
+			return nil, err
+		}
+		snap.Messages = selected
+		return boundedWorkspace(agent.ActivityProjection{Snapshot: snap, MessagesPage: page}, workers), nil
+	}
+	snap.Reports = agent.ReportReceipts(snap)
 	requests := append([]agent.ModelRequest(nil), snap.Requests...)
 	summaries := map[string]bool{}
 	for _, c := range snap.Compactions {
@@ -118,19 +152,19 @@ func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bou
 			summaries[c.RequestID] = true
 		}
 	}
-	byID := map[string]agent.ModelRequest{}
 	for i := range requests {
 		if summaries[requests[i].ID] {
 			requests[i].Purpose = "context_summary"
 		}
-		byID[requests[i].ID] = requests[i]
 	}
-	snap.Messages = append([]agent.Message(nil), snap.Messages...)
+	snap.Requests = requests
+	var history historicalResponses
+	detached := false
 	archived := map[string]bool{}
 	owner := ""
 	for i, m := range snap.Messages {
-		if !bounded && m.Role == "assistant" && m.RequestID == "" {
-			m.RequestID = historicalRequest(snap, byID, i, archived)
+		if m.Role == "assistant" && m.RequestID == "" {
+			m.RequestID = history.owner(&snap, i, archived)
 		}
 		if m.Role == "assistant" {
 			owner = m.RequestID
@@ -141,7 +175,13 @@ func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bou
 		if m.Role == "tool" && m.RequestID == "" {
 			m.RequestID = owner
 		}
-		snap.Messages[i] = m
+		if m.RequestID != snap.Messages[i].RequestID {
+			if !detached {
+				snap.Messages = append([]agent.Message(nil), snap.Messages...)
+				detached = true
+			}
+			snap.Messages[i].RequestID = m.RequestID
+		}
 		if m.Role == "assistant" && m.RequestID != "" {
 			archived[m.RequestID] = true
 		}
@@ -157,13 +197,10 @@ func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bou
 		messages[i] = workspaceMessage{Message: m, ContentBytes: len(m.Content), ThinkingBytes: len(m.Thinking)}
 		messages[i].Content = textutil.TruncateUTF8(m.Content, 4096)
 		messages[i].Thinking = textutil.TruncateUTF8(m.Thinking, 4096)
-		messages[i].ToolCalls = append([]agent.ToolCall(nil), m.ToolCalls...)
-		messages[i].Preview = messages[i].Content != m.Content || messages[i].Thinking != m.Thinking
-		if len(messages[i].ToolCalls) > toolBudget {
-			messages[i].ToolCalls = messages[i].ToolCalls[:toolBudget]
-			messages[i].Preview = true
-		}
-		toolBudget -= len(messages[i].ToolCalls)
+		count := min(len(m.ToolCalls), toolBudget)
+		messages[i].ToolCalls = append([]agent.ToolCall(nil), m.ToolCalls[:count]...)
+		messages[i].Preview = messages[i].Content != m.Content || messages[i].Thinking != m.Thinking || count < len(m.ToolCalls)
+		toolBudget -= count
 		for j := range messages[i].ToolCalls {
 			arguments := messages[i].ToolCalls[j].Arguments
 			messages[i].ToolCalls[j].Arguments = textutil.TruncateUTF8(arguments, 2048)
@@ -177,19 +214,6 @@ func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bou
 		requests[i].Messages = nil
 		requests[i].MessageRefs = nil
 		requests[i].Tools = nil
-	}
-	if bounded {
-		latest := ""
-		if len(requests) > 0 {
-			latest = requests[len(requests)-1].ID
-		}
-		kept := make([]agent.ModelRequest, 0, len(pageRequests)+1)
-		for _, request := range requests {
-			if pageRequests[request.ID] || request.ID == latest {
-				kept = append(kept, request)
-			}
-		}
-		requests = kept
 	}
 	responses := append([]agent.ResponseRecord(nil), snap.Responses...)
 	settled := map[string]bool{}
@@ -208,25 +232,11 @@ func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bou
 			responses[i].Response.ToolCalls = nil
 		}
 	}
-	if bounded {
-		kept := make([]agent.ResponseRecord, 0, len(pageRequests)+1)
-		for i, response := range responses {
-			if pageRequests[response.RequestID] || i == len(responses)-1 {
-				kept = append(kept, response)
-			}
-		}
-		responses = kept
-	}
 	events := agent.WorkspaceEvents(snap, settled, archived)
 	// Actions retain complete identity/artifact metadata for the exploration and
 	// artifact tabs. Only the current message window carries bounded text. Full
 	// source detail and all verification still read the canonical Store.Load.
-	actions := make([]agent.Action, 0)
-	for _, action := range snap.Actions {
-		if !bounded || pageRequests[action.RequestID] || action.Result == nil || action.Status == "uncertain" {
-			actions = append(actions, action)
-		}
-	}
+	actions := append([]agent.Action(nil), snap.Actions...)
 	for i := range actions {
 		a := &actions[i]
 		a.Arguments = textutil.TruncateUTF8(a.Arguments, 2048)
@@ -257,12 +267,10 @@ func projectWorkspacePage(snap agent.Snapshot, query agent.MessagePageQuery, bou
 	snap.Events = events
 	snap.Actions = actions
 	view := workspaceView{Snapshot: snap, Messages: messages, EventTotal: snap.Run.EventSeq, MessagesPage: page, WorkerActivity: workers, HelpRequests: agent.WorkerHelps(snap.WorkerMessages)}
-	if !bounded {
-		coverage := agent.Coverage(snap)
-		view.Coverage = &coverage
-		result := snap.Result
-		view.Result = &result
-	}
+	coverage := agent.Coverage(snap)
+	view.Coverage = &coverage
+	result := snap.Result
+	view.Result = &result
 	return view, nil
 }
 
@@ -372,18 +380,15 @@ func (s *Server) getWorkspaceAction(w http.ResponseWriter, r *http.Request) {
 		found = a
 	}
 	if found == nil && !eventBound && !recorded && !derived {
-		requests := map[string]agent.ModelRequest{}
+		var history historicalResponses
 		used := map[string]bool{}
-		for _, record := range snap.Requests {
-			requests[record.ID] = record
-		}
 		for i, m := range snap.Messages {
 			if m.Role != "assistant" {
 				continue
 			}
 			owner := m.RequestID
 			if owner == "" {
-				owner = historicalRequest(snap, requests, i, used)
+				owner = history.owner(&snap, i, used)
 			}
 			if owner != "" {
 				used[owner] = true

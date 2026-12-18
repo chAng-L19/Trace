@@ -1,9 +1,15 @@
 package agent
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
+	"slices"
+	"strings"
 	"sync"
 )
 
@@ -11,33 +17,119 @@ import (
 // Telemetry generations share only the stable non-event base. A semantic commit
 // or external file replacement constructs a new base and rechecks provenance.
 type workspaceBase struct {
-	once sync.Once
-	data []byte
-	err  error
+	once     sync.Once
+	data     []byte
+	messages []Message
+	requests []ModelRequest
+	sources  bool
+	err      error
+}
+
+type workspaceRunJSON struct {
+	value  Run
+	fields int
+}
+
+func (r *workspaceRunJSON) UnmarshalJSON(data []byte) error {
+	r.fields++
+	return json.Unmarshal(data, &r.value)
 }
 
 type workspaceProjection struct {
-	events  []Event
-	through int
-	current string
-	owners  map[string]string
+	events        []Event
+	through       int
+	current       string
+	owners        map[string]string
+	active        map[[2]string]bool
+	unknownActive map[string]int
+}
+
+func decodeWorkspaceBase(data []byte) (Snapshot, int, error) {
+	var snap Snapshot
+	var view struct {
+		*Snapshot
+		Run      workspaceRunJSON `json:"run"`
+		Prompt   snapshotJSON     `json:"prompt"`
+		Events   snapshotJSON     `json:"events"`
+		Requests []struct {
+			ModelRequest
+			Messages snapshotJSON `json:"messages"`
+			Tools    snapshotJSON `json:"tools"`
+		} `json:"requests"`
+	}
+	view.Snapshot = &snap
+	if err := json.Unmarshal(data, &view); err != nil {
+		return Snapshot{}, 0, err
+	}
+	snap.Run = view.Run.value
+	legacy := false
+	for _, message := range snap.Messages {
+		legacy = legacy || message.Role == "assistant" && message.RequestID == ""
+	}
+	snap.Requests = make([]ModelRequest, len(view.Requests))
+	for i, request := range view.Requests {
+		snap.Requests[i] = request.ModelRequest
+		if !legacy || len(request.Messages) == 0 {
+			continue
+		}
+		var ids []struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(request.Messages, &ids); err != nil {
+			return Snapshot{}, 0, err
+		}
+		for _, message := range ids {
+			snap.Requests[i].Messages = append(snap.Requests[i].Messages, Message{ID: message.ID})
+		}
+	}
+	return snap, view.Run.fields, nil
+}
+
+func workspaceCopy[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	value := *p
+	return &value
+}
+
+// Projected request messages contain legacy IDs alone, and decodeWorkspaceBase
+// excludes tool definitions. Detach every mutable part of the retained history.
+func (b *workspaceBase) detachHistory(snap *Snapshot) {
+	snap.Messages = slices.Clone(b.messages)
+	for i := range snap.Messages {
+		m := &snap.Messages[i]
+		m.Attachments = slices.Clone(m.Attachments)
+		m.ToolCalls = slices.Clone(m.ToolCalls)
+	}
+	snap.Requests = slices.Clone(b.requests)
+	for i := range snap.Requests {
+		r := &snap.Requests[i]
+		r.Messages = slices.Clone(r.Messages)
+		r.MessageRefs = slices.Clone(r.MessageRefs)
+		r.SystemPrefix = workspaceCopy(r.SystemPrefix)
+		r.Price = workspaceCopy(r.Price)
+		r.ToolMetrics = workspaceCopy(r.ToolMetrics)
+		if m := workspaceCopy(r.ContextManifest); m != nil {
+			m.Parts = slices.Clone(m.Parts)
+			m.Sections = slices.Clone(m.Sections)
+			m.Omissions = slices.Clone(m.Omissions)
+			r.ContextManifest = m
+		}
+	}
 }
 
 func (v *storedView) workspaceSnapshot() (Snapshot, error) {
 	b := v.workspaceBase
+	var snap Snapshot
+	built := false
 	b.once.Do(func() {
-		var snap Snapshot
-		var view struct {
-			*Snapshot
-			Prompt   snapshotJSON `json:"prompt"`
-			Events   snapshotJSON `json:"events"`
-			Requests []struct {
-				ModelRequest
-				Messages snapshotJSON `json:"messages"`
-				Tools    snapshotJSON `json:"tools"`
-			} `json:"requests"`
+		for name, raw := range v.fields {
+			if workspaceSourceField(name, raw) {
+				b.sources = true
+				return
+			}
 		}
-		view.Snapshot = &snap
 		// Field boundaries were validated by encoding/json when this immutable
 		// generation was opened. Omit the event array before parsing the display
 		// base so a history page never scans the 50 MB event ledger again.
@@ -48,62 +140,40 @@ func (v *storedView) workspaceSnapshot() (Snapshot, error) {
 			data = append(data, "null"...)
 			data = append(data, v.snapshot[v.eventSpan.end:]...)
 		}
-		if b.err = json.Unmarshal(data, &view); b.err != nil {
+		var runFields int
+		snap, runFields, b.err = decodeWorkspaceBase(data)
+		if b.err != nil {
 			return
 		}
-		legacy := false
-		for _, message := range snap.Messages {
-			legacy = legacy || message.Role == "assistant" && message.RequestID == ""
+		if runFields != 1 || v.fields["run"] == nil {
+			b.sources = true
+			return
 		}
-		snap.Requests = make([]ModelRequest, len(view.Requests))
-		for i, request := range view.Requests {
-			snap.Requests[i] = request.ModelRequest
-			if !legacy || len(request.Messages) == 0 {
-				continue
-			}
-			var ids []struct {
-				ID string `json:"id"`
-			}
-			if b.err = json.Unmarshal(request.Messages, &ids); b.err != nil {
-				return
-			}
-			for _, message := range ids {
-				snap.Requests[i].Messages = append(snap.Requests[i].Messages, Message{ID: message.ID})
-			}
+		if workspaceNeedsSources(&snap) {
+			b.sources = true
+			return
 		}
+		b.messages, b.requests = snap.Messages, snap.Requests
+		snap.Messages, snap.Requests, snap.Run = nil, nil, Run{}
+		built = true
 		b.data, b.err = json.Marshal(snap)
 	})
 	if b.err != nil {
 		return Snapshot{}, b.err
 	}
-	var snap Snapshot
-	var view struct {
-		*Snapshot
-		Requests []struct {
-			ModelRequest
-			Messages    json.RawMessage `json:"messages"`
-			MessageRefs []string        `json:"message_refs,omitempty"`
-			Tools       json.RawMessage `json:"tools"`
-		} `json:"requests"`
-	}
-	view.Snapshot = &snap
-	if err := json.Unmarshal(b.data, &view); err != nil {
-		return Snapshot{}, err
-	}
-	snap.Requests = make([]ModelRequest, len(view.Requests))
-	for i, request := range view.Requests {
-		snap.Requests[i] = request.ModelRequest
-		if len(request.Messages) > 0 {
-			if err := json.Unmarshal(request.Messages, &snap.Requests[i].Messages); err != nil {
-				return Snapshot{}, err
-			}
+	if !built && !b.sources {
+		if err := json.Unmarshal(b.data, &snap); err != nil {
+			return Snapshot{}, err
 		}
-		snap.Requests[i].MessageRefs = append([]string(nil), request.MessageRefs...)
 	}
 	// The shared base predates telemetry-only updates to Run.
+	if b.sources {
+		return snap, errWorkspaceSources
+	}
 	if err := json.Unmarshal(v.fields["run"], &snap.Run); err != nil {
 		return Snapshot{}, err
 	}
+	b.detachHistory(&snap)
 	return snap, nil
 }
 
@@ -114,101 +184,63 @@ func (v *storedView) workspaceEventProjection(snap Snapshot) ([]Event, error) {
 			v.workspaceErr = v.eventsErr
 			return
 		}
+		window := workspaceEventOwners(&snap)
 		start := 0
-		current := ""
-		owners := map[string]string{}
 		if prior := v.workspaceReady.Load(); prior != nil && prior.through <= len(v.events) {
-			snap.Events = append([]Event(nil), prior.events...)
 			start = prior.through
-			current = prior.current
-			for call, request := range prior.owners {
-				owners[call] = request
+			// The retained tail may have lost a start. Only new frames need attribution.
+			for _, event := range prior.events {
+				window.push(event)
 			}
+			window.current = prior.current
+			maps.Copy(window.active, prior.active)
+			for call, count := range prior.unknownActive {
+				window.unknownActive[call] = count
+			}
+			maps.Copy(window.owners, prior.owners)
 		}
+		var row workspaceEventRecord
 		for _, raw := range v.events[start:] {
-			var event struct {
-				Event
-				Data snapshotJSON `json:"data"`
-			}
-			if v.workspaceErr = json.Unmarshal(raw, &event); v.workspaceErr != nil {
+			row = workspaceEventRecord{}
+			if v.workspaceErr = json.Unmarshal(raw, &row); v.workspaceErr != nil {
 				return
 			}
-			if len(event.Data) > 0 {
-				event.Event.Data = json.RawMessage(event.Data)
-			}
-			var identity struct {
-				Request string `json:"request_id"`
-				Call    string `json:"call_id"`
-			}
-			_ = json.Unmarshal(event.Data, &identity)
-			if event.Type == "model_request" {
-				current = identity.Request
-			}
-			if event.Type == "action_started" {
-				owner := identity.Request
-				if owner == "" {
-					owner = current
-				}
-				owners[identity.Call] = owner
-			}
-			if identity.Request == "" && (identity.Call != "" || event.Type == "model_error") {
-				owner := owners[identity.Call]
-				if event.Type == "model_error" {
-					owner = current
-				}
-				if owner != "" {
-					var data map[string]json.RawMessage
-					if json.Unmarshal(event.Data, &data) == nil && len(data) > 0 {
-						data["request_id"], _ = json.Marshal(owner)
-						event.Event.Data = data
-					}
-				}
-			}
-			snap.Events = append(snap.Events, event.Event)
+			window.add(row.event())
 		}
-		settled, archived := map[string]bool{}, map[string]bool{}
-		for _, response := range snap.Responses {
-			settled[response.RequestID] = response.Error == ""
-		}
-		for _, message := range snap.Messages {
-			if message.Role == "assistant" && message.RequestID != "" {
-				archived[message.RequestID] = true
+		v.workspaceEvents = window.events()
+		// Keep only attribution state that can affect future live output. The
+		// retained projected events already carry their own resolved identity.
+		owners := map[string]string{}
+		active := window.active
+		for key := range active {
+			if owner, ok := window.owners[key[1]]; ok {
+				owners[key[1]] = owner
 			}
 		}
-		v.workspaceEvents = WorkspaceEvents(snap, settled, archived)
-		active := map[string]bool{}
-		for _, action := range snap.Actions {
-			if action.Result == nil {
-				active[action.CallID] = true
-			}
-		}
-		for call := range owners {
-			if !active[call] {
-				delete(owners, call)
-			}
-		}
-		v.workspaceReady.Store(&workspaceProjection{events: v.workspaceEvents, through: len(v.events), current: current, owners: owners})
+		v.workspaceReady.Store(&workspaceProjection{events: v.workspaceEvents, through: len(v.events), current: window.current, owners: owners, active: active, unknownActive: maps.Clone(window.unknownActive)})
 	})
 	if v.workspaceErr != nil {
 		return nil, v.workspaceErr
 	}
-	// Detach the bounded display tail; callers may mutate maps and RawMessage.
-	raw, err := json.Marshal(v.workspaceEvents)
-	if err != nil {
-		return nil, err
-	}
-	var events []struct {
-		Event
-		Data json.RawMessage `json:"data"`
-	}
-	if err = json.Unmarshal(raw, &events); err != nil {
-		return nil, err
-	}
+	return detachWorkspaceEvents(v.workspaceEvents)
+}
+
+func detachWorkspaceEvents(events []Event) ([]Event, error) {
+	// Only Data is mutable. Detach raw frames without encoding the entire
+	// tail and decoding its timestamps and metadata again on each read.
 	result := make([]Event, len(events))
 	for i, event := range events {
-		result[i] = event.Event
-		if len(event.Data) > 0 {
-			result[i].Data = event.Data
+		result[i] = event
+		switch data := event.Data.(type) {
+		case nil:
+		case json.RawMessage:
+			result[i].Data = append(json.RawMessage(nil), data...)
+		default:
+			raw, err := json.Marshal(data)
+			if err != nil {
+				return nil, err
+			}
+			result[i].Data = json.RawMessage(raw)
 		}
 	}
 	return result, nil
@@ -227,37 +259,227 @@ func (s *Store) WorkspaceMessages(id string) (Snapshot, error) {
 	return s.workspace(id, false)
 }
 
-// ActivityWorkspace is display-only committed activity, never acceptance proof.
-// It deliberately does not call Load or persist source revocations. Evidence,
-// result and coverage are omitted by its HTTP projection; their tabs use Load.
+func workspaceNeedsSources(snap *Snapshot) bool {
+	return len(snap.Evidence)+len(snap.EvidenceChains)+len(snap.EvidenceChainRefs)+len(snap.Assets)+len(snap.Workers)+len(snap.Plan.Tasks)+len(snap.Requirements)+len(snap.Checks)+len(snap.Findings) > 0
+}
+
+var errWorkspaceSources = errors.New("workspace requires source verification")
+
+func workspaceSourceArray(name string) bool {
+	switch name {
+	case "evidence", "evidence_chains", "evidence_chain_refs", "assets", "workers", "requirements", "checks", "findings":
+		return true
+	}
+	return false
+}
+
+// A positive hint only selects Load. Missing or unfamiliar fields still go
+// through the typed workspaceNeedsSources check before display.
+func workspaceSourceField(name string, raw []byte) bool {
+	if name == "plan" {
+		var plan struct {
+			Tasks snapshotJSON `json:"tasks"`
+		}
+		if err := json.Unmarshal(raw, &plan); err != nil {
+			return false
+		}
+		raw = plan.Tasks
+	} else if !workspaceSourceArray(name) {
+		return false
+	}
+	// The enclosing decoder already validated the value, including delimiters.
+	return len(raw) > 2 && raw[0] == '[' && len(bytes.TrimSpace(raw[1:len(raw)-1])) > 0
+}
+
+// A cold display read has no SSE reader to reuse a full file and sequence
+// index. Use the generation-matched end offset only to locate the non-event
+// fields. Sparse blocks omit only frames whose display visibility is already known;
+// ownership transitions still replay in source order.
+func (s *Store) indexedWorkspace(id string, includeEvents bool) (Snapshot, bool, error) {
+	if !validRequestMessageRunID(id) {
+		return Snapshot{}, false, os.ErrNotExist
+	}
+	s.viewReadMu.Lock()
+	defer s.viewReadMu.Unlock()
+	s.eventViewMu.Lock()
+	_, cached := s.eventViews.Load(id)
+	held := s.eventReaders[id] > 0
+	s.eventViewMu.Unlock()
+	if cached || held {
+		return Snapshot{}, false, nil
+	}
+	f, err := os.Open(filepath.Join(s.root, id+".json"))
+	if err != nil {
+		return Snapshot{}, false, err
+	}
+	defer f.Close()
+	d := json.NewDecoder(f)
+	first, err := d.Token()
+	if err != nil || first != json.Delim('{') {
+		return Snapshot{}, false, nil
+	}
+	var header Snapshot
+	var index *displayRecordIndex
+	runFieldCount := 0
+	canonicalRun := true
+	sources := false
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return Snapshot{}, false, err
+		}
+		name, ok := key.(string)
+		if !ok {
+			return Snapshot{}, false, errors.New("invalid snapshot field")
+		}
+		if strings.EqualFold(name, "run") {
+			runFieldCount++
+			canonicalRun = canonicalRun && name == "run"
+			if err := d.Decode(&header.Run); err != nil {
+				return Snapshot{}, false, err
+			}
+			if sources {
+				return header, true, errWorkspaceSources
+			}
+			continue
+		}
+		// Store writes plan, assets and workers before Run. A positive prefix
+		// needs neither the display index nor the following request history.
+		if index == nil && (header.Run.ID != "" || name == "events") {
+			generation, err := displayGeneration(f)
+			if err != nil {
+				return Snapshot{}, false, nil
+			}
+			index, err = readJSONDisplayIndex(filepath.Join(s.root, id+".display"), generation)
+			if err != nil || !index.Canonical || !index.EventsValidated || index.EventEnd <= 0 || index.EventEnd >= generation.Size {
+				return Snapshot{}, false, nil
+			}
+			if index.workspaceSourceTail(f) {
+				return header, true, errWorkspaceSources
+			}
+		}
+		if name != "events" {
+			var skipped snapshotJSON
+			if err := d.Decode(&skipped); err != nil {
+				return Snapshot{}, false, err
+			}
+			sources = sources || workspaceSourceField(name, skipped)
+			if sources {
+				return header, true, errWorkspaceSources
+			}
+			continue
+		}
+		// InputOffset is just after the field name, before its colon. ReadAt
+		// leaves the stream positioned for decoding individual event records.
+		start, end := d.InputOffset(), index.EventEnd
+		if start >= end {
+			return Snapshot{}, false, nil
+		}
+		const omitted = ":null"
+		base := make([]byte, start+int64(len(omitted))+index.Generation.Size-end)
+		if _, err := f.ReadAt(base[:start], 0); err != nil {
+			return Snapshot{}, false, err
+		}
+		copy(base[start:], omitted)
+		if _, err := f.ReadAt(base[start+int64(len(omitted)):], end); err != nil {
+			return Snapshot{}, false, err
+		}
+		snap, decodedRunFields, err := decodeWorkspaceBase(base)
+		if err != nil {
+			return Snapshot{}, false, nil // invalid offset: use the original reader
+		}
+		if runFieldCount != 1 || decodedRunFields != 1 || !canonicalRun {
+			return snap, true, errWorkspaceSources
+		}
+		if snap.Run.ID == "" {
+			return Snapshot{}, false, errWorkspaceSources
+		}
+		if err := recordedRun(snap, id); err != nil {
+			return Snapshot{}, false, err
+		}
+		if !includeEvents || workspaceNeedsSources(&snap) {
+			return snap, true, nil
+		}
+		window := workspaceEventOwners(&snap)
+		eventDecoder := d
+		if selected, _ := index.workspaceEventReader(f, start, window); selected != nil {
+			eventDecoder = json.NewDecoder(selected)
+		}
+		var row workspaceEventRecord
+		err = readJSONArray(eventDecoder, func() error {
+			row = workspaceEventRecord{}
+			if err := eventDecoder.Decode(&row); err != nil {
+				return err
+			}
+			window.add(row.event())
+			return nil
+		}, nil)
+		if err != nil {
+			return Snapshot{}, false, err
+		}
+		if eventDecoder == d && d.InputOffset() != end {
+			return Snapshot{}, false, nil
+		}
+
+		snap.Events, err = detachWorkspaceEvents(window.events())
+		return snap, true, err
+	}
+	return Snapshot{}, false, nil
+}
+
 func (s *Store) workspace(id string, includeEvents bool) (Snapshot, error) {
 	if s.sqlite {
 		return s.sqliteWorkspace(id, includeEvents)
 	}
 	defer s.ReleaseEventView(id)
-	v, err := s.viewFields(id, true)
-	if err != nil {
+	snap, indexed, err := s.indexedWorkspace(id, includeEvents)
+	var v *storedView
+	if err == nil && !indexed {
+		v, err = s.viewFields(id, true)
+		if err != nil {
+			return s.loadWorkspace(id)
+		}
+		snap, err = v.workspaceSnapshot()
+	}
+	if err != nil && !errors.Is(err, errWorkspaceSources) {
 		return Snapshot{}, err
 	}
-	snap, err := v.workspaceSnapshot()
+	if errors.Is(err, errWorkspaceSources) {
+		return s.loadWorkspace(id)
+	}
+	if snap.Run.ID == "" {
+		return Snapshot{}, os.ErrNotExist
+	}
+	if identityErr := recordedRun(snap, id); identityErr != nil {
+		return Snapshot{}, identityErr
+	}
+	if workspaceNeedsSources(&snap) {
+		return s.loadWorkspace(id)
+	}
+	snap.artifactRoot = s.root
+	events := snap.Events
+	snap.Events = nil
+	previous := snap.Result
+	refreshFrontier(&snap.Plan)
+	refreshResult(&snap)
+	if !reflect.DeepEqual(previous, snap.Result) {
+		return s.loadWorkspace(id)
+	}
+	snap.Events = events
+	if includeEvents && !indexed {
+		snap.Events, err = v.workspaceEventProjection(snap)
+	}
+	return snap, err
+}
+
+func (s *Store) loadWorkspace(id string) (Snapshot, error) {
+	// Load can open a newer generation after the display reader releases its lock.
+	snap, err := s.Load(id)
 	if err != nil {
 		return Snapshot{}, err
 	}
 	if snap.Run.Deleted {
 		return Snapshot{}, os.ErrNotExist
 	}
-	if len(snap.Evidence)+len(snap.EvidenceChains)+len(snap.EvidenceChainRefs)+len(snap.Assets)+len(snap.Workers)+len(snap.Plan.Tasks)+len(snap.Requirements)+len(snap.Checks)+len(snap.Findings) > 0 {
-		return s.Load(id)
-	}
-	snap.artifactRoot = s.root
-	previous := snap.Result
-	refreshFrontier(&snap.Plan)
-	refreshResult(&snap)
-	if !reflect.DeepEqual(previous, snap.Result) {
-		return s.Load(id)
-	}
-	if includeEvents {
-		snap.Events, err = v.workspaceEventProjection(snap)
-	}
-	return snap, err
+	return snap, nil
 }

@@ -751,12 +751,27 @@ func (a *Agent) dispatchSelectedFrontier(ctx, lifetime context.Context, id strin
 	if err != nil {
 		return FrontierDispatchResult{}, err
 	}
+	return a.dispatchObservedFrontier(ctx, ctx, lifetime, Observation{Run: s.Run, Plan: s.Plan, Workers: s.Workers}, continued)
+}
+
+// An observation proposes candidates only. Claim and registration each recheck
+// selection, ownership and tree capacity under their own Store transaction.
+func (a *Agent) dispatchObservedFrontier(claim, ctx, lifetime context.Context, s Observation, continued bool) (FrontierDispatchResult, error) {
 	result := FrontierDispatchResult{Workers: []AgentWorker{}, State: "no_ready_tasks"}
 	if runningChildCount(s.Workers) > 0 {
 		result.State = "waiting_for_worker"
 	}
 	frontier := append([]string(nil), s.Plan.Frontier...)
+	availableSlots := -1
+	if s.Run.ParentTaskID == "" {
+		capacity, err := workerCapacityState(&Snapshot{Run: s.Run, Plan: s.Plan})
+		if err != nil {
+			return result, err
+		}
+		availableSlots = capacity.Capacity - occupiedWorkerSlots(&Snapshot{Run: s.Run, Plan: s.Plan, Workers: s.Workers})
+	}
 	if continued {
+		claim = context.WithValue(claim, continuedDispatchKey{}, true)
 		ctx = context.WithValue(ctx, continuedDispatchKey{}, true)
 		frontier = filterContinuedFrontier(s.Plan, frontier)
 	}
@@ -791,10 +806,19 @@ func (a *Agent) dispatchSelectedFrontier(ctx, lifetime context.Context, id strin
 	}
 	sort.SliceStable(frontier, func(i, j int) bool { return priorities[frontier[i]] > priorities[frontier[j]] })
 	for i, taskID := range frontier {
-		w, err := a.dispatchTask(ctx, lifetime, id, taskID)
+		if continued && s.Run.ParentTaskID == "" && availableSlots <= 0 {
+			for _, deferred := range frontier[i:] {
+				result.Blockers = append(result.Blockers, DispatchBlocker{deferred, "deferred_capacity", "tree_capacity_change", "saved root occupancy already fills the root capacity"})
+			}
+			break
+		}
+		w, err := a.dispatchTaskWithClaim(claim, ctx, lifetime, s.Run.ID, taskID)
 		if err == nil {
 			result.Workers = append(result.Workers, w)
 			result.State = "dispatched"
+			if availableSlots > 0 {
+				availableSlots--
+			}
 			continue
 		}
 		start := len(result.Blockers)

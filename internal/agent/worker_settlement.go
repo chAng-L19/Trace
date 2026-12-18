@@ -81,6 +81,12 @@ func (a *Agent) recordWorkerSettlementError(id string, w AgentWorker, err error)
 	}
 }
 
+func (a *Agent) workerSettlementError(id string, w AgentWorker) error {
+	a.workers.mu.Lock()
+	defer a.workers.mu.Unlock()
+	return a.workers.settlementErrors[fmt.Sprintf("%s/%s/%d", id, w.ID, w.Visit)]
+}
+
 // Reconcile only idle, current visits. The normal wait path reads scheduling
 // metadata and probes locks; it never rewrites active workers or replays work.
 func (a *Agent) reconcileWorkerSettlements(id string) error {
@@ -92,7 +98,8 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 		return nil
 	}
 	for _, w := range view.Workers {
-		if w.Status != "running" && w.Status != "uncertain" && w.CleanupStatus == "completed" {
+		pending := a.workerSettlementError(id, w)
+		if pending == nil && w.Status != "running" && w.Status != "uncertain" && w.CleanupStatus == "completed" {
 			if w.Status != "paused" && w.Status != "failed" {
 				continue
 			}
@@ -100,7 +107,7 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 			if err != nil {
 				return err
 			}
-			if child.Run.Status != StatusCancelled {
+			if child.Run.Status != StatusCancelled && !(w.Status == "paused" && child.Run.Status == StatusCompleted) {
 				continue
 			}
 		}
@@ -119,13 +126,18 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 		if loadErr != nil {
 			return loadErr
 		}
-		if child.WorkerSettlement.matches(id, w) && (child.WorkerSettlement.CleanupStatus == "completed" || child.WorkerSettlement.DescendantCleanupPending || child.WorkerSettlement.DescendantSettlementPending) {
+		if receipt := child.WorkerSettlement; receipt.matches(id, w) && (receipt.CleanupStatus == "completed" || receipt.DescendantCleanupPending || receipt.DescendantSettlementPending) {
+			// An unchanged visit is not a reason to recover the entire tree.
+			// Descendants can still advance independently of the child's status.
+			if pending == nil && !receipt.DescendantCleanupPending && !receipt.DescendantSettlementPending && child.Run.ParentRunID == id && child.Run.ParentTaskID == w.TaskID {
+				task, err := planTask(&Snapshot{Plan: view.Plan}, w.TaskID)
+				if err == nil && task.WorkerID == w.ID && task.ChildRunID == w.RunID && (taskDisposed(*task) || !workerSettlementChanged(view.Run.Status, w, task, &child)) {
+					continue
+				}
+			}
 			_, err := a.RecoverWorkers(id)
 			return err // At most one recovery pass at each caller checkpoint.
 		}
-		a.workers.mu.Lock()
-		pending := a.workers.settlementErrors[fmt.Sprintf("%s/%s/%d", id, w.ID, w.Visit)]
-		a.workers.mu.Unlock()
 		if pending != nil {
 			return &workerSettlementPendingError{err: pending}
 		}
@@ -141,6 +153,22 @@ func (a *Agent) reconcileWorkerSettlements(id string) error {
 	return nil
 }
 
+// A visit identifies the execution, not the finality of its business outcome.
+// Recheck the same transition under the Store lock before publishing it.
+func workerSettlementChanged(parent Status, w AgentWorker, task *PlanTask, child *Snapshot) bool {
+	if w.SettledVisit == nil || *w.SettledVisit != w.Visit || reportDeliveryPending(child) || reportPause(child.Run) {
+		return true
+	}
+	if (child.Run.Status == StatusCancelled || parent == StatusCancelled) && (w.Status != "cancelled" || task.Status != "cancelled") {
+		return true
+	}
+	if child.WorkerSettlement.CleanupStatus != "completed" || toolCleanupError(*child) != nil {
+		return false
+	}
+	return w.CleanupStatus != "completed" || child.Run.Status == StatusCompleted &&
+		(w.Status == "paused" || w.Status == "uncertain" || task.Status == "paused" || task.Status == "uncertain")
+}
+
 // Caller holds the child execution lock and the Store transaction. Receipt
 // matching is the cleanup proof; an idle lock alone never releases capacity.
 func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
@@ -148,6 +176,12 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if loadErr != nil {
 		return loadErr
 	}
+	return a.applyLoadedWorkerSettlementLocked(s, w, &child)
+}
+
+// The verified child belongs to this parent transaction. Keep any changes
+// from report retirement or a racing pause visible to the caller.
+func (a *Agent) applyLoadedWorkerSettlementLocked(s *Snapshot, w AgentWorker, child *Snapshot) error {
 	receipt := child.WorkerSettlement
 	if !receipt.matches(s.Run.ID, w) || child.Run.ParentRunID != s.Run.ID || child.Run.ParentTaskID != w.TaskID {
 		return fmt.Errorf("worker settlement receipt does not match current visit")
@@ -172,20 +206,18 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if current == nil {
 		return fmt.Errorf("worker settlement visit changed")
 	}
-	if retireAutomaticReportWait(&child) {
-		refreshResult(&child)
-		if err := a.store.saveLocked(child); err != nil {
+	if retireAutomaticReportWait(child) {
+		refreshResult(child)
+		if err := a.store.saveLocked(*child); err != nil {
 			return err
 		}
 	}
-	alreadySettled := current.SettledVisit != nil && *current.SettledVisit == w.Visit
-	completionChanged := child.Run.Status == StatusCompleted && receipt.CleanupStatus == "completed" && toolCleanupError(child) == nil && (current.Status == "paused" || current.Status == "uncertain" || task.Status == "paused" || task.Status == "uncertain")
-	cancellationChanged := (child.Run.Status == StatusCancelled || s.Run.Status == StatusCancelled) && (current.Status != "cancelled" || task.Status != "cancelled")
-	if alreadySettled && !completionChanged && !cancellationChanged && (current.CleanupStatus == "completed" || receipt.CleanupStatus != "completed" || toolCleanupError(child) != nil) {
+	if !workerSettlementChanged(s.Run.Status, *current, task, child) {
 		return nil
 	}
+	alreadySettled := current.SettledVisit != nil && *current.SettledVisit == w.Visit
 	if receipt.DescendantSettlementPending {
-		if err := a.workerDescendantsSettledLocked(child, map[string]bool{}); err != nil {
+		if err := a.workerDescendantsSettledLocked(*child, map[string]bool{}); err != nil {
 			return &workerSettlementPendingError{err: err}
 		}
 	}
@@ -196,22 +228,22 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if receipt.CleanupStatus != "completed" {
 		cleanupErr = fmt.Errorf("worker cleanup %s: %s", receipt.CleanupStatus, receipt.CleanupError)
 	}
-	cleanupErr = errors.Join(cleanupErr, toolCleanupError(child))
+	cleanupErr = errors.Join(cleanupErr, toolCleanupError(*child))
 	// Pause may race the child's final provider return. Read its durable
 	// control state under the same transaction as parent settlement.
 	if err != nil && child.Run.Status == StatusFailed && child.Run.Error != err.Error() {
 		child.Run.Error = err.Error()
-		addEvent(&child, "worker_interrupted", "Worker 中断原因已保存", map[string]string{"worker_id": w.ID, "error": err.Error()})
-		refreshResult(&child)
-		if saveErr := a.store.saveLocked(child); saveErr != nil {
+		addEvent(child, "worker_interrupted", "Worker 中断原因已保存", map[string]string{"worker_id": w.ID, "error": err.Error()})
+		refreshResult(child)
+		if saveErr := a.store.saveLocked(*child); saveErr != nil {
 			return saveErr
 		}
 	}
 	if s.Run.Status == StatusPaused && !reportPause(s.Run) && child.Run.Status != StatusPaused && child.Run.Status != StatusCompleted && child.Run.Status != StatusCancelled {
 		child.Run.Status, child.Run.PauseReason = StatusPaused, "parent_pause"
-		addEvent(&child, "run_paused", "父任务暂停，保留原 Worker 运行等待恢复", parentPauseEventData(*s))
-		refreshResult(&child)
-		if err := a.store.saveLocked(child); err != nil {
+		addEvent(child, "run_paused", "父任务暂停，保留原 Worker 运行等待恢复", parentPauseEventData(*s))
+		refreshResult(child)
+		if err := a.store.saveLocked(*child); err != nil {
 			return err
 		}
 	}
@@ -233,7 +265,7 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	task.EvidenceRunID = w.RunID
 	task.EvidenceIDs = nil
 	if status == "completed" {
-		settleWorkerBusiness(task, &child)
+		settleWorkerBusiness(task, child)
 	}
 	if cleanupErr != nil {
 		task.Status = "uncertain"
@@ -262,7 +294,7 @@ func (a *Agent) applyWorkerSettlementLocked(s *Snapshot, w AgentWorker) error {
 	if alreadySettled {
 		eventType = "worker_cleanup_reconciled"
 	}
-	report := a.storedChildReport(s.Run.ID, w, &child, current.CleanupStatus, s.ChildReports...)
+	report := a.storedChildReport(s.Run.ID, w, child, current.CleanupStatus, s.ChildReports...)
 	addEvent(s, eventType, fmt.Sprintf("子任务结算：运行 %s，业务 %s，清理 %s", report.RunStatus, report.ResultStatus, report.CleanupStatus), map[string]string{
 		"worker_id": w.ID, "run_id": w.RunID, "status": status,
 		"task_id": w.TaskID, "visit": fmt.Sprint(w.Visit), "source_hash": report.SourceHash,

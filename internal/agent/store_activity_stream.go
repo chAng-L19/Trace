@@ -77,8 +77,15 @@ func readActivityFieldsIndexed(source interface {
 		}()
 		r.through = d.InputOffset() + activityProjectionMaxBytes
 		if index != nil && name == "events" {
+			start := d.InputOffset()
+			var row workspaceIndexHeader
 			return readJSONArray(d, func() error {
 				r.through = d.InputOffset() + activityProjectionMaxBytes
+				if blocks := index.index.Workspace; blocks != nil {
+					row = workspaceIndexHeader{}
+					err := d.Decode(&row)
+					return blocks.add(row, d.InputOffset()-start, err)
+				}
 				var header struct {
 					Sequence int `json:"sequence"`
 				}

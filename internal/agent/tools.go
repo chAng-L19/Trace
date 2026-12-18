@@ -708,15 +708,22 @@ func (a *Agent) executeActionWithResourceIdentity(ctx context.Context, id, callI
 		return snap, nil
 	}
 	var stopDispatch func() error
+	var abortPreparation context.CancelFunc
 	var dispatchErr error
 	if len(snap.Plan.ContinuousDispatch) > 0 && (adapter == "exec" || adapter == "local" || adapter == "mcp") {
 		active := snap.Actions[actionIndex]
 		live := continuedToolSource{RequestID: active.RequestID, CallID: active.CallID, StartedAt: active.StartedAt, Owners: append([]executorOwner(nil), ownership...)}
 		dispatchCtx := context.WithValue(ctx, continuedToolKey{}, live)
-		stopDispatch, dispatchErr = a.startContinuedDispatch(dispatchCtx, id)
+		preparationCtx, cancelPreparation := context.WithCancel(dispatchCtx)
+		defer cancelPreparation()
+		abortPreparation = cancelPreparation
+		stopDispatch, dispatchErr = a.startContinuedDispatchWithPreparation(dispatchCtx, preparationCtx, id)
 	}
 	result := execute()
 	if stopDispatch != nil {
+		if result.Interrupted || result.OutcomeUncertain || result.WorkerOutcomeUncertain || result.WorkerCleanupError != "" {
+			abortPreparation()
+		}
 		dispatchErr = errors.Join(dispatchErr, stopDispatch())
 	}
 	captures := []string{result.StdoutPath, result.StderrPath}

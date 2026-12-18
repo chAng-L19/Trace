@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"slices"
+
+	"trace/internal/worker"
 )
 
 // ARTEX community 6997a466 task_control.go keeps terminal lifecycle changes
@@ -79,6 +81,37 @@ func (r *ToolRegistry) unresolvedExecution(action Action) bool {
 	return action.Status == "started" || action.Status == "uncertain" || action.Status == "result_ready"
 }
 
+func terminalExecReceipt(runID string, action *Action, result *ToolResult) bool {
+	if action.Adapter != "exec" || action.Name != "exec" || result == nil ||
+		action.RequestID == "" || action.CallID == "" ||
+		action.ResourceRoot == "" || action.ResourceRootIdentity == "" || action.ResourceOwner == "" ||
+		action.ResourceOwner != worker.ResourceOwner(runID, action.RequestID, action.CallID) ||
+		result.WorkerResourceOwner != action.ResourceOwner || result.WorkerPID <= 0 {
+		return false
+	}
+	switch result.WorkerStatus {
+	case worker.StatusCompleted, worker.StatusFailed, worker.StatusCancelled, worker.StatusTimedOut, worker.StatusUncertain:
+		return true
+	default:
+		return false
+	}
+}
+
+func settledExecResourceOwner(actions []Action, action Action, runID string) bool {
+	if action.Status != "uncertain" || action.FinishedAt.IsZero() || !terminalExecReceipt(runID, &action, action.Result) ||
+		action.ExecutorOwnershipError != "" || action.ResourceCleanupStatus != "completed" ||
+		toolResourceCleanupError(Snapshot{Actions: []Action{action}}) != nil {
+		return false
+	}
+	matches := 0
+	for _, recorded := range actions {
+		if recorded.RequestID == action.RequestID && recorded.CallID == action.CallID {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
 func (a *Agent) taskResourcesLocked(s *Snapshot, candidate PlanTask) error {
 	return a.claimResourcesLocked(context.Background(), s, candidate, false, false)
 }
@@ -94,6 +127,9 @@ func (a *Agent) claimResourcesLocked(ctx context.Context, s *Snapshot, candidate
 	// alongside the exact Action currently owned by this tool invocation.
 	for _, action := range s.Actions {
 		if a.registry.unresolvedExecution(action) {
+			if settledExecResourceOwner(s.Actions, action, s.Run.ID) {
+				continue
+			}
 			if child {
 				live, err := a.liveContinuedTool(ctx, s, action)
 				if err != nil {

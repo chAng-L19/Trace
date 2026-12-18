@@ -71,7 +71,23 @@ export function timelinePanel(s){
   const stamp=e=>e.created_at&&!e.created_at.startsWith('0001')?Date.parse(e.created_at):Infinity;
   const fraction=e=>(e.created_at?.match(/\.(\d+)/)?.[1]||'').padEnd(9,'0');
   rows.sort((a,b)=>stamp(a.event)-stamp(b.event)||fraction(a.event).localeCompare(fraction(b.event))||a.source.id.localeCompare(b.source.id)||a.event.sequence-b.event.sequence);
-  return `<section aria-label="日志来源"><p>当前单 Run 日志：<code>${esc(s.snap.run.id)}</code></p><nav class="buttons" aria-label="切换原始日志">${parent?link(parent,'父 Run'):''}${sources.slice(1).map(r=>confirmed.has(r.id)?link(r.id,r.label):`<span class="note">${esc(r.label)} · ${esc(r.id)} · ${esc(r.error||'父 Run / 任务尚未核实')}</span>`).join(' ')}</nav>${btn('joint-history',joint?.loading?'正在读取…':'读取联合时间线',joint?.loading?'disabled':'')}<p class="note">联合视图按需合并当前 Run 与已知直属 Worker 的近期摘要；不含分叉会话或孙级。每个来源最近 500 帧内最多 25 条，每次最多 32 个来源。单 Run 日志可分页查原始帧。</p>${pages.length?`<details open><summary>联合时间线 · ${pages.length} / ${joint.total} 个来源已尝试 · ${rows.length} 条摘要</summary>${pages.map(({source,page,error})=>`<p class="note">${esc(source.label)} ${esc(source.id)}：${error?'未读取 · '+esc(error):`序号 (${esc(page.after)}, ${esc(page.through)}] · ${page.events.length} 条${page.has_more?' · 非完整历史':''}`}</p>`).join('')}${rows.map(({source,event:e})=>`<article class="subsection"><time>${stamp(e)===Infinity?'时间未记录':esc(when(e.created_at))}</time> · ${esc(source.label)} · <a href="${esc(runLink(source.id,{tab:'events',event:e.sequence}))}">${esc(source.id)} #${esc(e.sequence)} 原始事件</a><p>${esc(eventLabel(e.type))} · ${esc(e.summary)}</p><code>${esc(Object.entries(e.data||{}).map(([k,v])=>k+'='+v).join(' · '))}</code> ${eventActionButton(source.id,e)}</article>`).join('')}</details>`:''}</section>`;
+  const id=esc(s.snap.run.id),children=sources.slice(1);
+  const unconfirmed=children.filter(r=>!confirmed.has(r.id));
+  // Report each local identity diagnostic once, without the full list of IDs.
+  const issues=[...new Set(unconfirmed.filter(r=>r.error).map(r=>r.error.split('：',1)[0]))];
+  const failed=pages.filter(row=>row.error).length;
+  if(failed)issues.push(`${failed} 个来源未读取`);
+  return `<section class="timeline-sources" aria-label="日志来源">
+    <div class="timeline-head"><p>当前单 Run 日志：<code>${id}</code></p>
+      ${btn('joint-history',joint?.loading?'正在读取…':'读取联合时间线',joint?.loading?'disabled':'')}
+    </div>
+    <details class="timeline-source-details" id="timeline-sources-${id}">
+      <summary><span>联合来源 ${sources.length}（含当前）</span>${unconfirmed.length?`<span class="source-warning">未核实 ${unconfirmed.length}</span>`:''}${issues.map(text=>`<span class="source-warning">${esc(text)}</span>`).join('')}</summary>
+      <nav class="buttons" aria-label="切换原始日志">${parent?link(parent,'父 Run'):''}${children.map(r=>confirmed.has(r.id)?link(r.id,r.label):`<span class="note">${esc(r.label)} · ${esc(r.id)} · ${esc(r.error||'父 Run / 任务尚未核实')}</span>`).join(' ')}</nav>
+      <p class="note">联合视图按需合并当前 Run 与已知直属 Worker 的近期摘要；不含分叉会话或孙级。每个来源最近 500 帧内最多 25 条，每次最多 32 个来源。单 Run 日志可分页查原始帧。</p>
+      ${pages.map(({source,page,error})=>`<p class="note">${esc(source.label)} ${esc(source.id)}：${error?'未读取 · '+esc(error):`序号 (${esc(page.after)}, ${esc(page.through)}] · ${page.events.length} 条${page.has_more?' · 非完整历史':''}`}</p>`).join('')}
+    </details>
+    ${pages.length?`<details id="joint-timeline-${id}" open><summary>联合时间线 · ${pages.length} / ${joint.total} 个来源已尝试 · ${rows.length} 条摘要</summary>${rows.map(({source,event:e})=>`<article class="subsection"><time>${stamp(e)===Infinity?'时间未记录':esc(when(e.created_at))}</time> · ${esc(source.label)} · <a href="${esc(runLink(source.id,{tab:'events',event:e.sequence}))}">${esc(source.id)} #${esc(e.sequence)} 原始事件</a><p>${esc(eventLabel(e.type))} · ${esc(e.summary)}</p><code>${esc(Object.entries(e.data||{}).map(([k,v])=>k+'='+v).join(' · '))}</code> ${eventActionButton(source.id,e)}</article>`).join('')}</details>`:''}</section>`;
 }
 
 export function recordedActionDetail(run,sequence,action,visit){

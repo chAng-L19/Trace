@@ -39,7 +39,8 @@ func TestStandaloneLocalToolsCLI(t *testing.T) {
 		t.Fatalf("build: %v %s", err, out)
 	}
 	env := standaloneEnv(os.Environ())
-	env = append(env, "TRACE_DATA_DIR="+filepath.Join(deploy, "state"))
+	state := filepath.Join(deploy, "state")
+	env = append(env, "TRACE_DATA_DIR="+state)
 	call := func(extra []string, wantErr bool, args ...string) []byte {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -84,20 +85,21 @@ func TestStandaloneLocalToolsCLI(t *testing.T) {
 	if err := json.Unmarshal(call(toolEnv, false, "tools"), &tools); err != nil {
 		t.Fatalf("tools: %+v %v", tools, err)
 	}
-	found := false
+	var definition agent.ToolDefinition
 	for _, tool := range tools {
 		if tool.Definition.Function.Name == toolID && tool.Adapter == "local" && tool.LocalName == "cli_local" {
-			found = true
+			definition = tool.Definition
 		}
 	}
-	if !found {
+	if definition.Function.Name == "" {
 		t.Fatal("custom local tool missing from directory")
 	}
 	var created agent.Run
 	if err := json.Unmarshal(call(nil, false, "create", "local tools smoke"), &created); err != nil {
 		t.Fatal(err)
 	}
-	call(providerEnv, false, "run", created.ID)
+	checkStandaloneUnavailable(t, call(providerEnv, false, "run", created.ID), "cli-call")
+	created = standalonePendingCall(t, state, provider.URL, call(nil, false, "create", "explicit local"), definition)
 	before := call(nil, false, "show", created.ID)
 	for _, args := range [][]string{{"tool", created.ID, "cli-call", "--registered"}, {"tool", created.ID, "cli-call", "--registered", ""}, {"tool", created.ID, "cli-call", "--registered", toolID, "extra"}, {"tool", created.ID, "cli-call", "--registered", "unknown"}} {
 		call(toolEnv, true, args...)

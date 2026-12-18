@@ -1,17 +1,28 @@
 import {esc} from './ui.js';
 
 // Row identities survive page changes; values remain in the existing tab-only draft store.
-const additions=new Map();
-export function addModelRow(group){const index=additions.get(group)??(group==='providers'?0:1);additions.set(group,index+1);return index}
+const additions=new Map();let providerDraftSequence=0;
+export function addModelRow(group){
+ if(group==='providers'){
+  const key='draft-'+(++providerDraftSequence);
+  additions.set(group,[...(additions.get(group)||[]),key]);return key;
+ }
+ const index=additions.get(group)??1;additions.set(group,index+1);return index;
+}
 export function resetModelRows(){additions.clear()}
 const option=(value,label,current)=>`<option value="${esc(value)}" ${value===current?'selected':''}>${esc(label)}</option>`;
-const input=(id,label,value='',type='text')=>`<label>${esc(label)}<input id="${id}" type="${type}" value="${esc(value)}" data-config-base="${esc(value)}" autocomplete="off"></label>`;
+const input=(id,label,value='',type='text')=>`<label>${esc(label)}<input id="${id}" type="${type}" value="${esc(value)}" data-config-base="${esc(value)}" autocomplete="off" ${['url','password'].includes(type)?'spellcheck="false" autocapitalize="none"':''}></label>`;
 const select=(id,label,value,options)=>`<label>${esc(label)}<select id="${id}" data-config-base="${esc(value)}">${options}</select></label>`;
 const flag=(id,label,value)=>select(id,label,String(!!value),option('false','否',String(!!value))+option('true','是',String(!!value)));
 const remove=id=>flag(id+'-remove','删除此行',false);
 const plus=group=>`<button type="button" class="small" data-action="model-row-add" data-group="${esc(group)}">＋ 添加一行</button>`;
-const rows=(items,group)=>[...items,...Array.from({length:additions.get(group)??(group==='providers'?0:1)},()=>null)];
-export const providerRows=c=>rows(Object.entries(c.providers||{}),'providers');
+const rows=(items,group)=>[...items,...Array.from({length:additions.get(group)??1},()=>null)];
+// Saved names are identities, never list positions. Hex code points keep DOM IDs selector-safe.
+export const providerKey=name=>name==='default'?'default':'saved-'+[...name].map(char=>char.codePointAt(0).toString(16)).join('-');
+export const providerRows=c=>[
+ ...Object.entries(c.providers||{}).map(([name,p])=>[name,p,providerKey(name)]),
+ ...(additions.get('providers')||[]).map(key=>['',{},key]),
+];
 const efforts=value=>(value||[]).join(', ');
 const split=value=>[...new Set(value.split(/[,，\s]+/).filter(Boolean))];
 const entries=c=>({default:c.provider||{},...c.providers});
@@ -28,8 +39,28 @@ function capabilities(provider,index){
 export function providerCapabilitySettings(c){
  return `<details id="default-capability-forms" class="model-settings provider-capability-settings"><summary>模型能力 <span>配置声明</span></summary>${flag('provider-image-declaration','原生图像输入',c.provider?.image_input)}${input('model-default-efforts','支持的思考强度（逗号分隔）',efforts(c.provider?.reasoning_efforts))}${capabilities(c.provider||{},'default')}</details>`;
 }
+export function providerConnectionFields(p,prefix='provider',name=''){
+ const named=prefix!=='provider',stored=p.api_key==='[stored secret]';
+ return `<div class="provider-connection-fields">
+   ${named?input(prefix+'-name','配置名称',name):''}
+   ${input(prefix+'-model','模型名称',p.model)}
+   ${input(prefix+'-url','API 地址 · OpenAI 兼容',p.url,'url')}
+   ${input(prefix+'-key','API Key'+(stored?' · 已保存':''),p.api_key,'password')}
+ </div>
+ <p class="note provider-secret-note">${stored?'保留 [stored secret] 沿用原密钥；留空密钥会清除已有值。':'无需鉴权时，API Key 可留空。'}密钥保存在 Trace 服务所在机器。${named?'':'API 地址留空使用本地 Mock。'}</p>`;
+}
 export function namedProviderEditors(c,selected){
- return providerRows(c).map((row,i)=>{const [name,p]=row||['',{}],id='model-provider-'+i;return `<section class="provider-editor-fields model-settings" data-model-provider="${i}" data-profile-panel="${i}" ${selected===String(i)?'':'hidden'}><div class="provider-editor-heading"><div><p class="eyebrow">${name?'已保存配置':'新建配置'}</p><h2>${esc(name||'添加模型连接')}</h2></div><span class="provider-editor-state">${name===(c.active_provider||'default')?'当前默认':'未启用'}</span></div><div class="provider-connection-fields">${input(id+'-name','配置名称',name)}${input(id+'-url','API 地址',p.url||'','url')}${input(id+'-model','模型名称',p.model||'')}${input(id+'-key','API Key',p.api_key||'','password')}</div><p class="note provider-secret-note">保留 [stored secret] 沿用已保存密钥；留空密钥会清除已有值。密钥只保存在 Trace 服务所在机器。</p><details id="provider-options-${i}" class="provider-capability-settings"><summary>模型能力与配置管理</summary>${flag(id+'-image','原生图像输入',p.image_input)}${input(id+'-efforts','支持的思考强度（逗号分隔）',efforts(p.reasoning_efforts))}${capabilities(p,i)}${remove(id)}<p class="note">删除在保存时生效；正在使用的配置须先切换默认。更名后需重新填写密钥。</p></details></section>`}).join('');
+ return providerRows(c).map(([name,p,i])=>{
+   const id='model-provider-'+i;
+   return `<section id="provider-panel-${i}" class="provider-editor-fields model-settings" data-model-provider="${i}" data-profile-panel="${i}" ${selected===String(i)?'':'hidden'}>
+     <div class="provider-editor-heading"><div><p class="eyebrow">${name?'编辑连接':'新建连接'}</p><h2>${esc(name||'添加模型 API')}</h2></div><span class="provider-editor-state">${!name?'未保存':name===c.active_provider?'当前默认':'已保存'}</span></div>
+     ${providerConnectionFields(p,id,name)}
+     <details id="provider-options-${i}" class="provider-capability-settings"><summary>模型能力${name?'与配置管理':''}</summary>
+       ${flag(id+'-image','原生图像输入',p.image_input)}${input(id+'-efforts','支持的思考强度（逗号分隔）',efforts(p.reasoning_efforts))}${capabilities(p,i)}
+       ${name?remove(id)+'<p class="note">删除在保存时生效。更名需重新填写密钥或留空清除。默认选择跟随更名，角色和已有运行的绑定不变，可能影响恢复。</p>':''}
+     </details>
+   </section>`;
+ }).join('');
 }
 export function modelSettings(c){
  const names=Object.keys(entries(c));
@@ -63,7 +94,10 @@ export function readModelSettings(config,get=id=>document.getElementById(id),que
   if(!name||name==='default'||name!==original&&Object.hasOwn(c.providers,name))throw new Error('命名 Provider 需要唯一名称，且不得使用 default');
   set(p,'url',id+'-url',v=>v.trim());set(p,'model',id+'-model',v=>v.trim());set(p,'api_key',id+'-key');set(p,'image_input',id+'-image',v=>v==='true');set(p,'reasoning_efforts',id+'-efforts',split);
   if(name!==original&&p.api_key==='[stored secret]')throw new Error('Provider 更名后请重新填写 API Key，或留空清除；草稿已保留。');
-  if(!p.url||!p.model)throw new Error('命名 Provider 需要 API 地址与默认模型');delete c.providers[original];c.providers[name]=p;
+  if(!p.url||!p.model)throw new Error('命名 Provider 需要 API 地址与默认模型');
+  delete c.providers[original];c.providers[name]=p;
+  // Only the default pointer follows a rename. Explicit role and Run bindings keep their identity.
+  if(original&&original!==name&&original===config.active_provider)c.active_provider=name;
  }
  for(const role of ['orchestrator','worker','recon']){
   const id='model-role-'+role;if(!['mode','provider','model','effort'].some(key=>changed(id+'-'+key)))continue;

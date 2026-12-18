@@ -48,11 +48,16 @@ func BenchmarkWorkspaceSnapshot(b *testing.B) {
 			if err = store.AppendEvents(snap.Run.ID, events); err != nil {
 				b.Fatal(err)
 			}
-			for _, view := range []string{"workspace", "full"} {
+			for _, view := range []string{"workspace", "full", "activity", "history"} {
 				b.Run(view, func(b *testing.B) {
 					path := "/api/runs/" + snap.Run.ID
-					if view == "workspace" {
+					switch view {
+					case "workspace":
 						path += "?view=workspace"
+					case "activity":
+						path += "?view=workspace&tab=activity&activity=true&workers=false"
+					case "history":
+						path += "/messages?around=answer"
 					}
 					req := httptest.NewRequest("GET", path, nil)
 					w := httptest.NewRecorder()
@@ -61,8 +66,11 @@ func BenchmarkWorkspaceSnapshot(b *testing.B) {
 					if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &result) != nil || result.Run.EventSeq < count || len(result.Messages) != 1 {
 						b.Fatalf("invalid workspace response: %d", w.Code)
 					}
-					if view == "workspace" && (len(result.Events) > 200 || len(result.Requests[0].Messages) != 0) {
+					if view != "full" && (len(result.Events) > 200 || len(result.Requests) != 1 || len(result.Requests[0].Messages) != 0 || result.Messages[0].RequestID != "request") {
 						b.Fatal("workspace retained archived payload")
+					}
+					if view == "full" && (len(result.Events) < count || len(result.Requests) != 1 || len(result.Requests[0].Messages) != 1) {
+						b.Fatal("full-detail control lost original records")
 					}
 					b.ReportAllocs()
 					b.ResetTimer()
@@ -77,5 +85,37 @@ func BenchmarkWorkspaceSnapshot(b *testing.B) {
 				})
 			}
 		})
+	}
+}
+
+// Identical replies need the actual request history boundary, not a guess
+// based on text or the latest request. The modern control needs no such index.
+func BenchmarkWorkspaceHistoricalOwnership(b *testing.B) {
+	for _, count := range []int{100, 250} {
+		for _, legacy := range []bool{true, false} {
+			b.Run(fmt.Sprintf("turns_%d/legacy_%t", count, legacy), func(b *testing.B) {
+				var snap agent.Snapshot
+				for i := 0; i < count; i++ {
+					id := fmt.Sprint("r", i)
+					prior := agent.Message{ID: fmt.Sprint("q", i), Role: "user"}
+					reply := agent.Message{ID: fmt.Sprint("a", i), Role: "assistant", Content: "same"}
+					if !legacy {
+						reply.RequestID = id
+					}
+					snap.Messages = append(snap.Messages, prior, reply)
+					snap.Requests = append(snap.Requests, agent.ModelRequest{ID: id, Messages: []agent.Message{prior}})
+					snap.Responses = append(snap.Responses, agent.ResponseRecord{RequestID: id, Response: agent.ModelResponse{Content: "same"}})
+				}
+				last := snap.Requests[count-1].ID
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					view := workspaceSnapshot(snap).(workspaceView)
+					if len(view.Messages) != 40 || view.Messages[39].RequestID != last {
+						b.Fatal("lost historical owner")
+					}
+				}
+			})
+		}
 	}
 }

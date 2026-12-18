@@ -108,7 +108,7 @@ func TestStandaloneBinaryCLI(t *testing.T) {
 		}
 		name := "external"
 		args := "{}"
-		if goal == "automatic exec" {
+		if goal == "automatic exec" || goal == "manual exec" {
 			name = "exec"
 			args = string(arguments)
 		}
@@ -116,18 +116,16 @@ func TestStandaloneBinaryCLI(t *testing.T) {
 	}))
 	defer server.Close()
 	provider := append(append([]string(nil), brokenPrompt...), "TRACE_PROVIDER_URL="+server.URL, "TRACE_MODEL=fixture")
-	json.Unmarshal(call(nil, false, "create", "manual tool"), &created)
-	json.Unmarshal(call(provider, false, "run", created.ID), &snap)
+	if err := json.Unmarshal(call(nil, false, "create", "unregistered tool"), &created); err != nil {
+		t.Fatal(err)
+	}
+	checkStandaloneUnavailable(t, call(provider, false, "run", created.ID), "call-1")
+	created = standalonePendingCall(t, state, server.URL, call(nil, false, "create", "manual tool"))
+	if err := json.Unmarshal(call(provider, false, "show", created.ID), &snap); err != nil {
+		t.Fatal(err)
+	}
 	if snap.Run.Status != agent.StatusWaitingTool {
 		t.Fatal("manual tool not pending")
-	}
-	beforeInvalidExec := call(provider, false, "show", created.ID)
-	for _, command := range [][]string{nil, {""}, {"   "}} {
-		args := append([]string{"tool", created.ID, "call-1", "--exec"}, command...)
-		call(provider, true, args...)
-		if after := call(provider, false, "show", created.ID); !bytes.Equal(beforeInvalidExec, after) {
-			t.Fatalf("malformed exec changed pending run: %q", args)
-		}
 	}
 	call(provider, false, "pause", created.ID)
 	json.Unmarshal(call(provider, false, "resume", created.ID), &snap)
@@ -148,14 +146,25 @@ func TestStandaloneBinaryCLI(t *testing.T) {
 	if !manualSaved {
 		t.Fatal("manual result text changed")
 	}
-	json.Unmarshal(call(nil, false, "create", "manual exec"), &created)
-	call(provider, false, "run", created.ID)
-	execArgs := []string{"tool", created.ID, "call-1", "--exec", "/bin/sh", "-c", "true"}
+	execTool, ok := agent.NewToolRegistry().Lookup("exec")
+	if !ok {
+		t.Fatal("exec registration missing")
+	}
+	created = standalonePendingCall(t, state, server.URL, call(nil, false, "create", "manual exec"), execTool.Definition)
+	beforeInvalidExec := call(provider, false, "show", created.ID)
+	for _, command := range [][]string{nil, {""}, {"   "}} {
+		args := append([]string{"tool", created.ID, "call-1", "--exec"}, command...)
+		call(provider, true, args...)
+		if after := call(provider, false, "show", created.ID); !bytes.Equal(beforeInvalidExec, after) {
+			t.Fatalf("malformed exec changed pending run: %q", args)
+		}
+	}
+	execArgs := []string{"tool", created.ID, "call-1", "--exec", "/bin/sh", "-c", "printf MANUAL_EXEC"}
 	if runtime.GOOS == "windows" {
-		execArgs = []string{"tool", created.ID, "call-1", "--exec", "cmd.exe", "/d", "/c", "exit /b 0"}
+		execArgs = []string{"tool", created.ID, "call-1", "--exec", "cmd.exe", "/d", "/c", "echo MANUAL_EXEC"}
 	}
 	json.Unmarshal(call(provider, false, execArgs...), &snap)
-	if len(snap.Actions) != 1 || snap.Actions[0].Result == nil || snap.Actions[0].Result.ExitCode != 0 || snap.Actions[0].Result.WorkerPID == 0 {
+	if len(snap.Actions) != 1 || snap.Actions[0].Result == nil || snap.Actions[0].Result.ExitCode != 0 || snap.Actions[0].Result.WorkerPID == 0 || strings.TrimSpace(snap.Actions[0].Result.Stdout) != "MANUAL_EXEC" {
 		t.Fatalf("manual exec missing successful process result: status=%s actions=%+v", snap.Run.Status, snap.Actions)
 	}
 	json.Unmarshal(call(nil, false, "create", "automatic exec"), &created)

@@ -6,6 +6,8 @@ const rendered=attachmentRecords([input]);
 for(const text of ['&lt;sample&gt;.png','用户输入','原生图像','parent','m1',input.hash,'?preview=1'])assert.ok(rendered.includes(text),text);
 assert.ok(!rendered.includes('<sample>'));
 assert.match(attachmentPicker(true),/type="file"[^>]+disabled/);
+assert.match(attachmentPicker(),/<label class="attachment-picker"><input type="file" id="input-files" multiple data-ephemeral="true"/);
+assert.match(attachmentPicker(),/<span>添加附件<\/span>/,'native file control has a visible Chinese label');
 assert.match(taskInputPicker([input,input]),/data-task-input="input-id"/);
 assert.equal(taskInputPicker([input,input]).match(/data-task-input=/g).length,1);
 

@@ -1,5 +1,5 @@
-import {boundedCache} from './static/interactions.js';
-const createContext=values=>vm.createContext(Object.assign(values,{boundedCache,delivery:values.delivery||{close(){}},scopedNotice(){return (...args)=>values.notice?.(...args)}}));
+import {boundedCache,bindMCPToggleTargets} from './static/interactions.js';
+const createContext=values=>vm.createContext(Object.assign(values,{boundedCache,bindMCPToggleTargets,delivery:values.delivery||{close(){}},scopedNotice(){return (...args)=>values.notice?.(...args)}}));
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import vm from 'node:vm';
@@ -74,6 +74,68 @@ assert.match(renderPage({...task,taskTab:'artifacts'}),/id="artifact-records"/);
   current.snap.actions.pop();record.run_id='other-run';
   for(const renderer of [evidenceCard,evidenceDetail])assert.doesNotMatch(renderer(record,current.snap),/data-action="action-detail"/,'matching request/call IDs cannot cross runs');
   assert.doesNotMatch(renderPage(current),/data-action="action-detail"/);
+}
+
+// A visible report status and a source check may disagree. Neither is a
+// substitute for the other; the exact source event carries its own run ID.
+{
+  const live=entry('live task'),retained=entry('hidden task',true);
+  Object.assign(live.evidence,{source_event_sequence:81,request_id:'req-needle',content_hash:'digest-needle'});
+  live.action.request_id='req-needle';
+  retained.evidence.source_event_sequence=81;
+  live.report_links.push({kind:'check',id:'check-42',title:'补充核对',summary:'不同判断',status:'conflict'});
+  const catalog={catalogMode:'records',catalog:[live,retained],selected:'unrelated'};
+  for(const query of ['#81','req-needle','digest-needle','check-42','补充核对']){
+    const rows=catalogVisible({...catalog,catalogQuery:query});
+    assert.deepEqual(rows,query==='#81'?[live,retained]:[live],query);
+  }
+  const html=evidenceManager(catalog);
+  assert.match(html,/href="#history\/live%20task\?tab=events&amp;event=81"/);
+  assert.doesNotMatch(html,/href="#history\/(?:hidden%20task|unrelated)/);
+  assert.match(html,/来源完整[\s\S]*结论条目 · 未验证[\s\S]*验收 · 冲突/);
+  assert.match(html,/报告明确引用 · 2 处/);
+  assert.match(html,/data-action="catalog-action" data-run="live task" data-id="same-evidence"/);
+  assert.match(catalogDetail(live),/来源事件<\/dt><dd>#81<\/dd>/);
+  assert.ok(catalogDetail(live).indexOf('req-needle')<catalogDetail(live).indexOf('报告中的引用用途'));
+  assert.match(evidenceManager({...catalog,catalogError:'<read failed>'}),/role="alert">&lt;read failed&gt; · 下方为上次读取的记录/);
+  assert.doesNotMatch(evidenceManager({catalogMode:'records',catalogError:'error'}),/尚无证据|正在读取原始操作记录/);
+}
+{
+  const catalog=[entry('verified'),entry('unknown'),entry('conflict'),entry('absent'),entry('missing')];
+  for(const record of catalog)record.evidence.verification=record.run_id==='absent'?'':record.run_id;
+  const records={catalogMode:'records',catalog};
+  for(const [filter,text,expected] of [['unknown','来源未知',1],['conflict','来源冲突',2],['__unset__','来源状态未记录',3],['missing','来源缺失',4]]){
+    const state={...records,catalogStatus:filter};
+    assert.deepEqual(catalogVisible(state),[catalog[expected]]);
+    const html=evidenceManager(state);
+    assert.ok(html.includes(`value="${filter}" selected>${text}</option>`));
+    assert.ok(html.slice(html.indexOf('class="catalog-audit"')).includes(text));
+    assert.doesNotMatch(html,/class="status verified"/);
+  }
+  const emptyFilter=evidenceManager({...records,catalog:[catalog[0]],catalogStatus:'__unset__'});
+  assert.match(emptyFilter,/value="__unset__" selected>来源状态未记录/);
+  assert.match(emptyFilter,/没有匹配证据/);
+  catalog[0].report_links[0].status='unknown';
+  assert.match(evidenceManager(records),/结论条目 · 未知 · 待核对/);
+}
+{
+  const scoped=structuredClone(task);
+  scoped.taskTab='evidence';scoped.catalog=[b];scoped.catalogQuery='ignored global filter';
+  const evidence=scoped.snap.evidence[0];evidence.source_event_sequence=42;
+  scoped.evidenceQuery='#42';
+  const html=renderPage(scoped);
+  assert.match(html,/data-mode="chains" aria-pressed="false"/);
+  assert.match(html,/data-mode="records" aria-pressed="true"/);
+  assert.match(html,/href="#history\/run-a\?tab=events&amp;event=42"/);
+  assert.doesNotMatch(html,/catalog-delete|catalog-run|catalog-all|Goal run-b|ignored global filter/);
+  assert.match(html,/href="#evidence\/records"/);
+  scoped.snap.result={};
+  assert.match(renderPage(scoped),/另有 1 条未被报告引用/);
+  assert.match(renderPage({...scoped,evidenceRelation:'all'}),/阅读完整证据/);
+  evidence.run_id='other';
+  assert.doesNotMatch(renderPage({...scoped,evidenceRelation:'all'}),/tab=events&amp;event=42/);
+  scoped.snap.projection='activity';
+  assert.doesNotMatch(renderPage(scoped),/尚无证据|没有匹配证据|阅读完整证据/);
 }
 
 const source=fs.readFileSync(new URL('./static/app.js',import.meta.url),'utf8');
@@ -158,9 +220,9 @@ for(const [mode,checked] of [['permanent',false],['permanent',true],['hide',true
   const context={state,Set,catalogVisible,evidenceKey,render(){},document:{addEventListener:(type,fn)=>{change=fn}}};
   createContext(context);
   vm.runInContext(section("document.addEventListener('change'","document.addEventListener('input'"),context);
-  change({target:{id:'catalog-all',checked:true,dataset:{}}});
+  change({target:{id:'catalog-all',checked:true,dataset:{},closest:()=>null,matches:()=>false}});
   assert.deepEqual(new Set(state.catalogSelected),new Set([evidenceKey(a),evidenceKey(b)]));
-  change({target:{id:'catalog-all',checked:false,dataset:{}}});
+  change({target:{id:'catalog-all',checked:false,dataset:{},closest:()=>null,matches:()=>false}});
   assert.deepEqual(Array.from(state.catalogSelected),[evidenceKey(b)]);
 }
 

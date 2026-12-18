@@ -2,8 +2,8 @@ package web
 
 import (
 	"context"
+
 	"trace/internal/agent"
-	"trace/internal/textutil"
 )
 
 // Only activity is a read-only projection. Verification/report/graph routes
@@ -13,7 +13,6 @@ func (s *Server) activityWorkspace(projection agent.ActivityProjection, includeW
 }
 
 func (s *Server) activityWorkspaceContext(ctx context.Context, projection agent.ActivityProjection, includeWorkers bool) (any, error) {
-	snap := projection.Snapshot
 	// The parent activity already carries Worker lifecycle and help summaries.
 	// Reading child histories is only needed for the expanded detail panel.
 	var activity []agent.WorkerActivity
@@ -23,25 +22,8 @@ func (s *Server) activityWorkspaceContext(ctx context.Context, projection agent.
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	projected, err := projectWorkspacePage(snap, agent.MessagePageQuery{Limit: projection.MessagesPage.Limit}, true, activity)
-	if err != nil {
-		return nil, err
-	}
-	view := projected.(workspaceView)
-	for i := range view.Messages {
-		if original, ok := projection.MessagePreviews[view.Messages[i].ID]; ok {
-			view.Messages[i].Preview = view.Messages[i].Preview || original.Preview
-			view.Messages[i].ContentBytes = original.ContentBytes
-			view.Messages[i].ThinkingBytes = original.ThinkingBytes
-		}
-	}
-	// projectWorkspacePage detached the request slice. Context accounting is
-	// read through the existing full-request detail route, not the activity UI.
-	for i := range view.Requests {
-		view.Requests[i].ContextManifest = nil
-	}
+	view := boundedWorkspace(projection, activity)
 	view.Totals = projection.Totals
-	view.MessagesPage = projection.MessagesPage
 	view.Projection = "activity"
 	view.HelpRequests = projection.HelpRequests
 	view.Evidence = nil
@@ -55,14 +37,46 @@ func (s *Server) activityWorkspaceContext(ctx context.Context, projection agent.
 	view.WorkerContext = nil
 	view.WorkerCheckpoint = nil
 	view.WorkerSettlement = nil
-	if len(view.WorkerMessages) > 40 {
-		view.WorkerMessages = view.WorkerMessages[len(view.WorkerMessages)-40:]
-	}
-	for i := range view.WorkerMessages {
-		view.WorkerMessages[i].Content = textutil.TruncateUTF8(view.WorkerMessages[i].Content, 2048)
-	}
-	if len(view.HelpRequests) > 20 {
-		view.HelpRequests = view.HelpRequests[len(view.HelpRequests)-20:]
-	}
 	return view, nil
+}
+
+// The Store already resolved ownership, selected the page and trimmed all
+// bodies before detaching this projection. Filter related records once, without
+// rebuilding the page or copying tool payloads that are only read by JSON.
+func boundedWorkspace(p agent.ActivityProjection, workers []agent.WorkerActivity) workspaceView {
+	snap := p.Snapshot
+	view := workspaceView{Snapshot: snap, MessagesPage: p.MessagesPage, EventTotal: snap.Run.EventSeq, WorkerActivity: workers}
+	view.Prompt = ""
+	view.Snapshot.Messages = nil
+	view.Messages = make([]workspaceMessage, len(snap.Messages))
+	pageRequests := make(map[string]bool, len(snap.Messages))
+	for i, m := range snap.Messages {
+		meta := p.MessagePreviews[m.ID]
+		view.Messages[i] = workspaceMessage{Message: m, Preview: meta.Preview, ContentBytes: meta.ContentBytes, ThinkingBytes: meta.ThinkingBytes}
+		if m.RequestID != "" {
+			pageRequests[m.RequestID] = true
+		}
+	}
+	view.Requests = make([]agent.ModelRequest, 0, min(len(snap.Requests), len(pageRequests)+1))
+	for _, r := range snap.Requests {
+		if pageRequests[r.ID] || r.ID == snap.Requests[len(snap.Requests)-1].ID {
+			r.Messages, r.MessageRefs, r.Tools, r.ContextManifest = nil, nil, nil, nil
+			view.Requests = append(view.Requests, r)
+		}
+	}
+	view.Responses = make([]agent.ResponseRecord, 0, min(len(snap.Responses), len(pageRequests)+1))
+	for i, r := range snap.Responses {
+		if pageRequests[r.RequestID] || i == len(snap.Responses)-1 {
+			view.Responses = append(view.Responses, r)
+		}
+	}
+	view.Actions = make([]agent.Action, 0, len(snap.Actions))
+	for _, a := range snap.Actions {
+		if pageRequests[a.RequestID] || a.Result == nil || a.Status == "uncertain" {
+			view.Actions = append(view.Actions, a)
+		}
+	}
+	// Display pages carry a committed watermark, not the event ledger.
+	view.Events = []agent.Event{}
+	return view
 }

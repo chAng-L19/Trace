@@ -128,6 +128,10 @@ func (a *Agent) SetTreeBudget(id string, budget TreeBudget) (Snapshot, error) {
 // resolveTreeRootLocked does not acquire another lock. Ordinary conversation
 // branches are independent, even though they retain a ParentRunID.
 func (a *Agent) resolveTreeRootLocked(current *Snapshot) (*Snapshot, int, error) {
+	return resolveTreeRoot(current, a.store.loadRawLocked)
+}
+
+func resolveTreeRoot(current *Snapshot, load func(string) (Snapshot, error)) (*Snapshot, int, error) {
 	root, depth := current, 0
 	seen := map[string]bool{current.Run.ID: true}
 	for root.Run.ParentTaskID != "" && root.Run.ParentRunID != "" {
@@ -136,7 +140,7 @@ func (a *Agent) resolveTreeRootLocked(current *Snapshot) (*Snapshot, int, error)
 			return nil, 0, fmt.Errorf("worker budget ancestry contains a cycle")
 		}
 		seen[id] = true
-		parent, err := a.store.loadRawLocked(id)
+		parent, err := load(id)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -156,6 +160,10 @@ func (a *Agent) resolveTreeRootLocked(current *Snapshot) (*Snapshot, int, error)
 }
 
 func (a *Agent) workerTreeLocked(root, current *Snapshot) ([]*Snapshot, error) {
+	return workerTree(root, current, a.store.loadRawLocked)
+}
+
+func workerTree(root, current *Snapshot, load func(string) (Snapshot, error)) ([]*Snapshot, error) {
 	queue := []*Snapshot{root}
 	result := []*Snapshot{}
 	seen := map[string]bool{}
@@ -181,7 +189,7 @@ func (a *Agent) workerTreeLocked(root, current *Snapshot) ([]*Snapshot, error) {
 				child = *current
 			} else {
 				var err error
-				child, err = a.store.loadRawLocked(w.RunID)
+				child, err = load(w.RunID)
 				if err != nil {
 					return nil, err
 				}
@@ -193,6 +201,34 @@ func (a *Agent) workerTreeLocked(root, current *Snapshot) ([]*Snapshot, error) {
 		}
 	}
 	return result, nil
+}
+
+// Only budget admission can discard histories. Capacity and resource ownership
+// use the complete nodes. Read the canonical snapshot (including CAS checks)
+// before detaching the fields consumed by collectTreeUsage and the tree walk.
+func (s *Store) loadBudgetNodeLocked(id string) (Snapshot, error) {
+	snap, err := s.loadRawLocked(id)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	node := Snapshot{Run: snap.Run, Workers: snap.Workers, Plan: PlanState{Tasks: snap.Plan.Tasks}}
+	for _, event := range snap.Events {
+		if event.Type == "task_claimed" {
+			node.Events = append(node.Events, event)
+		}
+	}
+	node.Requests = snap.Requests
+	for i := range node.Requests {
+		r := &node.Requests[i]
+		*r = ModelRequest{ID: r.ID, ProviderModel: r.ProviderModel, ProviderID: r.ProviderID, Price: r.Price,
+			ContextTokens: r.ContextTokens, MaxOutputTokens: r.MaxOutputTokens}
+	}
+	node.Responses = snap.Responses
+	for i := range node.Responses {
+		r := &node.Responses[i]
+		*r = ResponseRecord{RequestID: r.RequestID, Response: ModelResponse{Usage: r.Response.Usage}}
+	}
+	return node, nil
 }
 
 type treeUsage struct {
@@ -333,7 +369,7 @@ func (a *Agent) admitTreeRequestLocked(s *Snapshot, request ModelRequest) error 
 	return a.admitTreeLocked(s, "model", &request)
 }
 func (a *Agent) admitTreeLocked(s *Snapshot, kind string, request *ModelRequest) error {
-	root, depth, err := a.resolveTreeRootLocked(s)
+	root, depth, err := resolveTreeRoot(s, a.store.loadBudgetNodeLocked)
 	if err != nil {
 		return err
 	}
@@ -348,7 +384,7 @@ func (a *Agent) admitTreeLocked(s *Snapshot, kind string, request *ModelRequest)
 	if (kind == "worker" || kind == "resume") && b.MaxDepth > 0 && depth+1 > b.MaxDepth {
 		return blocked("maximum worker depth reached")
 	}
-	nodes, err := a.workerTreeLocked(root, s)
+	nodes, err := workerTree(root, s, a.store.loadBudgetNodeLocked)
 	if err != nil {
 		return err
 	}

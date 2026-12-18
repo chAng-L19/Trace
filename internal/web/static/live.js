@@ -12,7 +12,9 @@ export function projectEvent(snap,event){
   // Muteki c60c8fee useConversation.ts:3017-3030 keeps the folded stream state
   // separate from its published event window. Keep Trace's one snapshot cache.
   if(snap.messages_page&&snap.events.length>700){
-    const p=streamPreview(snap);snap.events.splice(0,snap.events.length-600);p.index=snap.events.length;
+    const p=streamPreview(snap);
+    for(const dropped of snap.events.splice(0,snap.events.length-600))p.frameOwners.delete(dropped.sequence);
+    p.index=snap.events.length;
   }
   return true;
 }
@@ -63,33 +65,39 @@ function appendToolPreview(output,data){
 export function streamPreview(snap,continuation){
   const events=snap.events||emptyRecords,requests=snap.requests||emptyRecords,actions=snap.actions||emptyRecords;
   const continuous=preview?.snap===snap&&preview.events===events&&preview.index<=events.length&&preview.last===events[preview.index-1];
+  let priorFrames;
   if(continuation||!preview||preview.snap!==snap||preview.events!==events||preview.requests!==requests||preview.requestCount!==requests.length||preview.actions!==actions||preview.actionCount!==actions.length||preview.index>events.length||preview.last!==events[preview.index-1]){
     const latest=requests.findLast(request=>!request.purpose||request.purpose==='conversation'),targets=new Map(),unique=new Map(),activeIDs=new Set(),settled=new Set();
     for(const action of actions)if(action.result&&action.request_id===latest?.id)settled.add(action.call_id);
     for(const action of actions)if(!action.result){targets.set(actionKey(action.request_id,action.call_id),{stdout:'',stderr:'',progress:undefined});activeIDs.add(action.call_id)}
     for(const action of actions)if(activeIDs.has(action.call_id))unique.set(action.call_id,unique.has(action.call_id)?null:action.request_id||'');
-    const candidate=continuation||(continuous?preview:null),previous=candidate?.latest?.id===latest?.id?candidate:null;
-    preview={snap,events,requests,requestCount:requests.length,actions,actionCount:actions.length,index:0,last:undefined,latest,current:'',owners:new Map(),unique,targets,activeIDs,settled,text:'',thinking:'',error:'',calls:new Map(),through:Math.max(previous?.through||0,previous?.last?.sequence||0),inheritedTargets:new Set()};
+    const previous=continuation||(continuous?preview:null),sameRequest=previous?.latest?.id===latest?.id;
+    preview={snap,events,requests,requestCount:requests.length,actions,actionCount:actions.length,index:0,last:undefined,latest,current:sameRequest?previous?.current||'':'',owners:new Map(),frameOwners:new Map(),unique,targets,activeIDs,settled,text:'',thinking:'',error:'',calls:new Map(),through:Math.max(previous?.through||0,previous?.last?.sequence||0),sameRequest,inheritedTargets:new Set()};
     // Paging replaces action metadata, not the already folded active stream.
     // Replaying a trimmed tail here would lose text/arguments and old owners.
-    if(previous){
-      for(const key of ['current','text','thinking','error','calls'])preview[key]=previous[key];
+    if(previous&&sameRequest){
+      for(const key of ['text','thinking','error','calls'])preview[key]=previous[key];
       for(const call of previous.calls.values())if(!settled.has(call.call_id)){const key=actionKey(call.request_id,call.call_id);if(!targets.has(key))targets.set(key,{stdout:'',stderr:'',progress:undefined});activeIDs.add(call.call_id)}
+    }
+    if(previous){
+      priorFrames=previous.frameOwners;
       for(const key of targets.keys())if(previous.targets.has(key)){targets.set(key,previous.targets.get(key));preview.inheritedTargets.add(key)}
-      for(const [call,owner] of previous.owners)if(activeIDs.has(call))preview.owners.set(call,owner);
-      if(!continuation&&[...targets.keys()].every(key=>preview.inheritedTargets.has(key))){preview.index=previous.index;preview.last=previous.last}
+      for(const [call,{known,unknown}] of previous.owners)if(activeIDs.has(call)||known.size||unknown)preview.owners.set(call,{known:new Set(known),unknown});
+      if(!continuation&&sameRequest&&[...targets.keys()].every(key=>preview.inheritedTargets.has(key))){
+        preview.index=previous.index;preview.last=previous.last;preview.frameOwners=priorFrames;
+      }
     }
   }
   const p=preview,replayOwners=new Map();let replayCurrent='';
   for(;p.index<events.length;p.index++){
     const event=events[p.index],data=event.data||{};
+    // A trimmed tail cannot resolve ownership that was ambiguous in the full history.
+    if(data.request_ownership==='ambiguous')continue;
     const inherited=event.sequence<=p.through;
     if(event.type==='model_request'){if(inherited)replayCurrent=data.request_id||'';else p.current=data.request_id||''}
-    // Ownership is needed only for calls whose output can still change.
-    if(event.type==='action_started'&&p.activeIDs.has(data.call_id)){if(inherited)replayOwners.set(data.call_id,data.request_id||replayCurrent);else p.owners.set(data.call_id,data.request_id||p.current)}
-    const owner=data.request_id||(inherited?replayOwners.get(data.call_id)||replayCurrent:p.owners.get(data.call_id)||p.current)||p.unique.get(data.call_id)||'';
-    if(!inherited&&event.type==='model_error'&&(data.request_id||p.current)===p.latest?.id)p.error=data.error||event.summary||'模型请求失败';
-    if(!inherited&&event.type==='model_stream'&&p.latest&&data.request_id===p.latest.id){
+    const current=inherited?replayCurrent:p.current;
+    if((!inherited||!p.sameRequest)&&event.type==='model_error'&&(data.request_id||current)===p.latest?.id)p.error=data.error||event.summary||'模型请求失败';
+    if((!inherited||!p.sameRequest)&&event.type==='model_stream'&&p.latest&&data.request_id===p.latest.id){
       const delta=data.delta||{};
       if(delta.kind==='text')p.text=(p.text+(delta.text||'')).slice(-65536);
       if(delta.kind==='thinking')p.thinking=(p.thinking+(delta.text||'')).slice(-65536);
@@ -101,12 +109,44 @@ export function streamPreview(snap,continuation){
         if(!p.settled.has(call.call_id)&&!p.targets.has(key)){p.targets.set(key,{stdout:'',stderr:'',progress:undefined});p.activeIDs.add(call.call_id)}
       }
     }
+    // Raw SSE has no ownership annotation. Replay starts and results in order,
+    // even when an action's final result is already present in the snapshot.
+    const call=data.call_id;
+    const owners=inherited?replayOwners:p.owners;
+    let candidates=owners.get(call);
+    if(!inherited&&!candidates&&replayOwners.has(call)){
+      candidates=replayOwners.get(call);owners.set(call,candidates);
+    }
+    if(event.type==='action_started'){
+      if(!candidates){candidates={known:new Set(),unknown:0};owners.set(call,candidates)}
+      const request=data.request_id||current;
+      if(request)candidates.known.add(request);else candidates.unknown++;
+    }
+    if(event.type==='tool_result'&&candidates){
+      if(data.request_id)candidates.known.delete(data.request_id);
+      else if(!candidates.known.size&&candidates.unknown)candidates.unknown--;
+      else if(!candidates.unknown&&candidates.known.size===1)candidates.known.clear();
+    }
+    if(!p.activeIDs.has(call)&&candidates&&!candidates.known.size&&!candidates.unknown)owners.delete(call);
     if(['tool_output','tool_progress','mcp_progress'].includes(event.type)){
-      for(const key of new Set([actionKey(owner,data.call_id),actionKey('',data.call_id)])){
-        const output=p.targets.get(key);if(!output||event.sequence<=p.through&&p.inheritedTargets.has(key))continue;
-        if(event.type==='tool_output')appendToolPreview(output,data);
-        else output.progress=data;
+      let owner=data.request_id;
+      if(!owner){
+        // A shorter replay may lack a start. Keep only the decision for each
+        // retained raw frame, never its payload or a second copy of the event.
+        if(inherited&&priorFrames?.has(event.sequence)){
+          owner=priorFrames.get(event.sequence);
+          if(owner==='')owner=p.unique.get(call)||'';
+        }
+        else if(!candidates)owner=current||p.unique.get(call);
+        else if(candidates.known.size+candidates.unknown===1)owner=candidates.known.values().next().value||p.unique.get(call)||'';
+        else owner=null;
+        if(event.sequence!=null)p.frameOwners.set(event.sequence,owner);
       }
+      if(!p.activeIDs.has(call)||owner==null||(!owner&&p.unique.get(call)!==''))continue;
+      const key=actionKey(owner,call),output=p.targets.get(key);
+      if(!output||inherited&&p.inheritedTargets.has(key))continue;
+      if(event.type==='tool_output')appendToolPreview(output,data);
+      else output.progress=data;
     }
   }
   for(const [call,owner] of replayOwners)if(!p.owners.has(call))p.owners.set(call,owner);

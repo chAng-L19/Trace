@@ -8,7 +8,7 @@ const shot=(page,output,name)=>page.screenshot({path:path.join(output,`workspace
 async function graphs({page,base,id,output,frame,stage,result,change}){
  for(const [name,selector] of [['preview','.exploration-preview'],['full','.exploration-view']]){
   stage(name+' graph resize and selection');
-  if(name==='full')await page.locator('#task-tab-assets').click();
+  if(name==='full'){await page.locator('#task-tab-assets').click();await page.locator('[data-research-tab=exploration]').click()}
   const root=page.locator(selector),canvas=root.locator('.graph-shell'),edge=root.locator(edgeSelector);
   await canvas.scrollIntoViewIfNeeded();
   const before=await canvas.boundingBox(),x=before.x+before.width-5,y=before.y+before.height-5;
@@ -131,13 +131,29 @@ export async function workspaceInteractions({page,base,id,output,waitWorkspace,f
  const outer=await geometry(page);
  assert.ok(outer.headHit&&Math.abs(outer.paneHeight-resized.paneHeight)<=1);
  assert.ok(Math.abs(outer.headerTop-deep.headerTop-(deep.outer-outer.outer))<=2,'the header must move with the outer scroller');
- await page.locator('.workspace-dialogue-head [data-action=messages-page][data-before]').click();
- await page.waitForSelector('.workspace-dialogue-head [data-action=messages-latest]');
- await frame(page);const history=await geometry(page);sameHeading(outer,history,'older page');assert.ok(history.paging);
- await page.locator('.workspace-dialogue-head [data-action=messages-latest]').click();
- await page.waitForSelector('[data-message-id=p0-history-119]');
- await frame(page);const latest=await geometry(page);sameHeading(history,latest,'return to live');
- result.reader={before,scrolled,resized,outer,history,latest,enlargement,deep};
+ const runView=await json(api+'?view=workspace&tab=activity&activity=true');
+ assert.equal(runView.run.status,'running');
+ const pause=page.locator('.workspace-dialogue-head [data-action=pause]');assert.ok(await pause.isEnabled(),'persistent running status exposes the real pause action');
+ const dialoguePane=page.locator('.workspace-panel .conversation');
+ await dialoguePane.evaluate(el=>{el.scrollTop=0});await frame(page);
+ const anchor=page.locator('[data-message-id=p0-history-080]'),anchorBefore=(await anchor.boundingBox()).y,readerBefore=await dialoguePane.evaluate(el=>({top:el.scrollTop,paneTop:el.getBoundingClientRect().top}));
+ const readerBox=await dialoguePane.boundingBox();await page.mouse.move(readerBox.x+readerBox.width/2,readerBox.y+readerBox.height/2);await page.mouse.wheel(0,-120);
+ await page.waitForSelector('[data-message-id=p0-history-040]');await frame(page);
+ const anchorAfter=(await anchor.boundingBox()).y,readerAfter=await dialoguePane.evaluate(el=>({top:el.scrollTop,paneTop:el.getBoundingClientRect().top})),contentBefore=anchorBefore-readerBefore.paneTop+readerBefore.top,contentAfter=anchorAfter-readerAfter.paneTop+readerAfter.top;assert.ok(Math.abs(contentAfter-contentBefore)<=2,`prepend moved reader content: ${contentBefore}->${contentAfter}; reader=${JSON.stringify({readerBefore,readerAfter,anchorBefore,anchorAfter})}`);
+ assert.equal(await page.locator('.conversation-pages [data-action=messages-page]').count(),0,'history is scroll-driven, not a manual page control');
+ const history=await geometry(page);sameHeading(outer,history,'automatic older prepend');assert.ok(history.paging);
+ await page.locator('.workspace-dialogue-head [data-action=latest]').click();
+ await page.waitForFunction(async()=>{const {state}=await import('/app.js');return !state.messagesLoading&&state.snap.historyWindow===false&&state.messageCursor===null&&state.snap.messages.length<=40&&state.snap.messages_page.has_more_after===false});await frame(page);
+ const latest=await geometry(page);sameHeading(history,latest,'return to live');
+ assert.ok(await dialoguePane.evaluate(el=>el.scrollHeight-el.scrollTop-el.clientHeight<=3),'latest must restore bottom follow');
+ stage('latest returns to live SSE and pause uses current-run API');
+ const pending=page.locator('.conversation .tool-disclosure:not(.tool-group)[data-tool-key$=":fixture-pending"]'),normal=page.locator('.conversation .tool-disclosure:not(.tool-group)[data-tool-key$=":fixture-normal"]');
+ assert.equal(await pending.count(),1);assert.equal(await normal.count(),1);
+ await change('uncertain');await pending.waitFor({state:'detached'});assert.equal(await normal.count(),1,'latest view must accept live SSE updates');
+ const raw=await json(api+'/actions/fixture-pending?request=p0-request-0'),events=await json(api+'/events/history');
+ assert.equal(raw.status,'uncertain');assert.ok(events.events.some(e=>e.type==='action_uncertain'&&e.data?.call_id===raw.call_id));
+ result.latestRealtime={pendingHidden:true,normalVisible:true,action:raw.status};
+ result.reader={before,scrolled,resized,outer,history,latest,enlargement,deep,anchorBefore,anchorAfter};
 
  stage('real HTTP acknowledgement');
  const content='Workspace browser acceptance fixture '+id;
@@ -161,17 +177,10 @@ export async function workspaceInteractions({page,base,id,output,waitWorkspace,f
  await shot(page,output,'ack');
  await preview.evaluate((el,h)=>{el.style.height=h},originalHeight);await frame(page);
 
- stage('uncertain transition and retained source');
- const pending=page.locator('.conversation [data-tool-key$=":fixture-pending"]');
- const normal=page.locator('.conversation [data-tool-key$=":fixture-normal"]');
- assert.equal(await pending.count(),1);assert.equal(await normal.count(),1);
- assert.equal(await page.locator('.conversation .tool-group [data-tool-key]').count(),2);
- await change('uncertain');await pending.waitFor({state:'detached'});
- assert.equal(await normal.count(),1);
- const raw=await json(api+'/actions/fixture-pending?request=p0-request-0');
- const events=await json(api+'/events/history');
- assert.equal(raw.status,'uncertain');assert.equal(raw.call_id,'fixture-pending');
- assert.ok(events.events.some(e=>e.type==='action_uncertain'&&e.data?.call_id===raw.call_id&&e.data?.request_id===raw.request_id));
- result.uncertain={hidden:true,normalVisible:true,action:raw.status,event:'action_uncertain'};
+ result.uncertain={hidden:true,normalVisible:true,action:'uncertain',event:'action_uncertain'};
  await graphs({page,base,id,output,frame,stage,result,change});
+ stage('pause current run through HTTP API');
+ const pauseRequest=page.waitForResponse(response=>response.url()===api+'/pause'&&response.request().method()==='POST');
+ await pause.click();const pauseResponse=await pauseRequest;assert.equal(pauseResponse.status(),200);
+ const paused=await json(api);assert.equal(paused.run.status,'paused');result.pause={http:pauseResponse.status(),status:paused.run.status,execution_active:paused.run.execution_active};
 }

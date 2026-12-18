@@ -61,6 +61,13 @@ func (s *Store) stageJSONDisplayIndex(index *displayRecordIndex) (path string, e
 	if err != nil {
 		return "", err
 	}
+	if len(raw) > activityProjectionMaxBytes && index.Workspace != nil {
+		index.Workspace = nil
+		raw, err = json.Marshal(index)
+		if err != nil {
+			return "", err
+		}
+	}
 	if len(raw) > activityProjectionMaxBytes {
 		return "", errActivityTooLarge
 	}
@@ -215,7 +222,13 @@ func (s *Store) prepareJSONDisplayIndex(id string, staged *stagedSnapshot, view 
 	}
 	index := s.appendedJSONDisplayIndex(id, view, generation.Size)
 	if index == nil {
-		index, err = buildDisplayRecordIndex(f, nil, nil)
+		// Only a full, typed Snapshot write guarantees Event field types and
+		// compact delimiters. Imported prefixes still need Workspace's decoder.
+		var workspace *workspaceEventIndex
+		if view == nil || view.info == nil {
+			workspace = &workspaceEventIndex{}
+		}
+		index, err = buildDisplayRecordIndexWithWorkspace(f, nil, nil, workspace)
 		if err != nil {
 			return
 		}
@@ -249,6 +262,9 @@ func (s *Store) appendedJSONDisplayIndex(id string, view *storedView, size int64
 	}
 	if !index.Canonical || index.RunEnd == 0 || index.EventEnd == 0 {
 		return nil
+	}
+	if index.Workspace != nil && !index.Workspace.extend(view.events) {
+		index.Workspace = nil
 	}
 	runDelta := int64(len(view.fields["run"]) - len(index.Fields["run"]))
 	eventDelta := size - generation.Size - runDelta

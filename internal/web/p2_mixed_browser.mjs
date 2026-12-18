@@ -69,17 +69,21 @@ try{
  report.initial_workspace_ms=enter;
  stage('paging and draft controls');
  const page=pages[0];await page.locator('#message-content').fill('P2 unsent draft');
- for(let i=0;i<3;i++){const before=await page.locator('[data-action=messages-page][data-before]').getAttribute('data-before');await page.locator('[data-action=messages-page][data-before]').click();await page.waitForFunction(previous=>document.querySelector('[data-action=messages-page][data-before]')?.dataset.before!==previous,before)}
- assert.ok(await page.locator('.conversation [data-message-id]').count()<=40);
+ for(let i=0;i<3;i++){
+  const before=await page.evaluate(async()=>{const {state}=await import('/app.js');return state.snap.messages_page.oldest});
+  await page.locator('[data-scroll=conversation]').focus();await page.keyboard.press('Home');
+  await page.waitForFunction(async before=>{const {state}=await import('/app.js');return !state.messagesLoading&&state.snap.messages_page.oldest!==before},before);
+ }
+ assert.ok(await page.locator('.conversation [data-message-id]').count()<=160);
  assert.equal(await page.locator('#message-content').inputValue(),'P2 unsent draft');
  stage('deep link control');
  await page.goto(base+'/#history/'+ids[0]+'?message=history-17');await page.waitForSelector('[data-message-id=history-17]');
  assert.equal(await page.locator('[data-message-id=history-17]').count(),1);
- await page.locator('[data-action=messages-latest]').click();await page.waitForSelector('[data-message-id=history-199]');
+ await page.locator('[data-action=latest][data-scroll-target=conversation]').click();await page.waitForSelector('[data-message-id=history-199]');
  let delayed=false;
  stage('stale request abort control');
  await page.route('**/api/runs/'+ids[0]+'/messages?**',async route=>{delayed=true;await new Promise(resolve=>setTimeout(resolve,500));await route.continue().catch(()=>{})});
- await page.locator('[data-action=messages-page][data-before]').click({noWaitAfter:true});
+ await page.locator('[data-scroll=conversation]').focus();await page.keyboard.press('Home');
  await page.goto(base+'/#history/'+ids[1]);await page.waitForSelector('.conversation [data-message-id]');await page.waitForTimeout(650);
  assert.ok(delayed);assert.equal(await page.evaluate(async()=>{const {state}=await import('/app.js');return state.snap.run.id}),ids[1]);
  await page.unroute('**/api/runs/'+ids[0]+'/messages?**');

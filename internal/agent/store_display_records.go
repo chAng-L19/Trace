@@ -37,6 +37,7 @@ type displayRecordIndex struct {
 	Canonical        bool
 	EventsValidated  bool
 	RunEnd, EventEnd int64
+	Workspace        *workspaceEventIndex `json:",omitempty"`
 }
 
 type displayIndexBuilder struct {
@@ -143,7 +144,14 @@ func buildDisplayRecordIndex(source interface {
 	io.Reader
 	io.ReaderAt
 }, write func(string, int, []byte) error, clear func(string) error) (*displayRecordIndex, error) {
-	index := &displayRecordIndex{Version: displayIndexVersion, Spans: map[string][]displayRecordSpan{}, Canonical: true, EventsValidated: true}
+	return buildDisplayRecordIndexWithWorkspace(source, write, clear, nil)
+}
+
+func buildDisplayRecordIndexWithWorkspace(source interface {
+	io.Reader
+	io.ReaderAt
+}, write func(string, int, []byte) error, clear func(string) error, workspace *workspaceEventIndex) (*displayRecordIndex, error) {
+	index := &displayRecordIndex{Version: displayIndexVersion, Spans: map[string][]displayRecordSpan{}, Canonical: true, EventsValidated: true, Workspace: workspace}
 	b := &displayIndexBuilder{index: index, write: write, clear: clear, capacityBudget: activityProjectionMaxBytes, seen: map[string]bool{}}
 	v, _, err := readActivityFieldsIndexed(source, "index", b)
 	if err != nil {

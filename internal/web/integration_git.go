@@ -162,8 +162,31 @@ type integrationStatus struct {
 	UpdateAvailable bool        `json:"update_available"`
 }
 
+// Git otherwise walks into a parent repository when this checkout loses .git.
+func verifyCheckoutRoot(ctx context.Context, path string) error {
+	root, err := git(ctx, path, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return err
+	}
+	checkout, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("read integration checkout: %w", err)
+	}
+	worktree, err := os.Stat(root)
+	if err != nil {
+		return fmt.Errorf("read Git worktree root: %w", err)
+	}
+	if !os.SameFile(checkout, worktree) {
+		return fmt.Errorf("integration checkout %s belongs to a different Git worktree root: %s", path, root)
+	}
+	return nil
+}
+
 func checkIntegration(ctx context.Context, entry Integration) (integrationStatus, error) {
 	result := integrationStatus{Integration: entry, Status: "up_to_date"}
+	if err := verifyCheckoutRoot(ctx, entry.LocalPath); err != nil {
+		return result, err
+	}
 	current, err := git(ctx, entry.LocalPath, "rev-parse", "HEAD")
 	if err != nil {
 		return result, err

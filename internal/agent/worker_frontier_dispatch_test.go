@@ -66,6 +66,17 @@ func TestContinuedDispatchDuringExec(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer unlock()
+			// Real dispatch reserves the child lock before the parent tool starts
+			// and retains it through cleanup and parent settlement publication.
+			unlockChild, err := store.AcquireRunLock(workers[0].RunID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if unlockChild != nil {
+					unlockChild()
+				}
+			}()
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
 			loop := &piTurns{a: a, id: id}
@@ -84,7 +95,23 @@ func TestContinuedDispatchDuringExec(t *testing.T) {
 				}
 			}()
 			waitForFile(t, entered)
-			if err := settlementOperation(t, a, store, id, workers[0], func(s *Snapshot) { s.Run.Status = StatusCompleted }); err != nil {
+			// Exercise a checkpoint at a fixed interleaving, not just whichever
+			// polling iteration happens to run under -race.
+			if err := a.reconcileWorkerSettlements(id); err != nil {
+				t.Fatal(err)
+			}
+			if release, err := store.AcquireRunLock(workers[0].RunID); !errors.Is(err, ErrRunLockBusy) {
+				if release != nil {
+					release()
+				}
+				t.Fatalf("checkpoint displaced the foreground child owner: %v", err)
+			}
+			_, err = a.runChildOperation(ctx, id, workers[0], func(_ *Agent, _ context.Context, runID string) (Snapshot, error) {
+				return store.Update(runID, func(s *Snapshot) error { s.Run.Status = StatusCompleted; return nil })
+			})
+			unlockChild()
+			unlockChild = nil
+			if err != nil {
 				t.Fatal(err)
 			}
 			v := awaitContinuedTask(t, store, id, "next")
