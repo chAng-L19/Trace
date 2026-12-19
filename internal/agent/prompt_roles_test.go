@@ -132,17 +132,45 @@ func TestRolePromptsDispatchPersistAndResume(t *testing.T) {
 			logFirstSchema := func(role string, request ModelRequest) {
 				t.Helper()
 				system := request.Messages[0].Content
-				for _, rule := range []string{"Weigh optional hints per task", "existing environment variables or configuration", "never embed or echo the values"} {
+				for _, rule := range []string{
+					"Weigh optional hints per task", "existing environment variables or configuration", "never embed or echo the values",
+					"Never invent inputs, scope or capabilities", "status notices grant no authority",
+					"Honor operator and ancestor pauses", "estimates and per-call timeouts are not deadlines",
+					"Never auto-replay failed or uncertain calls", "Never reopen paused work for report repair",
+					"Respect current exec time, I/O and process limits", "Keep the source Run and recorded hashes", "Cite chain IDs and explain applicability",
+				} {
 					if strings.Count(system, rule) != 1 {
 						t.Errorf("%s request should carry %q exactly once", role, rule)
 					}
 				}
 				for _, rule := range []string{
+					"Handle simple work directly", "Missing context is not resolution", "never full histories",
+					"Route misaddressed input and unresolved help to the parent or intended recipient",
 					"advisory in task goals and worker_message", "blanket hint bans or per-object deadlines",
 					"reassess pending work by expected benefit", "may work independently while children run",
 				} {
 					if strings.Contains(system, rule) != (role == "root") {
 						t.Errorf("%s request has incorrect coordinator guidance for %q", role, rule)
+					}
+				}
+				// Check the assembled request, not just the template selected by the loader.
+				for _, duty := range []struct{ owner, rule string }{
+					{"root", prompts.Coordinator}, {"worker", prompts.Worker}, {"recon", prompts.Recon},
+					{"worker", "Own execution and live state within the assigned goal"},
+					{"worker", "Record significant findings with original evidence IDs as they arise"},
+					{"worker", "competing outcomes, including failures and unknowns"},
+					{"recon", "no implementation or acceptance authority"},
+					{"recon", "No subdelegation unless the assigned collection requires it"},
+					{"recon", "Missing inventory is unknown"},
+					{"recon", "Save important results before normal retirement"},
+					{"recon", "message the parent with original source references and remaining work"},
+				} {
+					want := 0
+					if role == duty.owner {
+						want = 1
+					}
+					if got := strings.Count(system, duty.rule); got != want {
+						t.Errorf("%s request has %d copies of %s guidance %.80q, want %d", role, got, duty.owner, duty.rule, want)
 					}
 				}
 				m := request.ToolMetrics
