@@ -411,7 +411,13 @@ async function submit(form){const notice=scopedNotice();
   const id=state.selected;
   if(form.id.startsWith('chain-')){await chainEvents.submit(form);return}
   if(form.id==='run-delete-form'){
-    const nav=navigation,request=detailRevision,target=form.dataset.run,mode=form.querySelector('#run-delete-mode').value,result=await api('/runs/'+encodeURIComponent(target),'DELETE',mode==='permanent'&&form.querySelector('#run-delete-files').checked?{mode,delete_files:true}:{mode});for(const rid of result.run_ids||[target])forgetDeletedRun(rid);if(nav===navigation&&request===detailRevision)$('#detail-dialog').close();await refresh();notice(result.cleanup_warning||(result.permanent?'会话及 '+((result.run_ids||[]).length-1)+' 个 Worker 子运行已永久删除':'会话已隐藏，历史和证据保留；可在“已隐藏会话”中永久删除'),!!result.cleanup_warning,nav===navigation&&request===detailRevision);return;
+    const nav=navigation,request=detailRevision,target=form.dataset.run,mode=form.querySelector('#run-delete-mode').value,deleteFiles=mode==='permanent'&&form.querySelector('#run-delete-files').checked;
+    const result=await api('/runs/'+encodeURIComponent(target),'DELETE',deleteFiles?{mode,delete_files:true}:{mode});
+    for(const rid of result.run_ids||[target])forgetDeletedRun(rid);
+    if(nav===navigation&&request===detailRevision)$('#detail-dialog').close();
+    await refresh();
+    const workdirs=deleteFiles?`已清理 ${result.workdirs_deleted} 个独占工作目录（含任务专用临时目录）`:'未勾选删除文件，独占工作目录（含任务专用临时目录）已保留';
+    notice(result.cleanup_warning||(result.permanent?`会话及 ${(result.run_ids||[]).length-1} 个 Worker 子运行已永久删除；${workdirs}；目录外文件及系统 /tmp 不在自动删除范围`:'会话已隐藏，历史和证据保留；可在“已隐藏会话”中永久删除'),!!result.cleanup_warning,nav===navigation&&request===detailRevision);return;
   }
   if(form.id==='catalog-delete-form'){
     const nav=navigation,request=detailRevision,failures=[],keys=JSON.parse(form.dataset.keys);let deleted=0;

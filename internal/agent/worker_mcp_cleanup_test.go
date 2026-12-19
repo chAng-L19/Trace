@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -50,10 +52,9 @@ func TestWorkerMCPInitializeCleanupControlsRetry(t *testing.T) {
 					if initializations.Add(1) > 1 {
 						w.Header().Set("Mcp-Session-Id", "child")
 						if tc.pause {
-							// Allocate the session before initialization is interrupted.
+							// Leave initialization incomplete after allocating a session.
 							w.WriteHeader(http.StatusOK)
 							w.(http.Flusher).Flush()
-							close(entered)
 							<-r.Context().Done()
 							return
 						}
@@ -75,7 +76,7 @@ func TestWorkerMCPInitializeCleanupControlsRetry(t *testing.T) {
 			defer remote.Close()
 			a, store := newTestAgent(t, &scriptedProvider{})
 			defer a.CloseMCP()
-			if _, err := a.AddMCP(context.Background(), mcp.Config{Name: "fixture", URL: remote.URL}); err != nil {
+			if _, err := a.AddMCP(context.Background(), mcp.Config{Name: "fixture", URL: remote.URL, HTTPClient: &http.Client{Transport: mcpInitializeReceiptTransport{entered}}}); err != nil {
 				t.Fatal(err)
 			}
 			id := createTestRun(t, a)
@@ -95,7 +96,7 @@ func TestWorkerMCPInitializeCleanupControlsRetry(t *testing.T) {
 				select {
 				case <-entered:
 				case <-time.After(5 * time.Second):
-					t.Fatal("child initialize did not allocate its session")
+					t.Fatal("client did not receive the child session before reading its initialization body")
 				}
 				if _, err := a.Pause(id); err != nil {
 					t.Fatal(err)
@@ -148,4 +149,29 @@ func TestWorkerMCPInitializeCleanupControlsRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Server-side Flush does not prove the client observed the session header.
+// Reading the body starts after the MCP transport has retained that identity.
+type mcpInitializeReceiptTransport struct {
+	received chan struct{}
+}
+
+func (t mcpInitializeReceiptTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	response, err := http.DefaultTransport.RoundTrip(r)
+	if err == nil && response.Header.Get("Mcp-Session-Id") == "child" {
+		response.Body = &mcpInitializeReceiptBody{ReadCloser: response.Body, received: t.received}
+	}
+	return response, err
+}
+
+type mcpInitializeReceiptBody struct {
+	io.ReadCloser
+	received chan struct{}
+	once     sync.Once
+}
+
+func (b *mcpInitializeReceiptBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.received) })
+	return b.ReadCloser.Read(p)
 }

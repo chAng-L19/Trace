@@ -42,6 +42,26 @@ func (s *Store) ensureRunWorkdir(id string) (string, error) {
 	return path, nil
 }
 
+// Keep scratch files under the existing Run owner so purge needs no second ledger.
+func (s *Store) ensureRunProcessDirectories(id string) (string, string, error) {
+	dir, err := s.ensureRunWorkdir(id)
+	if err != nil {
+		return "", "", err
+	}
+	temp := filepath.Join(dir, ".trace-tmp")
+	if err = os.Mkdir(temp, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return "", "", err
+	}
+	if err = checkWorkdirDirectory(temp); err != nil {
+		return "", "", err
+	}
+	return dir, temp, nil
+}
+
+func runTempEnvironment(temp string) []string {
+	return []string{"TMPDIR=" + temp, "TMP=" + temp, "TEMP=" + temp}
+}
+
 func (s *Store) runFilePath(id, path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", fmt.Errorf("path is required")

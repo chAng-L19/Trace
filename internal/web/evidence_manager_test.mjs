@@ -29,7 +29,13 @@ assert.match(evidenceManager({catalogMode:'records',catalog:[]}),/data-action="c
 assert.match(evidenceDeleteForm([]),/type="submit"[^>]*disabled/);
 assert.match(runDeleteForm({id:'run-a',goal:'<script>bad()</script>'},2),/option value="permanent"/);
 assert.doesNotMatch(runDeleteForm({id:'run-a',goal:'<script>bad()</script>'}),/<script>/);
-const fileOption=runDeleteForm({id:'a',goal:'test'}).match(/<input id="run-delete-files"[^>]+>/)?.[0];
+const deleteForm=runDeleteForm({id:'a',goal:'test'});
+assert.match(deleteForm,/删除独占工作目录（含任务专用临时目录）/);
+assert.match(deleteForm,/包括 Worker；仅永久删除时生效/);
+assert.match(deleteForm,/默认保留独占工作目录/);
+assert.match(deleteForm,/目录外文件（含系统 \/tmp 中的文件）均不在自动删除范围/);
+assert.doesNotMatch(deleteForm,/清除该任务生成的文件|清除全部生成文件/);
+const fileOption=deleteForm.match(/<input id="run-delete-files"[^>]+>/)?.[0];
 assert.match(fileOption,/type="checkbox"/);
 assert.doesNotMatch(fileOption,/checked/);
 assert.match(catalogDetail(a),/data-action="catalog-action"[^>]*data-run="run-a"/);
@@ -194,15 +200,38 @@ for(const formID of ['run-delete-form','catalog-delete-form']){
     assert.equal(h.dialog.open,open,formID+' completion closed '+change+' detail');
   }
 }
-for(const [mode,checked] of [['permanent',false],['permanent',true],['hide',true]]){
-  const h=harness(),calls=[];
-  h.context.api=async(...args)=>{calls.push(args);return {permanent:mode==='permanent',run_ids:['run-a','child-a']}};
+for(const [mode,checked,workdirsDeleted,cleanupWarning] of [
+  ['permanent',false,0,''],['permanent',true,2,''],['permanent',true,0,''],['permanent',true,1,''],
+  ['permanent',true,1,'记录已移除，暂存文件清理未完成'],['permanent',false,0,'记录已移除，暂存文件清理未完成'],['hide',true,0,'']
+]){
+  const h=harness(),calls=[],notices=[];
+  h.context.api=async(...args)=>{calls.push(args);return {permanent:mode==='permanent',run_ids:['run-a','child-a'],workdirs_deleted:workdirsDeleted,cleanup_warning:cleanupWarning}};
+  h.context.notice=(...args)=>notices.push(args);
   h.context.refresh=async()=>{};h.context.forgotten=[];h.context.forgetDeletedRun=id=>h.context.forgotten.push(id);
   h.context.form={id:'run-delete-form',dataset:{run:'run-a'},querySelector:selector=>selector==='#run-delete-mode'?{value:mode}:{checked}};
   await h.run('submit(form)');
+  assert.equal(calls.length,1,'deletion must not add a request or confirmation step');
   assert.equal(calls[0][0],'/runs/run-a');assert.equal(calls[0][1],'DELETE');assert.equal(calls[0][2].mode,mode);
   assert.equal(calls[0][2].delete_files,mode==='permanent'&&checked?true:undefined);
   assert.deepEqual(Array.from(h.context.forgotten),['run-a','child-a']);
+  assert.equal(notices.length,1);
+  const [message,isError]=notices[0];
+  assert.equal(isError,!!cleanupWarning);
+  if(cleanupWarning){assert.equal(message,cleanupWarning);continue}
+  if(mode==='hide'){
+    assert.match(message,/会话已隐藏，历史和证据保留/);
+    assert.doesNotMatch(message,/已永久删除|已清理/);
+    continue;
+  }
+  assert.match(message,/会话及 1 个 Worker 子运行已永久删除/);
+  assert.match(message,/目录外文件及系统 \/tmp 不在自动删除范围/);
+  if(checked){
+    assert.ok(message.includes(`已清理 ${workdirsDeleted} 个独占工作目录（含任务专用临时目录）`));
+    assert.doesNotMatch(message,/已保留/);
+  }else{
+    assert.match(message,/未勾选删除文件，独占工作目录（含任务专用临时目录）已保留/);
+    assert.doesNotMatch(message,/已清理/);
+  }
 }
 {
   const h=harness();h.context.api=async()=>{throw new Error('source not available')};
