@@ -126,3 +126,41 @@ jobs:
           path: ${{ runner.temp }}/trace-windows-tests.log
           retention-days: 30
           if-no-files-found: error
+
+  web-analysis:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: tools/web-analysis
+    env:
+      CLOAKBROWSER_AUTO_UPDATE: 'false'
+      NO_UPDATE_NOTIFIER: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tools/web-analysis/package-lock.json
+      - name: Install locked analysis dependencies without browser downloads
+        run: npm ci --ignore-scripts 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-install.log"
+      - name: Check the selected analysis type closure
+        run: npm run typecheck 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-types.log"
+      - name: Build the selected analysis runtime
+        if: ${{ !cancelled() }}
+        run: npm run build 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-build.log"
+      - name: Analysis unit regressions
+        if: ${{ !cancelled() }}
+        run: npm test 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-unit.log"
+      - name: Analysis JSONL and resource integration regressions
+        if: ${{ !cancelled() }}
+        run: npm run test:integration 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-integration.log"
+      - name: Upload analysis test logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: web-analysis-regression-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trace-web-analysis-*.log
+          retention-days: 30
+          if-no-files-found: error

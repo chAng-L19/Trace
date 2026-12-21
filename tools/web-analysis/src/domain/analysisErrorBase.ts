@@ -95,12 +95,7 @@ export abstract class AnalysisError extends Error {
     return this;
   }
 }
-import type {
-  PartialProcessCaptureObservation,
-  ProcessCaptureCleanupReport,
-} from "./process/processCapture.js";
-import type { FileOffsetPartialObservation } from "./native/fileOffsetPartialObservation.js";
-import type { NativeCallPartialObservation } from "./native/nativeCallPartialObservation.js";
+import type { ProcessCaptureCleanupReport } from "./process/processCapture.js";
 import type { ElectronActivePartialObservation } from "./javascript/electronActiveObservation.js";
 import type { JavaScriptRuntimeObservation } from "./javascript/javascriptRuntimeObservation.js";
 import type {
@@ -111,25 +106,9 @@ import type { WebScriptExportPartialObservation } from "./webScriptExport.js";
 import type { JavaScriptRecoveryPartialObservation } from "./javascript/javascriptRecovery.js";
 import type { BrowserScenarioPartialObservation } from "./browserScenarioCapture.js";
 import type { Evidence } from "./evidence.js";
-import type { AndroidPartialObservation } from "./android/androidPartialObservation.js";
-import type { FirmwarePartialObservation } from "./firmware/firmwareAnalysis.js";
-import type {
-  AdbActivityStartPartialObservation,
-  AdbAcquiredFilePartialObservation,
-  AdbPackagePullPartialObservation,
-} from "./adb/adbDeviceAnalysis.js";
-import type { NativeUiObservationResult } from "./native/nativeUiObservation.js";
-import type { BinaryLayout } from "./native/binaryLayout.js";
-import type {
-  RecordedCrash,
-  RecordedCrashPartialObservation,
-} from "./native/recordedCrash.js";
 
 /** Provider-neutral evidence collected before a typed analysis failure. */
 export type AnalysisPartialObservation =
-  | PartialProcessCaptureObservation
-  | NativeCallPartialObservation
-  | FileOffsetPartialObservation
   | ElectronActivePartialObservation
   | BrowserScenarioPartialObservation
   | JavaScriptRuntimeObservation
@@ -137,13 +116,4 @@ export type AnalysisPartialObservation =
   | ArtifactExtractionPartialObservation
   | WebScriptExportPartialObservation
   | JavaScriptRecoveryPartialObservation
-  | Evidence
-  | BinaryLayout
-  | RecordedCrash
-  | RecordedCrashPartialObservation
-  | AndroidPartialObservation
-  | FirmwarePartialObservation
-  | NativeUiObservationResult
-  | AdbActivityStartPartialObservation
-  | AdbAcquiredFilePartialObservation
-  | AdbPackagePullPartialObservation;
+  | Evidence;
