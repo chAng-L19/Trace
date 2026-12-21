@@ -432,12 +432,13 @@ func (a *Agent) executeProcess(ctx context.Context, id, callID string, command [
 		if limitErr != nil {
 			return ToolResult{ExitCode: -1, Error: limitErr.Error(), WorkerStatus: worker.StatusNotStarted}
 		}
-		dir, err := a.store.ensureRunWorkdir(id)
+		dir, temp, err := a.store.ensureRunProcessDirectories(id)
 		if err != nil {
 			return ToolResult{ExitCode: -1, Error: err.Error(), WorkerStatus: worker.StatusNotStarted}
 		}
+		env := append(execResourceEnvironment(limits), runTempEnvironment(temp)...)
 		emit, drain := a.outputEvents(id, callID)
-		output, runErr := worker.Run(toolCtx, worker.Request{Dir: dir, Resources: limits, Env: execResourceEnvironment(limits), RunID: id, RequestID: currentRequestID(&snapshot), CallID: callID, Command: command, ShellCommand: shellCommand, CaptureDir: filepath.Join(a.store.root, "artifacts"), OnOutput: emit})
+		output, runErr := worker.Run(toolCtx, worker.Request{Dir: dir, Resources: limits, Env: env, RunID: id, RequestID: currentRequestID(&snapshot), CallID: callID, Command: command, ShellCommand: shellCommand, CaptureDir: filepath.Join(a.store.root, "artifacts"), OnOutput: emit})
 		executionEndedAt := time.Now().UTC()
 		runErr = errors.Join(runErr, drain())
 		// Keep the established exec result contract: an observed interrupted
@@ -469,12 +470,15 @@ func (a *Agent) executeLocal(ctx context.Context, id string, call ToolCall, mani
 		if requestErr != nil {
 			return ToolResult{ExitCode: -1, Error: requestErr.Error()}
 		}
-		if request.Dir == "" {
-			request.Dir, requestErr = a.store.ensureRunWorkdir(id)
-			if requestErr != nil {
-				return ToolResult{ExitCode: -1, Error: requestErr.Error(), WorkerStatus: worker.StatusNotStarted}
-			}
+		dir, temp, requestErr := a.store.ensureRunProcessDirectories(id)
+		if requestErr != nil {
+			return ToolResult{ExitCode: -1, Error: requestErr.Error(), WorkerStatus: worker.StatusNotStarted}
 		}
+		if request.Dir == "" {
+			request.Dir = dir
+		}
+		// Explicit operator manifest values retain precedence over Run defaults.
+		request.Env = append(runTempEnvironment(temp), request.Env...)
 		emit, drain := a.outputEvents(id, call.ID)
 		request.OnOutput = emit
 		request.CaptureDir = filepath.Join(a.store.root, "artifacts")
