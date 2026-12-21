@@ -124,14 +124,14 @@ async function refreshList(invalidate=false){
 async function refreshRun(id=state.selected,{ownershipCheck=false}={}){
   if(!id)return;
   let failedTreeRefresh=false;
-  let reuseWorkers=ownershipCheck&&!dirtyRuns.has(id)&&!state.workerTreeDirty&&state.snap?.worker_tree!==undefined;
+  let reuseWorkers=ownershipCheck&&!dirtyRuns.has(id)&&!state.workerTreeDirty&&!state.snap?.workerTreeReadFailed&&state.snap?.worker_tree!==undefined;
   dirtyRuns.add(id);
   if(runLoads.has(id))return runLoads.get(id);
   const work=(async()=>{
     while(dirtyRuns.delete(id)){
       const rev=revision,tab=state.taskTab||'activity',controller=new AbortController();runControllers.set(id,controller);let snap;
       const expanded=tab==='activity'&&state.workerActivityExpanded&&id===state.selected;
-      const owner=expanded?source:null,treeChange=expanded&&state.workerTreeDirty;
+      const owner=expanded?source:null,treeChange=expanded&&(state.workerTreeDirty||state.snap?.workerTreeReadFailed);
       // A connected ownership check only needs the parent. A dirty pass or
       // disconnected fallback still reads the complete expanded projection.
       const keepWorkers=expanded&&reuseWorkers;
@@ -642,4 +642,4 @@ async function boot(){
 // Reuse the accepted read for this interval; semantic invalidations stay eager.
 // Web ownership can end after the last durable event, so an open SSE alone
 // cannot keep a stale execution_active=true projection fresh forever.
-setInterval(()=>{if(document.hidden)return;if(!state.historyDetail||!state.selected)refreshList().catch(()=>{});else if(!state.runLoading&&!runLoads.has(state.selected)&&(state.workspaceReadAt===undefined||uiNow()-state.workspaceReadAt>=5000)&&(!source||source.readyState!==EventSource.OPEN||state.snap?.run.execution_active===true))refreshRun(state.selected,{ownershipCheck:source?.readyState===EventSource.OPEN}).catch(()=>{})},5000);
+setInterval(()=>{if(document.hidden)return;if(!state.historyDetail||!state.selected)refreshList().catch(()=>{});else if(!state.runLoading&&!runLoads.has(state.selected)&&(state.workspaceReadAt===undefined||uiNow()-state.workspaceReadAt>=5000)&&(!source||source.readyState!==EventSource.OPEN||state.snap?.run.execution_active===true||state.workerActivityExpanded&&state.snap?.workerTreeReadFailed===true))refreshRun(state.selected,{ownershipCheck:source?.readyState===EventSource.OPEN}).catch(()=>{})},5000);

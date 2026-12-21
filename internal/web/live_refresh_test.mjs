@@ -335,8 +335,14 @@ function treeHarness(){
   assert.equal(h.state.runError,'','a failed tree refresh does not replace the parent workspace');
   assert.equal(h.state.snap.workerTreeReadFailed,true);assert.equal(h.state.snap.workerTreeReadAt,observed);
   assert.equal(h.state.snap.worker_tree[0].source_run_id,'child');assert.equal(timers.size,0,'failure does not spin');
-  tree.onerror();tree.onopen();flush();h.calls[2].resolve({...snapshot('a',2),worker_tree:[]});await tick();
-  assert.equal(h.state.snap.workerTreeReadFailed,undefined,'reconnect replaces the stale view');
+  let poll;
+  Object.assign(h.context,{setInterval(fn){poll=fn},uiNow:()=>6000});
+  vm.runInContext(app.slice(app.indexOf('setInterval(()=>{if(document.hidden)')),h.context);
+  h.state.workspaceReadAt=0;poll();
+  assert.match(h.calls[2].path,/activity=true$/,'the existing fallback retries the tree even with an inactive parent and open SSE');
+  h.calls[2].resolve({...snapshot('a',2),worker_tree:[]});await tick();
+  assert.equal(h.state.snap.workerTreeReadFailed,undefined,'the next ownership check replaces the stale view');
+  poll();assert.equal(h.calls.length,3,'successful recovery does not start continuous tree polling');
   for(let sequence=3;sequence<=12;sequence++)tree.emit('trace',{sequence,type:'model_stream',data:{delta:{kind:'text',text:'preview'}}});
   flush();assert.equal(h.calls.length,3,'preview frames only schedule a conversation paint');
   assert.equal(h.state.lastSeq,12);
