@@ -193,7 +193,7 @@ func TestMethodArgumentsPreserveNumbers(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			var calls atomic.Int32
-			arguments := json.RawMessage(`{"uri":"fixture://numbers","integer":9007199254740993,"negative":-9007199254740993,"extension":{"values":[18446744073709551615,1.234567890123456789e+30]},"_meta":{"fixture":"retained"}}`)
+			arguments := json.RawMessage(`{"uri":"fixture://numbers","integer":9007199254740993,"negative":-9007199254740993,"extension":{"values":[18446744073709551615,1.234567890123456789e+30]},"_meta":{"fixture":"retained","integer":9007199254740993}}`)
 			c := methodClient(t, map[string]any{"resources": map[string]any{}}, func(w http.ResponseWriter, _ *http.Request, rpc request) {
 				calls.Add(1)
 				params := rpc.Params.(map[string]any)
@@ -205,12 +205,15 @@ func TestMethodArgumentsPreserveNumbers(t *testing.T) {
 					t.Errorf("nested numbers changed: %+v", values)
 				}
 				meta := params["_meta"].(map[string]any)
+				if meta["fixture"] != "retained" || meta["integer"] != json.Number("9007199254740993") {
+					t.Errorf("metadata changed: %+v", meta)
+				}
 				if progress {
 					if meta["progressToken"] != json.Number(fmt.Sprint(rpc.ID)) {
 						t.Errorf("progress token missing: %+v", meta)
 					}
-				} else if meta["fixture"] != "retained" {
-					t.Errorf("metadata changed: %+v", meta)
+				} else if _, present := meta["progressToken"]; present {
+					t.Errorf("progress token injected without a callback: %+v", meta)
 				}
 				writeResponse(w, rpc.ID, map[string]any{"contents": []any{map[string]string{"uri": "fixture://numbers", "text": "ok"}}})
 			})
