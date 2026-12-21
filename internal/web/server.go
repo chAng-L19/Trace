@@ -541,6 +541,17 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 500, errors.New("streaming is not supported"))
 		return
 	}
+	var tree *agent.WorkerTreeWatch
+	var treeChanged <-chan struct{}
+	if r.URL.Query().Get("worker_tree") == "true" {
+		tree, err = store.WatchWorkerTree(r.Context(), id)
+		if err != nil {
+			respond(w, nil, err)
+			return
+		}
+		defer tree.Close()
+		treeChanged = tree.Changes()
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("X-Accel-Buffering", "no")
 	fmt.Fprint(w, ": connected\n\n")
@@ -569,16 +580,38 @@ func (s *Server) events(w http.ResponseWriter, r *http.Request) {
 		}
 		flusher.Flush()
 		s.diagnostics.stage("sse_write_flush", writeStarted)
+		checkTree := false
 		select {
 		case <-r.Context().Done():
 			return
 		case <-s.ctx.Done():
 			return
 		case <-changed:
+		case <-treeChanged:
+			// Re-arm on the existing SSE tick, coalescing bursts across siblings.
+			treeChanged = nil
+			checkTree = true
 		case <-tick.C:
+			if tree != nil {
+				treeChanged = tree.Changes()
+			}
 		case <-heartbeat.C:
 			fmt.Fprint(w, ": heartbeat\n\n")
 			flusher.Flush()
+			checkTree = tree != nil
+		}
+		if checkTree {
+			dirty, err := tree.Refresh(r.Context())
+			if err != nil {
+				return
+			}
+			if dirty {
+				// No id: descendant sequences never advance the selected Run cursor.
+				if _, err := fmt.Fprint(w, "event: worker_tree_invalidated\ndata: {}\n\n"); err != nil {
+					return
+				}
+				flusher.Flush()
+			}
 		}
 		// Subscribe before reading to avoid missing a commit between read and wait.
 		changed = store.EventChanges(id)

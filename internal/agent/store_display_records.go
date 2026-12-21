@@ -38,6 +38,7 @@ type displayRecordIndex struct {
 	EventsValidated  bool
 	RunEnd, EventEnd int64
 	Workspace        *workspaceEventIndex `json:",omitempty"`
+	ProgressAt       *time.Time           `json:",omitempty"`
 }
 
 type displayIndexBuilder struct {

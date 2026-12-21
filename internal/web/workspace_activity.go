@@ -13,16 +13,21 @@ func (s *Server) activityWorkspace(projection agent.ActivityProjection, includeW
 }
 
 func (s *Server) activityWorkspaceContext(ctx context.Context, projection agent.ActivityProjection, includeWorkers bool) (any, error) {
-	// The parent activity already carries Worker lifecycle and help summaries.
-	// Reading child histories is only needed for the expanded detail panel.
+	// Collapsed activity, events and message pages never touch child Runs.
 	var activity []agent.WorkerActivity
+	var tree *[]agent.WorkerTreeNode
 	if includeWorkers {
-		activity = s.store.ActivityWorkerActivitiesContext(ctx, projection)
+		rows, nodes, err := s.store.ActivityWorkerTreeContext(ctx, projection)
+		if err != nil {
+			return nil, err
+		}
+		activity, tree = rows, &nodes
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	view := boundedWorkspace(projection, activity)
+	view.WorkerTree = tree
 	view.Totals = projection.Totals
 	view.Projection = "activity"
 	view.HelpRequests = projection.HelpRequests

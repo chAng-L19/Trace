@@ -234,32 +234,144 @@ for(const action of ['select','run-retry','catalog-open-run','usage-refresh','re
 }
 console.log('Entry loading: immediate accepted-workspace SSE, detached aborted reads, direct event locators and exact navigation/config paints passed.');
 
+function treeHarness(){
+  const h=harness(),listeners=new Map(),streams=[],timers=new Map();
+  class Stream{
+    static OPEN=1;
+    constructor(url){
+      assert.ok(streams.every(stream=>stream.closed),'the previous stream closes before replacement');
+      this.url=url;this.listeners=new Map();this.readyState=1;streams.push(this);
+    }
+    addEventListener(type,listener){this.listeners.set(type,listener)}
+    emit(type,data={}){this.listeners.get(type)({data:JSON.stringify(data)})}
+    close(){this.closed=true}
+  }
+  Object.assign(h.state,{historyDetail:true,taskTab:'activity',workerActivityExpanded:false});
+  h.state.snap.projection='activity';
+  Object.assign(h.context,{
+    source:null,refreshTimer:null,EventSource:Stream,connection(){},projectEvent,isPreviewEvent,
+    setTimeout(fn,ms){timers.set(fn,ms);return fn},clearTimeout(fn){timers.delete(fn)},
+    document:{hidden:false,addEventListener(type,listener){listeners.set(type,listener)}}
+  });
+  vm.runInContext(app.slice(app.indexOf('function subscribe(){'),app.indexOf('const runViewFields=')),h.context);
+  vm.runInContext(app.slice(app.indexOf("document.addEventListener('toggle'"),app.indexOf("document.addEventListener('click'")),h.context);
+  vm.runInContext('subscribe()',h.context);
+  const toggle=open=>listeners.get('toggle')({target:{matches:selector=>selector==='[data-worker-activity]',open,isConnected:true}});
+  const flush=()=>{assert.equal(timers.size,1);const [fn]=timers.keys();timers.delete(fn);fn()};
+  return {h,streams,timers,listeners,toggle,flush};
+}
+
 // Closed child details do not enter the initial workspace critical path. An
 // open during that read joins it and requests details only in its next pass.
 {
-  const h=harness(),listeners=new Map();
-  Object.assign(h.state,{historyDetail:true,taskTab:'activity',workerActivityExpanded:false});
-  h.state.snap.projection='activity';
-  Object.assign(h.context,{source:{},document:{addEventListener(type,listener){listeners.set(type,listener)}}});
-  vm.runInContext(app.slice(app.indexOf("document.addEventListener('toggle'"),app.indexOf("document.addEventListener('click'")),h.context);
-  const toggle=open=>listeners.get('toggle')({target:{matches:selector=>selector==='[data-worker-activity]',open,isConnected:true}});
+  const {h,streams,timers,listeners,toggle,flush}=treeHarness();
   const entry=h.refresh('a');assert.match(h.calls[0].path,/activity=true&workers=false$/);
   toggle(true);toggle(true);
+  assert.equal(streams.length,2,'restoring disclosure state does not replace the subscription twice');
+  assert.match(streams[1].url,/after=0&worker_tree=true$/);
+  streams[1].onopen();flush();
   assert.equal(h.calls.length,1,'expansion shares the pending workspace read');
   h.calls[0].resolve({...snapshot('a',10),projection:'activity'});await tick();
   assert.equal(h.calls.length,2);assert.match(h.calls[1].path,/activity=true$/);
   toggle(true);assert.equal(vm.runInContext('dirtyRuns.size',h.context),0,'restoring open disclosure does not create another refresh');
   projectEvent(h.state.snap,{sequence:11,type:'model_stream',data:{request_id:'r',delta:{kind:'text',text:'committed'}}});
-  h.calls[1].resolve({...snapshot('a',10),projection:'activity',worker_activity:[{worker_id:'w',phase:'paused'}]});await entry;
+  h.calls[1].resolve({...snapshot('a',10),projection:'activity',worker_activity:[{worker_id:'w',phase:'paused'}],worker_tree:[{source_run_id:'leaf'}]});await entry;
   assert.equal(h.state.snap.run.event_seq,11,'expanded details never roll back the committed SSE watermark');
   assert.equal(h.state.snap.worker_activity[0].phase,'paused');
+  assert.equal(h.state.snap.worker_tree[0].source_run_id,'leaf');
+  streams[1].emit('worker_tree_invalidated');
   toggle(false);assert.equal(h.calls.length,2,'collapsing starts no request');
+  assert.match(streams[2].url,/after=11$/,'collapse resumes the parent at its accepted watermark');
+  assert.equal(h.state.snap.worker_tree,undefined);
+  streams[1].onopen();streams[1].emit('worker_tree_invalidated');streams[2].onopen();
+  assert.equal(timers.size,0,'collapse cancels queued tree-only invalidations and rejects late callbacks');
   const refresh=h.refresh('a');assert.match(h.calls[2].path,/workers=false$/);
   h.calls[2].resolve({...snapshot('a',12),projection:'activity'});await refresh;
   assert.equal(h.state.snap.worker_activity,undefined,'a closed refresh retains no stale child details');
   listeners.get('toggle')({target:{matches:()=>true,open:true,isConnected:false}});
   assert.equal(h.state.workerActivityExpanded,false,'detached prior-run disclosure has no effect');
   h.state.historyDetail=false;toggle(true);assert.equal(h.calls.length,3,'off-page disclosure cannot fetch child details');
+}
+
+// Descendants have their own revisions; an invalidation is not a trace event.
+{
+  const {h,streams,timers,listeners,toggle,flush}=treeHarness();
+  const treeSnapshot=id=>({...snapshot('a',0),projection:'activity',worker_tree:[{source_run_id:id}]});
+  toggle(true);const tree=streams[1];
+  assert.equal(h.calls.length,0,'the tree read starts only after the stream is subscribed');
+  tree.onopen();tree.emit('worker_tree_invalidated');tree.emit('worker_tree_invalidated');flush();
+  assert.deepEqual(h.calls.map(call=>call.path),['/runs/a?view=workspace&tab=activity&activity=true']);
+  assert.equal(h.state.lastSeq,0);assert.equal(h.state.snap.events.length,0);
+  tree.emit('worker_tree_invalidated');tree.emit('worker_tree_invalidated');flush();
+  assert.equal(h.calls.length,1,'a burst joins the existing workspace read');
+  h.calls[0].resolve(treeSnapshot('first'));await tick();
+  assert.equal(h.calls.length,2,'a change during a read schedules one follow-up');
+  h.calls[1].resolve(treeSnapshot('second'));await tick();
+  assert.equal(h.state.snap.worker_tree[0].source_run_id,'second');
+  assert.equal(h.state.lastSeq,0);assert.equal(timers.size,0);
+  tree.onerror();tree.onopen();flush();
+  assert.equal(h.calls.length,3,'reconnect reconciles descendants even with no parent replay');
+  h.calls[2].resolve(treeSnapshot('reconnected'));await tick();
+  h.context.document.hidden=true;tree.emit('worker_tree_invalidated');
+  assert.equal(timers.size,0);h.context.document.hidden=false;
+  listeners.get('visibilitychange')();listeners.get('visibilitychange')();
+  assert.equal(h.calls.length,4,'a hidden invalidation is drained once when visible');
+  h.calls[3].resolve(treeSnapshot('visible'));await tick();
+  tree.emit('worker_tree_invalidated');const manual=h.refresh('a');
+  h.calls[4].resolve(treeSnapshot('manual'));await manual;flush();
+  assert.equal(h.calls.length,5,'a foreground read consumes a pending tree invalidation');
+  assert.equal(streams.length,2,'there is no child or per-refresh SSE connection');
+  tree.emit('worker_tree_invalidated');flush();toggle(false);
+  h.calls[5].resolve(treeSnapshot('late'));await tick();
+  assert.equal(h.state.snap.worker_tree,undefined,'a late tree response cannot repopulate closed details');
+}
+{
+  const {h,streams,toggle,timers,flush}=treeHarness();
+  toggle(true);const tree=streams[1];tree.onopen();flush();
+  const stable={...snapshot('a',2),projection:'activity',worker_tree:[{source_run_id:'child'}]};
+  h.calls[0].resolve(stable);await tick();const observed=h.state.snap.workerTreeReadAt;
+  assert.ok(observed);
+  tree.emit('worker_tree_invalidated');flush();h.calls[1].reject(Error('offline'));await tick();
+  assert.equal(h.state.runError,'','a failed tree refresh does not replace the parent workspace');
+  assert.equal(h.state.snap.workerTreeReadFailed,true);assert.equal(h.state.snap.workerTreeReadAt,observed);
+  assert.equal(h.state.snap.worker_tree[0].source_run_id,'child');assert.equal(timers.size,0,'failure does not spin');
+  tree.onerror();tree.onopen();flush();h.calls[2].resolve({...snapshot('a',2),worker_tree:[]});await tick();
+  assert.equal(h.state.snap.workerTreeReadFailed,undefined,'reconnect replaces the stale view');
+  for(let sequence=3;sequence<=12;sequence++)tree.emit('trace',{sequence,type:'model_stream',data:{delta:{kind:'text',text:'preview'}}});
+  flush();assert.equal(h.calls.length,3,'preview frames only schedule a conversation paint');
+  assert.equal(h.state.lastSeq,12);
+  tree.emit('trace',{sequence:13,type:'model_request',data:{request_id:'new'}});tree.emit('worker_tree_invalidated');
+  assert.equal(h.state.lastSeq,13);
+  for(const [fn] of [...timers]){timers.delete(fn);fn()}
+  assert.equal(h.calls.length,4,'parent and tree invalidations coalesce');
+  h.calls[3].resolve({...snapshot('a',13),worker_tree:[]});await tick();
+}
+{
+  const {h,streams,toggle,flush,timers}=treeHarness();
+  toggle(true);const old=streams[1];old.onopen();flush();
+  h.cancel();h.context.revision++;h.state.selected='b';h.state.workerActivityExpanded=false;h.state.snap=snapshot('b',17);
+  vm.runInContext('subscribe()',h.context);old.emit('worker_tree_invalidated');old.onopen();
+  assert.equal(h.calls[0].options.signal.aborted,true);
+  h.calls[0].resolve({...snapshot('a',45),worker_tree:[{source_run_id:'old'}]});await tick();
+  assert.equal(h.state.snap.run.id,'b');assert.equal(h.state.snap.worker_tree,undefined);
+  assert.equal(h.state.lastSeq,17);assert.equal(timers.size,0);
+}
+{
+  const {h,streams,toggle,flush}=treeHarness();let poll;
+  Object.assign(h.context,{setInterval(fn){poll=fn},uiNow:()=>6000});
+  vm.runInContext(app.slice(app.indexOf('setInterval(()=>{if(document.hidden)')),h.context);
+  toggle(true);streams[1].onopen();flush();
+  const active={...snapshot('a',1),projection:'activity'};active.run.execution_active=true;
+  h.calls[0].resolve({...active,worker_tree:[{source_run_id:'live'}],worker_activity:[{worker_id:'direct'}]});await tick();
+  const observed=h.state.snap.workerTreeReadAt;
+  h.state.workspaceReadAt=0;poll();assert.match(h.calls[1].path,/workers=false$/,'connected parent ownership checks never rescan an unchanged tree');
+  h.calls[1].resolve({...active});await tick();
+  assert.equal(h.state.snap.workerTreeReadAt,observed,'a parent-only check never renews the observation timestamp');
+  assert.equal(h.state.snap.worker_tree[0].source_run_id,'live');assert.equal(h.state.snap.worker_activity[0].worker_id,'direct');
+  streams[1].readyState=0;streams[1].onerror();poll();
+  assert.match(h.calls[2].path,/activity=true$/,'the existing disconnected fallback still reconciles the tree');
+  h.calls[2].resolve({...active,worker_tree:[]});await tick();
+  assert.equal(h.state.snap.worker_tree.length,0);
 }
 
 // The disconnected-SSE poll is a fallback, not a semantic invalidation. A

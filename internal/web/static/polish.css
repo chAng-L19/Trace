@@ -235,6 +235,19 @@
 #workspace-run-metrics{margin-top:8px}
 #workspace-run-metrics>summary{color:var(--muted)}
 .workspace-secondary>details{border-top:1px solid var(--line)}
+.worker-tree{margin-block:12px 16px}
+.worker-tree>.note{margin:4px 0 8px}
+.worker-tree ol{list-style:none;padding:0;margin:0}
+.worker-tree li{margin:8px 0 0 min(18%,var(--worker-indent));border-left:2px solid var(--line);padding:4px 0 4px 10px;overflow-wrap:anywhere}
+.worker-tree .worker-node-title{display:flex;align-items:baseline;gap:8px}
+.worker-node-title strong{min-width:0;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+.worker-node-title span{flex:none;color:var(--muted)}
+.worker-tree dl{display:grid;grid-template-columns:auto minmax(0,1fr);gap:2px 8px;margin:6px 0;font-variant-numeric:tabular-nums}
+.worker-tree dt,.worker-origin summary{color:var(--muted)}
+.worker-tree dd{margin:0;text-align:right}
+.worker-origin{margin-block:4px}
+.worker-origin code{white-space:normal;overflow-wrap:anywhere}
+.worker-unavailable{color:var(--red)}
 .task-exploration{margin-top:var(--pane-gap)}
 .task-exploration>.panel-head{padding:10px 14px}
 .task-exploration .exploration-selection{padding-inline:12px}

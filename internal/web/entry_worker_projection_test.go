@@ -23,7 +23,7 @@ func TestCollapsedActivityWorkspaceDoesNotReadChildStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	view := projected.(workspaceView)
-	if len(view.WorkerActivity) != 0 || len(view.Workers) != 1 || view.Workers[0].Status != "paused" || view.Run.EventSeq != 9 {
+	if view.WorkerTree != nil || len(view.WorkerActivity) != 0 || len(view.Workers) != 1 || view.Workers[0].Status != "paused" || view.Run.EventSeq != 9 {
 		t.Fatal("collapsed parent projection changed")
 	}
 	if len(view.Requests) != 1 || view.Requests[0].ContextManifest != nil || p.Snapshot.Requests[0].ContextManifest == nil || p.Snapshot.Requests[0].ContextManifest.Hash != "original" {
@@ -122,6 +122,11 @@ func TestActivityWorkspaceDefersWorkerDetailsWithoutChangingParent(t *testing.T)
 				if len(rows) != 1 || !rows[0].Available || rows[0].Phase != "paused" || len(rows[0].Calls) != 1 || !rows[0].Calls[0].OutcomeUncertain {
 					t.Fatalf("expanded/default route lost real child state: %+v", rows)
 				}
+				var tree []agent.WorkerTreeNode
+				if err := json.Unmarshal(expanded["worker_tree"], &tree); err != nil || len(tree) != 1 || !tree[0].Available || tree[0].SourceRunID != child.Run.ID || tree[0].OpenHelpTotal != 1 {
+					t.Fatalf("expanded tree lost source or open help: %+v %v", tree, err)
+				}
+				delete(expanded, "worker_tree")
 				delete(expanded, "worker_activity")
 				if !reflect.DeepEqual(collapsed, expanded) {
 					t.Fatal("deferring child details changed the parent projection or committed watermark")

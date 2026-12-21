@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import {runPhase} from './static/worker-progress.js';
+import {when} from './static/ui.js';
 import {workerActivity,workerPanel,workerSummary,workerMessageInput} from './static/workers.js';
 
 const worker={id:'worker',run_id:'child',task_id:'task',status:'paused',cleanup_status:'completed'};
@@ -41,6 +43,47 @@ assert.match(calls,/结果不确定/);
 assert.match(calls,/清理未确认：&lt;live process&gt;/);
 assert.doesNotMatch(calls,/<live process>/);
 assert.equal(workerSummary({workers:[]}), '');
+
+// Activity can retain only a subset of direct children. Never hide the tree
+// just because every settled worker was omitted from the activity cards.
+{
+  const parent={workers:[],totals:{workers:2}};
+  assert.match(workerSummary(parent),/整树进度尚未读取/);
+  assert.match(workerSummary({...parent,worker_tree:[]}),/没有后代记录/);
+  const observed='2026-12-19T18:00:00Z',activity='2026-12-19T17:00:00Z',progress='2026-12-19T16:00:00Z',updated='2026-12-19T17:30:00Z';
+  const lead={worker_id:'same',source_run_id:'lead',parent_run_id:'root',task_id:'parent task',path:['root','lead'],visit:0,available:true,phase:'tool',run_status:'running',waiting_for_workers:true,source_event_sequence:0,pending_messages:0,open_help_total:0};
+  const leaf={...lead,source_run_id:'leaf',parent_run_id:'lead',task_id:'<leaf>',path:['root','lead','leaf'],visit:2,waiting_for_workers:false,phase:'model',source_event_sequence:27,pending_messages:1,open_help_total:3,last_activity_at:activity,last_progress_at:progress,updated_at:updated,thinking:'NOT_FOR_DISPLAY'};
+  const unavailable={source_run_id:'other',worker_id:'unreadable',parent_run_id:'root',task_id:'<missing>',path:['root','other'],visit:1,available:false,phase:'unavailable'};
+  const tree=workerSummary({...parent,worker_tree:[lead,leaf,unavailable],workerTreeReadAt:observed});
+  assert.ok(tree.includes('页面观察时间 '+when(observed)));
+  assert.match(tree,/第 1 层[\s\S]*等待子任务进展或新输入[\s\S]*第 2 层[\s\S]*模型请求在途/);
+  assert.match(tree,/root → lead → leaf/);assert.match(tree,/父运行 <code>lead<\/code>/);
+  assert.match(tree,/实质进展<\/dt><dd>未知/,'activity is never substituted for missing progress');
+  assert.match(tree,/访问序号 2/);assert.match(tree,/来源事件 #0</);assert.match(tree,/来源事件 #27</);
+  for(const [name,at] of [['最近活动',activity],['实质进展',progress],['来源更新',updated]])assert.ok(tree.includes(`${name}</dt><dd>${when(at)}</dd>`));
+  assert.match(tree,/待投递 1 · 未解决求助 3/);
+  assert.deepEqual([...tree.matchAll(/data-action="select" data-id="([^"]+)"/g)].map(match=>match[1]),['lead','leaf']);
+  assert.match(tree,/状态来源不可用[\s\S]*登记引用 Run <code>other<\/code>/);
+  assert.doesNotMatch(tree,/NOT_FOR_DISPLAY|<leaf>|<missing>|data-id="other"|worker-cancel|<form/);
+  assert.match(tree,/&lt;leaf&gt;/);assert.match(tree,/&lt;missing&gt;/);
+  const paused={...leaf,phase:'paused',run_status:'paused',waiting_for_input:true};
+  assert.match(workerSummary({...parent,worker_tree:[paused]}),/等待输入 · 已暂停/);
+  assert.doesNotMatch(workerSummary({...parent,worker_tree:[{...paused,waiting_for_input:false}]}),/等待输入/);
+  const missing={workers:[worker],worker_activity:[{worker_id:worker.id,available:false,phase:'unavailable'}]};
+  assert.doesNotMatch(workerSummary(missing),/data-id="child"/);
+  assert.doesNotMatch(workerPanel(missing),/data-id="child"/);
+}
+{
+  const run={status:'running'},wait={name:'worker_wait',status:'started'},requests=[{id:'q'}];
+  assert.match(runPhase({run,requests}),/模型请求在途/);
+  assert.doesNotMatch(runPhase({run,requests,responses:[{request_id:'q'}]}),/模型请求在途/);
+  assert.match(runPhase({run,actions:[wait,{name:'read',status:'running'}]}),/等待子任务进展或新输入.*工具执行 · read/);
+  assert.match(runPhase({run,actions:[{...wait,status:'result_ready'}]}),/工具结果待提交/);
+  assert.doesNotMatch(runPhase({run,actions:[{...wait,status:'completed'}]}),/等待子任务/);
+  assert.match(runPhase({run:{status:'paused',pause_reason:'waiting_input:private'}}),/^已暂停 · 等待输入$/);
+  assert.doesNotMatch(runPhase({run:{status:'paused'},actions:[wait]}),/等待输入|等待子任务/);
+  assert.match(workerActivity({available:true,phase:'tool',calls:[wait]}),/等待子任务进展或新输入/);
+}
 
 // Count data visits, not elapsed time: thousands of legacy and correlated
 // messages must use a bounded number of full-array passes, with no help view

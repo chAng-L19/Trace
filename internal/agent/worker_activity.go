@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 // WorkerActivity is a read-only display projection. No token/lease heartbeat
 // counts as a result, and silence never changes execution or cleanup state.
 type WorkerActivity struct {
+	lastActivityAt         time.Time
+	waitingForWorkers      bool
 	Calls                  []WorkerCallActivity `json:"calls,omitempty"`
 	CallTotal              int                  `json:"call_total,omitempty"`
 	WorkerID               string               `json:"worker_id"`
@@ -57,18 +60,15 @@ func (s *Store) collectWorkerActivities(ctx context.Context, parent Snapshot, in
 		if ctx.Err() != nil {
 			return out
 		}
-		row := WorkerActivity{Phase: "unavailable"}
-		if cached, err := s.workerActivityContext(ctx, worker.RunID); err == nil && !cached.deleted && cached.parentID == parent.Run.ID && cached.taskID == worker.TaskID {
-			row = cached.row
-			row.Tools = append([]string(nil), cached.row.Tools...)
-			if cached.maxSeconds > 0 {
-				run := Run{Budget: Budget{MaxSeconds: cached.maxSeconds}, ElapsedMillis: cached.elapsedMillis, BudgetActiveSince: cached.activeSince}
-				remaining := max(int64(0), remainingBudget(&Snapshot{Run: run}).Milliseconds()/1000)
-				row.BudgetRemainingSeconds = &remaining
-			}
+		cached, err := s.workerActivityContext(ctx, worker.RunID)
+		if err != nil || !cached.belongsTo(parent.Run.ID, worker.TaskID) {
+			cached = nil
 		}
-		// Parent inbox and cleanup can change without a child-file generation.
-		row.WorkerID, row.RunID, row.CleanupStatus = worker.ID, worker.RunID, worker.CleanupStatus
+		row := directWorkerActivity(worker, cached, inbox[worker.ID])
+		if inbox != nil {
+			out = append(out, row)
+			continue
+		}
 		for _, m := range parent.WorkerMessages {
 			if m.To == worker.ID && !m.Delivered {
 				row.PendingMessages++
@@ -80,15 +80,33 @@ func (s *Store) collectWorkerActivities(ctx context.Context, parent Snapshot, in
 			}
 		}
 		row.OpenHelpTotal = len(row.OpenHelpIDs)
-		if inbox != nil {
-			counts := inbox[worker.ID]
-			row.PendingMessages = counts.PendingMessages
-			row.OpenHelpTotal = counts.OpenHelpTotal
-			row.OpenHelpIDs = append([]string(nil), counts.OpenHelpIDs...)
-		}
 		out = append(out, row)
 	}
 	return out
+}
+
+func (c *workerActivityCache) belongsTo(parentID, taskID string) bool {
+	return !c.deleted && c.parentID == parentID && c.taskID == taskID
+}
+
+// Parent inbox and cleanup may change without a child generation change.
+func directWorkerActivity(worker AgentWorker, cached *workerActivityCache, counts activityWorkerInbox) WorkerActivity {
+	row := WorkerActivity{Phase: "unavailable"}
+	if cached != nil {
+		row = cached.row
+		row.Tools = append([]string(nil), cached.row.Tools...)
+		row.Calls = append([]WorkerCallActivity(nil), cached.row.Calls...)
+		if cached.maxSeconds > 0 {
+			run := Run{Budget: Budget{MaxSeconds: cached.maxSeconds}, ElapsedMillis: cached.elapsedMillis, BudgetActiveSince: cached.activeSince}
+			remaining := max(int64(0), remainingBudget(&Snapshot{Run: run}).Milliseconds()/1000)
+			row.BudgetRemainingSeconds = &remaining
+		}
+	}
+	row.WorkerID, row.RunID, row.CleanupStatus = worker.ID, worker.RunID, worker.CleanupStatus
+	row.PendingMessages = counts.PendingMessages
+	row.OpenHelpTotal = counts.OpenHelpTotal
+	row.OpenHelpIDs = append([]string(nil), counts.OpenHelpIDs...)
+	return row
 }
 
 // Bounded display-only cache. Retain neither canonical snapshots nor event
@@ -97,6 +115,8 @@ const workerActivityCacheLimit = 128
 
 type workerActivityCache struct {
 	info                      os.FileInfo
+	state, runHash            [sha256.Size]byte
+	tree                      *workerTreeHeader
 	parentID, taskID          string
 	deleted                   bool
 	maxSeconds, elapsedMillis int64
@@ -134,34 +154,30 @@ func (s *Store) workerActivityContext(ctx context.Context, id string) (*workerAc
 		return nil, err
 	}
 	defer s.activityReadMu.Unlock()
+	// The same bounded cache serves expanded activity and the tree. SQLite
+	// telemetry can change the current run independently of semantic state.
+	s.workerActivityMu.Lock()
+	defer s.workerActivityMu.Unlock()
 	if s.sqlite {
-		tx, run, _, err := s.indexedSQLiteTransaction(ctx, id)
+		tx, run, key, err := s.indexedSQLiteTransaction(ctx, id)
 		if err != nil {
 			return nil, err
 		}
 		defer tx.Rollback()
+		runHash := sha256.Sum256(run)
+		if cached := s.workerActivities[id]; cached != nil && cached.state == key.state && cached.runHash == runHash {
+			return cached, nil
+		}
 		index, _, err := readSQLiteDisplayIndex(ctx, tx, id)
 		if err != nil {
 			return nil, err
 		}
-		v := index.view("worker")
-		v.fields["run"] = run
-		child, row, err := projectWorkerActivityFields(v.fields)
-		if err != nil {
-			return nil, err
-		}
-		if child.ID != id {
-			return nil, os.ErrNotExist
-		}
-		return &workerActivityCache{parentID: child.ParentRunID, taskID: child.ParentTaskID, deleted: child.Deleted, maxSeconds: child.Budget.MaxSeconds, elapsedMillis: child.ElapsedMillis, activeSince: child.BudgetActiveSince, row: row}, nil
+		index.Fields["run"] = run
+		return s.cacheWorkerActivity(id, index, &workerActivityCache{state: key.state, runHash: runHash})
 	}
 	if id == "" || strings.ContainsAny(id, `/\`) || id == "." || id == ".." {
 		return nil, os.ErrNotExist
 	}
-	// Separate from the Store's publication lock. Concurrent board requests
-	// share one cold decode, without delaying commits behind large histories.
-	s.workerActivityMu.Lock()
-	defer s.workerActivityMu.Unlock()
 	info, err := os.Stat(filepath.Join(s.root, id+".json"))
 	if err != nil {
 		delete(s.workerActivities, id)
@@ -183,15 +199,22 @@ func (s *Store) workerActivityContext(ctx context.Context, id string) (*workerAc
 	if err != nil {
 		return nil, err
 	}
-	v := index.view("worker")
-	child, row, err := projectWorkerActivityFields(v.fields)
+	return s.cacheWorkerActivity(id, index, &workerActivityCache{info: info})
+}
+
+func (s *Store) cacheWorkerActivity(id string, index *displayRecordIndex, cached *workerActivityCache) (*workerActivityCache, error) {
+	child, row, err := projectWorkerActivityFields(index.Fields)
 	if err != nil {
 		return nil, err
 	}
 	if child.ID != id {
 		return nil, os.ErrNotExist
 	}
-	cached := &workerActivityCache{info: info, parentID: child.ParentRunID, taskID: child.ParentTaskID, deleted: child.Deleted, maxSeconds: child.Budget.MaxSeconds, elapsedMillis: child.ElapsedMillis, activeSince: child.BudgetActiveSince, row: row}
+	cached.parentID, cached.taskID, cached.deleted = child.ParentRunID, child.ParentTaskID, child.Deleted
+	cached.maxSeconds, cached.elapsedMillis, cached.activeSince = child.Budget.MaxSeconds, child.ElapsedMillis, child.BudgetActiveSince
+	cached.row = row
+	// Missing tree-only metadata must not break legacy direct activity.
+	cached.tree = projectWorkerTreeHeader(index, child)
 	if s.workerActivities == nil {
 		s.workerActivities = map[string]*workerActivityCache{}
 	}
@@ -221,12 +244,13 @@ func projectWorkerActivityFields(fields map[string]json.RawMessage) (Run, Worker
 			switch name {
 			case "requests":
 				var h struct {
-					ID string `json:"id"`
+					ID        string    `json:"id"`
+					CreatedAt time.Time `json:"created_at"`
 				}
 				if err = json.Unmarshal(raw, &h); err != nil {
 					return Run{}, WorkerActivity{}, err
 				}
-				child.Requests = append(child.Requests, ModelRequest{ID: h.ID})
+				child.Requests = append(child.Requests, ModelRequest{ID: h.ID, CreatedAt: h.CreatedAt})
 			case "responses":
 				var h struct {
 					RequestID string    `json:"request_id"`
@@ -256,6 +280,11 @@ func projectWorkerActivity(child Snapshot) WorkerActivity {
 	run := child.Run
 	row := WorkerActivity{Available: true, RunStatus: run.Status, Phase: string(run.Status)}
 	row.Calls, row.CallTotal = projectToolActivity(child.Actions)
+	for _, request := range child.Requests {
+		if request.CreatedAt.After(row.lastActivityAt) {
+			row.lastActivityAt = request.CreatedAt
+		}
+	}
 	settled := map[string]bool{}
 	for _, response := range child.Responses {
 		settled[response.RequestID] = true
@@ -268,12 +297,27 @@ func projectWorkerActivity(child Snapshot) WorkerActivity {
 		row.Phase, row.RequestID = "model", child.Requests[len(child.Requests)-1].ID
 	}
 	for _, action := range child.Actions {
+		if action.StartedAt.After(row.lastActivityAt) {
+			row.lastActivityAt = action.StartedAt
+		}
 		if action.FinishedAt.After(row.LastToolResult) {
 			row.LastToolResult = action.FinishedAt
 		}
-		if active && (action.Status == "started" || action.Status == "running" || action.Status == "result_ready" || action.Status == "waiting_tool") {
+		inFlight := action.Status == "started" || action.Status == "running" || action.Status == "waiting_tool"
+		if active && (inFlight || action.Status == "result_ready") {
 			row.Tools = append(row.Tools, action.Name)
 		}
+		// The legacy tool list includes results awaiting commit; the bounded
+		// call preview can also omit an older wait that is still in flight.
+		if active && inFlight && action.Name == "worker_wait" {
+			row.waitingForWorkers = true
+		}
+	}
+	if row.LastModelResponse.After(row.lastActivityAt) {
+		row.lastActivityAt = row.LastModelResponse
+	}
+	if row.LastToolResult.After(row.lastActivityAt) {
+		row.lastActivityAt = row.LastToolResult
 	}
 	if len(row.Tools) > 0 {
 		row.Phase = "tool"

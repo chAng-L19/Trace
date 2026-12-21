@@ -87,6 +87,9 @@ function render(force=false){
   const html=measureUI('page-serialize',()=>renderPage(state)),changed=measureUI('page-reconcile',()=>redraw(state,html,force));if(changed!==false){mountResearchCatalog();mountExploration();bindMCPToggleTargets($('#page'),state.config);filterIntegrationCatalog();paintAttachments(state);if(state.config){syncReconFields(state.config);syncModelFields(state.config);if(state.page==='settings'&&state.settingTab==='provider')syncProviderCards()}}applyPending();providerProbe.sync();
   for(const form of document.querySelectorAll('#config-form,#mcp-form,#integration-form'))form.dataset.configRevision??=state.config?.revision||'';
   if(changed!==false)conversationHistory.bind();
+  if(state.workerActivityExpanded&&state.historyDetail&&(state.taskTab!=='activity'||!$('#workspace-workers'))){
+    state.workerActivityExpanded=false;subscribe();
+  }
   workerCapacity.paint();searchSourceProbe.sync();
   $('#event-seq').textContent=state.snap?.run.event_seq??'—';
   renderProviderLabel();
@@ -106,7 +109,7 @@ function applyPending(){
 async function saveConfig(next,quiet=false,options={}){const notice=scopedNotice();const result=await api('/config','PUT',next,{headers:configHeaders(options.revision??state.config?.revision)});searchSourceProbe.invalidate();providerProbe.saved(next,result.config);settingsLoader.saved(result.config,{...options,modelOnly:!!result.model_only});await loadSettings();if(!quiet)notice(result.cleanup_error?`配置已保存；旧连接清理异常：${result.cleanup_error}`:state.settingsError?'配置已保存；本页资源刷新失败，请重试':result.model_only?'模型配置已保存；新运行中未单独指定模型的角色继承默认，已有运行保留模型绑定，后续恢复读取该连接最新密钥。':'配置已保存；相关工具目录与连接状态已更新',!!result.cleanup_error||!!state.settingsError);return result}
 
 const dirtyRuns=new Set(),runLoads=new Map(),runViews=boundedCache(32),requestDetails=boundedCache(24,4*1024*1024),requestLoads=new Map(),runControllers=new Map();
-function cancelRunReads(){state.jointHistory?.controller.abort();state.jointHistory=null;workerCapacity.reset();delivery.close();conversationHistory.cancel();for(const controller of runControllers.values())controller.abort();runControllers.clear();runLoads.clear();for(const flight of requestLoads.values())flight.controller.abort();requestLoads.clear();dirtyRuns.clear();state.workspaceReadAt=undefined}
+function cancelRunReads(){state.jointHistory?.controller.abort();state.jointHistory=null;workerCapacity.reset();delivery.close();conversationHistory.cancel();for(const controller of runControllers.values())controller.abort();runControllers.clear();runLoads.clear();for(const flight of requestLoads.values())flight.controller.abort();requestLoads.clear();dirtyRuns.clear();state.workerTreeDirty=false;state.workspaceReadAt=undefined}
 let listLoad,paintFrame,listDirty=false;
 function paintSoon(){if(!paintFrame)paintFrame=setTimeout(()=>{paintFrame=null;if(state.page!=='history'||!state.historyDetail||state.taskTab!=='activity'||!state.snap)return;const element=document.querySelector('.conversation'),start=uiNow(),patch=measureUI('stream-serialize',()=>conversationPreview(state.snap,{lazy:true}));measureUI('stream-reconcile',()=>{if(!patchConversationPreview(element,patch))patchLive(element,conversation(state.snap,{lazy:true}))});performanceSample('stream-paint',start,{sequence:state.snap.run.event_seq});const seq=$('#event-seq');if(seq)seq.textContent=state.snap.run.event_seq},50)}
 async function refreshList(invalidate=false){
@@ -118,23 +121,60 @@ async function refreshList(invalidate=false){
   listLoad=(async()=>{while(listDirty){listDirty=false;try{const all=await api('/runs?include_archived=true&include_deleted=true');if(listDirty)continue;state.runs=all.filter(r=>!r.deleted);state.hiddenRuns=all.filter(r=>r.deleted);state.runsLoaded=true;state.listError='';if(!state.historyDetail)connection('工作台已连接',true);paint()}catch(error){if(listDirty)continue;state.listError=error.message;state.runsLoaded=true;paint();throw error}}})().finally(()=>listLoad=null);
   return listLoad;
 }
-async function refreshRun(id=state.selected){
+async function refreshRun(id=state.selected,{ownershipCheck=false}={}){
   if(!id)return;
+  let failedTreeRefresh=false;
+  let reuseWorkers=ownershipCheck&&!dirtyRuns.has(id)&&!state.workerTreeDirty&&state.snap?.worker_tree!==undefined;
   dirtyRuns.add(id);
   if(runLoads.has(id))return runLoads.get(id);
   const work=(async()=>{
     while(dirtyRuns.delete(id)){
       const rev=revision,tab=state.taskTab||'activity',controller=new AbortController();runControllers.set(id,controller);let snap;
-      try{snap=await workerCapacity.foreground(()=>api('/runs/'+id+'?view=workspace&tab='+encodeURIComponent(tab)+(tab==='activity'?'&activity=true'+(state.workerActivityExpanded?'':'&workers=false'):''),'GET',undefined,{signal:controller.signal}))}catch(error){if(state.selected!==id||rev!==revision)return;if(controller.signal.aborted){if(tab!==(state.taskTab||'activity')){dirtyRuns.add(id);continue}return}throw error}finally{if(runControllers.get(id)===controller)runControllers.delete(id)}
+      const expanded=tab==='activity'&&state.workerActivityExpanded&&id===state.selected;
+      const owner=expanded?source:null,treeChange=expanded&&state.workerTreeDirty;
+      // A connected ownership check only needs the parent. A dirty pass or
+      // disconnected fallback still reads the complete expanded projection.
+      const keepWorkers=expanded&&reuseWorkers;
+      reuseWorkers=false;
+      if(expanded)state.workerTreeDirty=false;
+      const activity=tab==='activity'?'&activity=true'+(expanded&&!keepWorkers?'':'&workers=false'):'';
+      try{
+        snap=await workerCapacity.foreground(()=>api('/runs/'+id+'?view=workspace&tab='+encodeURIComponent(tab)+activity,'GET',undefined,{signal:controller.signal}));
+      }catch(error){
+        if(state.selected!==id||rev!==revision)return;
+        if(controller.signal.aborted){if(tab!==(state.taskTab||'activity'))dirtyRuns.add(id);continue}
+        if(treeChange){
+          if(source!==owner||dirtyRuns.has(id))continue;
+          failedTreeRefresh=true;
+        }
+        throw error;
+      }finally{if(runControllers.get(id)===controller)runControllers.delete(id)}
       if(state.selected!==id||rev!==revision)return;
       if(tab!==(state.taskTab||'activity')){dirtyRuns.add(id);continue}
-      if(controller.signal.aborted)return;
+      if(controller.signal.aborted)continue;
+      if(tab==='activity'&&(!state.workerActivityExpanded||expanded&&owner!==source)){
+        delete snap.worker_activity;delete snap.worker_tree;
+      }else if(keepWorkers){
+        snap.worker_activity=state.snap.worker_activity;snap.worker_tree=state.snap.worker_tree;
+        snap.workerTreeReadAt=state.snap.workerTreeReadAt;
+        snap.workerTreeReadFailed=state.snap.workerTreeReadFailed;
+      }else if(snap.worker_tree){
+        snap.workerTreeReadAt=new Date().toISOString();
+      }
       snap.childPreviews=state.snap?.childPreviews;state.snap=conversationHistory.refresh(mergePreview(snap,state.snap),state.snap);state.runLoading=false;state.runError='';state.workspaceReadAt=uiNow();
       // Subscribe from the first accepted committed watermark; dirty follow-up
       // reads must not hold the live connection behind another workspace GET.
       if(state.historyDetail&&!source)subscribe();render();
     }
-  })().catch(error=>{if(runLoads.get(id)===work&&state.selected===id){state.runLoading=false;state.runError=error.message;render()}throw error}).finally(()=>{if(runLoads.get(id)===work)runLoads.delete(id)});
+  })().catch(error=>{
+    if(runLoads.get(id)===work&&state.selected===id){
+      state.runLoading=false;
+      if(failedTreeRefresh)state.snap.workerTreeReadFailed=true;
+      else state.runError=error.message;
+      render();
+    }
+    throw error;
+  }).finally(()=>{if(runLoads.get(id)===work)runLoads.delete(id)});
   runLoads.set(id,work);return work;
 }
 async function refresh(){const notice=scopedNotice();
@@ -151,15 +191,35 @@ async function loadCatalog(invalidate=false){
 function forgetDeletedRun(id){if(state.selected===id)cancelRunReads();runViews.delete(id);dirtyRuns.delete(id);for(const key of requestDetails.keys())if(key.startsWith(id+':'))requestDetails.delete(key);if(state.selected!==id)return;revision++;source?.close();source=null;clearTimeout(refreshTimer);refreshTimer=null;state.eventHistory=null;state.eventHistoryRequest=(state.eventHistoryRequest||0)+1;state.selected='';state.snap=null;state.historyDetail=false;sessionStorage.removeItem('trace.run')}
 const btnCatalogBack=entry=>`<button type="button" class="small" data-action="catalog-detail" data-run="${esc(entry.run_id)}" data-id="${esc(entry.evidence.id)}">← 返回证据详情</button>`;
 function subscribe(){
+  const replacing=!!source,reschedule=refreshTimer&&dirtyRuns.has(state.selected);
   source?.close();source=null;clearTimeout(refreshTimer);refreshTimer=null;state.lastSeq=state.snap?.run.event_seq||0;
+  state.workerTreeDirty=false;
   if(!state.selected||!state.historyDetail)return;
-  const selected=state.selected;
-  const subscription=source=new EventSource(`/api/runs/${selected}/events?after=${state.lastSeq}`);
-  workerCapacity.refresh();
-  source.onopen=()=>{if(source===subscription)connection('工作台 · 实时订阅',true)};
-  source.onerror=()=>{if(source===subscription){state.workspaceReadAt=undefined;connection('工作台重连中',false)}};
-  source.addEventListener('trace',event=>{
-    if(source!==subscription||state.selected!==selected||!state.historyDetail)return;
+  const selected=state.selected,tree=state.taskTab==='activity'&&state.workerActivityExpanded;
+  const subscription=source=new EventSource(`/api/runs/${selected}/events?after=${state.lastSeq}${tree?'&worker_tree=true':''}`);
+  const current=()=>source===subscription&&state.selected===selected&&state.historyDetail;
+  if(!replacing)workerCapacity.refresh();
+  function scheduleRead(){
+    if(refreshTimer)return;
+    refreshTimer=setTimeout(()=>{
+      if(!current())return;
+      refreshTimer=null;
+      if(dirtyRuns.has(selected)||state.workerTreeDirty&&!document.hidden)refreshRun(selected).catch(()=>{});
+    },180);
+  }
+  // Tree signals have no Run sequence. Read once after the stream opens
+  // (including reconnect), then coalesce invalidations with parent events.
+  function invalidateTree(){
+    if(!current()||state.taskTab!=='activity'||!state.workerActivityExpanded)return;
+    state.workerTreeDirty=true;
+    if(!document.hidden)scheduleRead();
+  }
+  if(reschedule)scheduleRead();
+  if(tree)subscription.addEventListener('worker_tree_invalidated',invalidateTree);
+  subscription.onopen=()=>{if(!current())return;connection('工作台 · 实时订阅',true);if(tree)invalidateTree()};
+  subscription.onerror=()=>{if(current()){state.workspaceReadAt=undefined;connection('工作台重连中',false)}};
+  subscription.addEventListener('trace',event=>{
+    if(!current())return;
     const received=uiNow();let item;try{item=measureUI('sse-parse',()=>JSON.parse(event.data))}catch{connection('实时帧解析失败，正在核对',false);refreshRun(selected).catch(()=>{});return}
     if(item.sequence<=state.lastSeq)return;state.lastSeq=item.sequence;
     // A workspace read can overtake SSE delivery. Its committed watermark
@@ -167,7 +227,7 @@ function subscribe(){
     if(!measureUI('sse-project',()=>projectEvent(state.snap,item)))return;performanceSample('sse-receive',received,{sequence:item.sequence,bytes:event.data.length});paintSoon();
     if(!isPreviewEvent(item)){
       dirtyRuns.add(selected);
-      if(!refreshTimer)refreshTimer=setTimeout(()=>{refreshTimer=null;if(dirtyRuns.has(selected))refreshRun(selected).catch(()=>{})},180);
+      scheduleRead();
       if(/^run_|^worker_(started|finished)$/.test(item.type))refreshList(true).catch(()=>{});
       if(/^worker_(started|finished|resumed|cancel_requested|yielded|interrupted|lease_expired|capacity_updated)$|^task_(claimed|completed|failed|released)$|^plan_/.test(item.type))workerCapacity.refresh();
     }
@@ -484,12 +544,21 @@ document.addEventListener('toggle',e=>{const el=e.target;
   if(el.matches?.('[data-worker-activity]')){
     if(el.isConnected===false||!state.historyDetail||state.taskTab!=='activity'||!state.snap||state.workerActivityExpanded===el.open)return;
     state.workerActivityExpanded=el.open;
-    // Native redraw restores disclosures too; only a changed open state asks
-    // for child details. Reuse workspace single-flight, abort and SSE guards.
-    if(el.open&&state.snap.projection==='activity'){const notice=scopedNotice();refreshRun().catch(error=>notice(error.message,true,false))}return;
+    // Replace, never fan out, the mounted Run's stream. Its open handler
+    // orders the first read after subscription so descendant changes cannot slip by.
+    subscribe();
+    if(!el.open){
+      delete state.snap.worker_tree;delete state.snap.worker_activity;
+      delete state.snap.workerTreeReadAt;delete state.snap.workerTreeReadFailed;
+      render();
+    }
+    return;
   }
   if(!el.matches?.('[data-lazy-tool]')||!el.open||!state.snap)return;const body=measureUI('tool-detail-serialize',()=>toolDisclosureBody(el,state.snap));if(body!==null)patchLive(el.querySelector('.tool-body'),body)
 },true);
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&state.workerTreeDirty&&!refreshTimer&&state.historyDetail&&state.taskTab==='activity'&&state.workerActivityExpanded)refreshRun().catch(()=>{});
+});
 document.addEventListener('click',async e=>{
   if(e.target.closest('a[data-page="history"]')){cancelRunReads();source?.close();source=null;clearTimeout(refreshTimer);refreshTimer=null;navigation++;state.page='history';state.historyDetail=false;render()}
   const el=e.target.closest('[data-action]');if(!el)return;e.preventDefault();const key=operationKey(el);if(el.disabled||pending.has(key))return;
@@ -573,4 +642,4 @@ async function boot(){
 // Reuse the accepted read for this interval; semantic invalidations stay eager.
 // Web ownership can end after the last durable event, so an open SSE alone
 // cannot keep a stale execution_active=true projection fresh forever.
-setInterval(()=>{if(document.hidden)return;if(!state.historyDetail||!state.selected)refreshList().catch(()=>{});else if(!state.runLoading&&!runLoads.has(state.selected)&&(state.workspaceReadAt===undefined||uiNow()-state.workspaceReadAt>=5000)&&(!source||source.readyState!==EventSource.OPEN||state.snap?.run.execution_active===true))refreshRun().catch(()=>{})},5000);
+setInterval(()=>{if(document.hidden)return;if(!state.historyDetail||!state.selected)refreshList().catch(()=>{});else if(!state.runLoading&&!runLoads.has(state.selected)&&(state.workspaceReadAt===undefined||uiNow()-state.workspaceReadAt>=5000)&&(!source||source.readyState!==EventSource.OPEN||state.snap?.run.execution_active===true))refreshRun(state.selected,{ownershipCheck:source?.readyState===EventSource.OPEN}).catch(()=>{})},5000);

@@ -76,6 +76,32 @@ func readActivityFieldsIndexed(source interface {
 			}
 		}()
 		r.through = d.InputOffset() + activityProjectionMaxBytes
+		// Keep just the last dated milestone in the disposable display index.
+		// Older indexes omit it; never backfill progress from Run.UpdatedAt.
+		if index != nil && (name == "worker_checkpoint" || name == "checks" || name == "findings") {
+			readStamp := func() error {
+				r.through = d.InputOffset() + activityProjectionMaxBytes
+				var stamp struct {
+					CreatedAt time.Time `json:"created_at"`
+					UpdatedAt time.Time `json:"updated_at"`
+				}
+				if err := d.Decode(&stamp); err != nil {
+					return err
+				}
+				at := stamp.CreatedAt
+				if name == "findings" {
+					at = stamp.UpdatedAt
+				}
+				if !at.IsZero() && (index.index.ProgressAt == nil || at.After(*index.index.ProgressAt)) {
+					index.index.ProgressAt = &at
+				}
+				return nil
+			}
+			if name == "worker_checkpoint" {
+				return readStamp()
+			}
+			return readJSONArray(d, readStamp, nil)
+		}
 		if index != nil && name == "events" {
 			start := d.InputOffset()
 			var row workspaceIndexHeader

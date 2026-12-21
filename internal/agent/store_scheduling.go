@@ -8,21 +8,27 @@ import (
 type schedulingSubscription struct {
 	through int
 	readers map[chan struct{}]struct{}
+	display workerTreeSubscribers
+}
+
+func (s *Store) schedulingEntryLocked(id string) *schedulingSubscription {
+	if s.scheduling == nil {
+		s.scheduling = map[string]*schedulingSubscription{}
+	}
+	entry := s.scheduling[id]
+	if entry == nil {
+		entry = &schedulingSubscription{readers: map[chan struct{}]struct{}{}}
+		s.scheduling[id] = entry
+	}
+	return entry
 }
 
 // A coalesced hint, never a second task queue. Callers subscribe before Observe
 // and retain polling for commits made by a different process.
 func (s *Store) SubscribeScheduling(id string) (<-chan struct{}, func()) {
 	s.eventViewMu.Lock()
-	if s.scheduling == nil {
-		s.scheduling = map[string]*schedulingSubscription{}
-	}
-	entry := s.scheduling[id]
-	created := entry == nil
-	if entry == nil {
-		entry = &schedulingSubscription{readers: map[chan struct{}]struct{}{}}
-		s.scheduling[id] = entry
-	}
+	entry := s.schedulingEntryLocked(id)
+	created := len(entry.readers) == 0
 	changed := make(chan struct{}, 1)
 	entry.readers[changed] = struct{}{}
 	s.eventViewMu.Unlock()
@@ -42,7 +48,10 @@ func (s *Store) SubscribeScheduling(id string) (<-chan struct{}, func()) {
 			defer s.eventViewMu.Unlock()
 			delete(entry.readers, changed)
 			if len(entry.readers) == 0 {
-				delete(s.scheduling, id)
+				entry.through = 0
+				if len(entry.display.readers) == 0 {
+					delete(s.scheduling, id)
+				}
 			}
 		})
 	}
@@ -67,6 +76,12 @@ func (s *Store) notifySchedulingCommit(id string, events []Event, through int) {
 	defer s.eventViewMu.Unlock()
 	entry := s.scheduling[id]
 	if entry == nil {
+		return
+	}
+	if len(entry.display.readers) != 0 {
+		entry.display.notify(events, through)
+	}
+	if len(entry.readers) == 0 {
 		return
 	}
 	wake := false

@@ -1,5 +1,6 @@
 import {timelinePanel,eventActionButton} from './event-timeline.js';
 import {directRunningWorkers,occupiedWorkerCount,canPauseRun,esc,btn,status,label,empty,json,when} from './ui.js';
+import {runPhase} from './worker-progress.js';
 import {workerSummary} from './workers.js';
 import {conversation,conversationPagination} from './conversation.js';
 import {eventLabel} from './event-labels.js';
@@ -37,10 +38,8 @@ function instructionForm(s){
 
 function progressSummary(s){
   const snap=s.snap,r=snap.run,queue=pendingMessages(snap);
-  const latest=(snap.requests||[]).at(-1),call=(snap.actions||[]).findLast(a=>['started','running','waiting_tool'].includes(a.status));
-  const phase=!['running','waiting_tool'].includes(r.status)?label(r.status):r.execution_active===false?'当前未在工作台运行；点击“恢复运行”继续处理。':call?'工具执行 · '+(call.local_name||call.name):latest&&!(snap.responses||[]).some(response=>response.request_id===latest.id)?'模型正在生成':label(r.status);
   return `<section class="run-live-status">
-    <div class="section-label">当前进度</div><p class="run-phase">${esc(phase)}</p>${reportDeliveryNotice(snap)}
+    <div class="section-label">当前进度</div><p class="run-phase">${esc(runPhase(snap))}</p>${reportDeliveryNotice(snap)}
     <dl class="key-values progress-metrics">
       <dt>整树有效占槽 / 上限</dt><dd data-worker-tree-capacity title="${esc(s.workerCapacity?.root_id||r.id)}">读取中</dd>
       <dt class="capacity-time">最近读取</dt><dd data-worker-tree-read-at>—</dd>

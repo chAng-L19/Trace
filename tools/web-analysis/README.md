@@ -6,7 +6,7 @@ REA 6.4.0 的 JavaScript/web/Electron 实现子集，作为 Trace 现有 JSONL �
 浏览器 SDK 固定为 `cloakbrowser@0.6.4`，参考 CloakHQ/CloakBrowser commit `b1a00eda61efe71da2a1a38831fa6fe861f5d91d`。包装器 MIT 与二进制许可证分别保留在 `CLOAKBROWSER-LICENSE`、`CLOAKBROWSER-BINARY-LICENSE.md`。
 这不是 REA 安装器、REA `--scope` 包装或第二个 Agent Runtime。
 
-运行平台为 Linux，Node 22.19+ 或 24.11+。构建、测试只在项目指定服务器执行：
+运行平台为 Linux，Node 22.19+ 或 24.11+。维护构建与回归只在 GitHub PR Actions 执行；下面列出 CI 使用的命令：
 
 ```sh
 cd tools/web-analysis
@@ -73,3 +73,7 @@ printf '%s\n' '{"input_path":"/absolute/app-directory"}' | node dist/trace-cli.j
 直接 npm 依赖均固定版本。`playwright-core@1.58.2` 保留为 CloakBrowser SDK 的协议依赖、现有 CDP 连接与 Electron 专用宿主，不暴露独立 Playwright 浏览器启动入口，不宣称零 Playwright 依赖。Babel 解析器/类型、Zod、ASAR、trace-mapping、parse5、CloakBrowser、ws、ZIP/XML/HAR/AJV、canonicalize、jsonc-parser、lossless-json、semver 是选定子集的实际依赖；没有 MCP SDK、REA UI、PTY、Git 或 native 分析引擎依赖。各包许可证由安装包自带保留。
 
 回归：移植 57 个上游测试文件，涵盖静态语义、Electron 静态边界、图/版本/源码映射、HAR、脚本捕获与 PNG 比较；另有 JSONL 目录/真实 worker/错误/防覆盖集成测试。活体浏览器与 Electron 验收需要服务器可执行文件和测试应用；单元测试通过不等于该活体能力已验收。
+
+### 编译期类型边界
+
+`tsconfig.typecheck.json` 对所选生产源码启用严格无输出检查，`types/` 仅声明被裁剪上游模块中仍由 `import type` 使用的契约，不产生 JavaScript，也不恢复 REA runtime。失效的 native／Hopper 错误部分观测引用已移除；仍用于所选工具的 Web／进程部分观测类型保持明确区分。新增 TypeScript 与 `@types/*` 均是精确锁定的开发依赖，已有生产依赖保持原锁文件节点。

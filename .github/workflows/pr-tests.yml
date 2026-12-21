@@ -41,6 +41,13 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}/runtime/site-packages
         run: python scripts/regression.py --output "$RUNNER_TEMP/trace-go-regression" --skip '^(TestExecRecoveryProcessGroupCrashNoReplay|TestProcessResource.*)$'
+      - name: Descendant progress and model-wakeup isolation (repeated race regression)
+        if: ${{ !cancelled() }}
+        env:
+          PYTHONPATH: ${{ github.workspace }}/runtime/site-packages
+        run: |
+          set -o pipefail
+          go test -race ./internal/agent ./internal/web -run '^(TestWorkerTree|TestWorkerWaitIgnoresOrdinaryActivity$)' -count=10 -timeout=5m -v 2>&1 | tee "$RUNNER_TEMP/trace-worker-tree-race.log"
       - name: MCP initialization pause cleanup (repeated race regression)
         if: ${{ !cancelled() }}
         env:
@@ -84,6 +91,7 @@ jobs:
           name: go-regression-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/trace-mcp-initialize-race.log
+            ${{ runner.temp }}/trace-worker-tree-race.log
             ${{ runner.temp }}/trace-go-regression/*.log
             ${{ runner.temp }}/trace-go-regression/results.json
             ${{ runner.temp }}/trace-proc-agent/*.log

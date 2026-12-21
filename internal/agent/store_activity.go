@@ -17,6 +17,7 @@ type ActivityProjection struct {
 	MessagesPage    MessagePage
 	Totals          map[string]int
 	WorkerInbox     map[string]activityWorkerInbox
+	SettledWorkers  []workerTreeEdge `json:",omitempty"`
 	HelpRequests    []WorkerHelp
 	MessagePreviews map[string]DisplayMessagePreview
 }
@@ -180,11 +181,55 @@ func activityArray(fields map[string]json.RawMessage, name string) ([]snapshotJS
 	return rows, err
 }
 
+// Correlate help across the whole inbox, not just the last visible messages.
+// Only the selected Run needs bodies for its open help previews.
+func activityInbox(rows []snapshotJSON, bodies map[string]snapshotJSON) (map[string]activityWorkerInbox, []WorkerHelp, int, error) {
+	inbox := make(map[string]activityWorkerInbox)
+	open := 0
+	inboxHeaders := make([]WorkerMessage, 0, len(rows))
+	for _, raw := range rows {
+		var h struct {
+			WorkerMessage
+			Content snapshotJSON `json:"content"`
+		}
+		if e := json.Unmarshal(raw, &h); e != nil {
+			return nil, nil, 0, e
+		}
+		m := h.WorkerMessage
+		inboxHeaders = append(inboxHeaders, m)
+		if bodies != nil {
+			bodies[m.ID] = raw
+		}
+		if !m.Delivered {
+			row := inbox[m.To]
+			row.PendingMessages++
+			inbox[m.To] = row
+		}
+	}
+	helps := WorkerHelps(inboxHeaders)
+	for _, help := range helps {
+		if help.ResolutionID != "" {
+			continue
+		}
+		open++
+		for _, who := range []string{help.Message.From, help.Message.To} {
+			row := inbox[who]
+			row.OpenHelpTotal++
+			row.OpenHelpIDs = append(row.OpenHelpIDs, help.Message.ID)
+			if len(row.OpenHelpIDs) > 20 {
+				row.OpenHelpIDs = row.OpenHelpIDs[len(row.OpenHelpIDs)-20:]
+			}
+			inbox[who] = row
+		}
+	}
+	return inbox, helps, open, nil
+}
+
 func buildActivityPage(fields map[string]json.RawMessage, records *activityRecords, query MessagePageQuery, mode string) (ActivityProjection, error) {
 	if mode == "planner" {
 		return buildPlannerDisplay(fields)
 	}
-	p := ActivityProjection{Totals: map[string]int{}, WorkerInbox: map[string]activityWorkerInbox{}}
+	p := ActivityProjection{Totals: map[string]int{}}
 	s := &p.Snapshot
 	for _, item := range []struct {
 		name   string
@@ -252,42 +297,14 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 		chains[h.Run+"/"+h.ID+"/"+h.Hash] = true
 	}
 	p.Totals["evidence_chains"] = len(chains)
-	// Count the complete inbox before taking the body window. Help correlation
-	// needs identities/participants, not every historical message's content.
-	inboxHeaders := make([]WorkerMessage, 0, len(arrays["worker_messages"]))
 	inboxRaw := map[string]snapshotJSON{}
-	for _, raw := range arrays["worker_messages"] {
-		var h struct {
-			WorkerMessage
-			Content snapshotJSON `json:"content"`
-		}
-		if e := json.Unmarshal(raw, &h); e != nil {
-			return p, e
-		}
-		m := h.WorkerMessage
-		inboxHeaders = append(inboxHeaders, m)
-		inboxRaw[m.ID] = raw
-		if !m.Delivered {
-			row := p.WorkerInbox[m.To]
-			row.PendingMessages++
-			p.WorkerInbox[m.To] = row
-		}
+	inbox, helps, open, err := activityInbox(arrays["worker_messages"], inboxRaw)
+	if err != nil {
+		return p, err
 	}
-	helps := WorkerHelps(inboxHeaders)
-	for _, help := range helps {
-		if help.ResolutionID != "" {
-			continue
-		}
-		p.Totals["open_help"]++
-		for _, who := range []string{help.Message.From, help.Message.To} {
-			row := p.WorkerInbox[who]
-			row.OpenHelpTotal++
-			row.OpenHelpIDs = append(row.OpenHelpIDs, help.Message.ID)
-			if len(row.OpenHelpIDs) > 20 {
-				row.OpenHelpIDs = row.OpenHelpIDs[len(row.OpenHelpIDs)-20:]
-			}
-			p.WorkerInbox[who] = row
-		}
+	p.WorkerInbox = inbox
+	if open > 0 {
+		p.Totals["open_help"] = open
 	}
 	// Keep the latest open help bodies separately from the latest inbox window.
 	for i := len(helps) - 1; i >= 0 && len(p.HelpRequests) < 20; i-- {
@@ -385,6 +402,10 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 	for _, w := range workers {
 		if w.Status == "running" || w.Status == "starting" || w.Status == "cancelling" || w.Status == "paused" || w.Status == "uncertain" || w.Status == "failed" || w.CleanupStatus != "completed" {
 			s.Workers = append(s.Workers, w)
+		} else if mode == "activity" {
+			// The direct panel omits settled rows. Keep their links, not their
+			// error bodies, so the tree can still reach their descendants.
+			p.SettledWorkers = append(p.SettledWorkers, workerLink(w))
 		}
 	}
 	headers := make([]activityMessage, len(arrays["messages"]))
