@@ -15,15 +15,15 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
         with:
           go-version: '1.27.3'
           cache: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: '3.12'
           cache: pip
@@ -72,14 +72,14 @@ jobs:
           printf '%s\n' "${{ github.event.pull_request.head.sha }}" > pr-head.txt
           git -C "$GITHUB_WORKSPACE" rev-parse HEAD > tested-commit.txt
       - name: Upload tested Linux binary
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: trace-linux-amd64
           path: ${{ runner.temp }}/trace-release/
           retention-days: 30
       - name: Upload Go test logs
         if: ${{ always() }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: go-regression-${{ github.run_attempt }}
           path: |
@@ -97,9 +97,32 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
       - name: Node tests
         run: node --test internal/web/*_test.mjs
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version: '1.27.3'
+          cache: true
+      - name: Native Windows MCP and text utilities
+        shell: pwsh
+        run: |
+          go test -json ./internal/mcp ./internal/textutil -count=1 -timeout=5m 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/trace-windows-tests.log"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload native Windows test logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-regression-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/trace-windows-tests.log
+          retention-days: 30
+          if-no-files-found: error

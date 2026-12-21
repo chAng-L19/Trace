@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,7 +21,9 @@ func methodClient(t *testing.T, caps map[string]any, handler func(http.ResponseW
 			return
 		}
 		var rpc request
-		if err := json.NewDecoder(r.Body).Decode(&rpc); err != nil {
+		decoder := json.NewDecoder(r.Body)
+		decoder.UseNumber()
+		if err := decoder.Decode(&rpc); err != nil {
 			t.Error(err)
 			return
 		}
@@ -179,6 +182,49 @@ func TestMethodPaginationArgumentsAndRawResults(t *testing.T) {
 	}
 	if len(calls) != 8 {
 		t.Fatalf("calls=%v", calls)
+	}
+}
+
+func TestMethodArgumentsPreserveNumbers(t *testing.T) {
+	for _, progress := range []bool{false, true} {
+		name := "ordinary"
+		if progress {
+			name = "with progress"
+		}
+		t.Run(name, func(t *testing.T) {
+			var calls atomic.Int32
+			arguments := json.RawMessage(`{"uri":"fixture://numbers","integer":9007199254740993,"negative":-9007199254740993,"extension":{"values":[18446744073709551615,1.234567890123456789e+30]},"_meta":{"fixture":"retained"}}`)
+			c := methodClient(t, map[string]any{"resources": map[string]any{}}, func(w http.ResponseWriter, _ *http.Request, rpc request) {
+				calls.Add(1)
+				params := rpc.Params.(map[string]any)
+				if params["integer"] != json.Number("9007199254740993") || params["negative"] != json.Number("-9007199254740993") {
+					t.Errorf("integer arguments changed: %+v", params)
+				}
+				values := params["extension"].(map[string]any)["values"].([]any)
+				if values[0] != json.Number("18446744073709551615") || values[1] != json.Number("1.234567890123456789e+30") {
+					t.Errorf("nested numbers changed: %+v", values)
+				}
+				meta := params["_meta"].(map[string]any)
+				if progress {
+					if meta["progressToken"] != json.Number(fmt.Sprint(rpc.ID)) {
+						t.Errorf("progress token missing: %+v", meta)
+					}
+				} else if meta["fixture"] != "retained" {
+					t.Errorf("metadata changed: %+v", meta)
+				}
+				writeResponse(w, rpc.ID, map[string]any{"contents": []any{map[string]string{"uri": "fixture://numbers", "text": "ok"}}})
+			})
+			var result Result
+			var err error
+			if progress {
+				result, err = c.CallMethodWithProgress(context.Background(), "resources/read", arguments, func(Progress) {})
+			} else {
+				result, err = c.CallMethod(context.Background(), "resources/read", arguments)
+			}
+			if err != nil || !strings.Contains(result.Text(), "ok") || calls.Load() != 1 {
+				t.Fatalf("result=%+v err=%v calls=%d", result, err, calls.Load())
+			}
+		})
 	}
 }
 
