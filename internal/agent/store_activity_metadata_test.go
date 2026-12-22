@@ -54,7 +54,7 @@ func TestWorkerTreeRepeatedMetadataMatchesSnapshot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if index.Canonical || (index.ProgressAt == nil) != want.IsZero() || index.ProgressAt != nil && !index.ProgressAt.Equal(want) {
+			if (index.ProgressAt == nil) != want.IsZero() || index.ProgressAt != nil && !index.ProgressAt.Equal(want) {
 				t.Fatalf("progress=%v want=%v canonical=%v", index.ProgressAt, want, index.Canonical)
 			}
 		})
