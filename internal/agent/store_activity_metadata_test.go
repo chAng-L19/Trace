@@ -17,18 +17,22 @@ import (
 func TestWorkerTreeRepeatedMetadataMatchesSnapshot(t *testing.T) {
 	at := time.Unix(1700000000, 0).UTC().Format(time.RFC3339)
 	later := time.Unix(1700000010, 0).UTC().Format(time.RFC3339)
-	for _, fields := range []string{
-		fmt.Sprintf(`"checks":[{"created_at":%q}],"check\u017f":[]`, at),
-		fmt.Sprintf(`"findings":[{"updated_at":%q}],"f\u0130ndings":[]`, at),
-		fmt.Sprintf(`"checks":[{"created_at":%q}],"checks":[]`, at),
-		fmt.Sprintf(`"findings":[{"updated_at":%q}],"findings":[{"updated_at":%q}]`, later, at),
-		fmt.Sprintf(`"checks":[{"created_at":%q}],"CHECKS":[{}]`, at),
-		fmt.Sprintf(`"worker_checkpoint":{"created_at":%q},"worker_checkpoint":null`, at),
-		fmt.Sprintf(`"worker_checkpoint":{"created_at":%q},"worker_checkpoint":{}`, at),
-		fmt.Sprintf(`"findings":[{"updated_at":%q}],"findings":null,"findings":[{}]`, at),
-		fmt.Sprintf(`"checks":[{"created_at":%q},{"created_at":%q}],"checks":[{}],"checks":[{},{}]`, at, later),
-		fmt.Sprintf(`"checks":[{"created_at":%q}],"checks":[],"findings":[{"updated_at":%q}]`, later, at),
+	for _, tc := range []struct {
+		fields    string
+		canonical bool
+	}{
+		{fmt.Sprintf(`"checks":[{"created_at":%q}],"check\u017f":[]`, at), false},
+		{fmt.Sprintf(`"findings":[{"updated_at":%q}],"f\u0130ndings":[]`, at), true},
+		{fmt.Sprintf(`"checks":[{"created_at":%q}],"checks":[]`, at), false},
+		{fmt.Sprintf(`"findings":[{"updated_at":%q}],"findings":[{"updated_at":%q}]`, later, at), false},
+		{fmt.Sprintf(`"checks":[{"created_at":%q}],"CHECKS":[{}]`, at), false},
+		{fmt.Sprintf(`"worker_checkpoint":{"created_at":%q},"worker_checkpoint":null`, at), false},
+		{fmt.Sprintf(`"worker_checkpoint":{"created_at":%q},"worker_checkpoint":{}`, at), false},
+		{fmt.Sprintf(`"findings":[{"updated_at":%q}],"findings":null,"findings":[{}]`, at), false},
+		{fmt.Sprintf(`"checks":[{"created_at":%q},{"created_at":%q}],"checks":[{}],"checks":[{},{}]`, at, later), false},
+		{fmt.Sprintf(`"checks":[{"created_at":%q}],"checks":[],"findings":[{"updated_at":%q}]`, later, at), false},
 	} {
+		fields := tc.fields
 		t.Run(fields, func(t *testing.T) {
 			raw := []byte(`{"run":{"id":"source"},` + fields + `}`)
 			var full Snapshot
@@ -54,7 +58,7 @@ func TestWorkerTreeRepeatedMetadataMatchesSnapshot(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if (index.ProgressAt == nil) != want.IsZero() || index.ProgressAt != nil && !index.ProgressAt.Equal(want) {
+			if index.Canonical != tc.canonical || (index.ProgressAt == nil) != want.IsZero() || index.ProgressAt != nil && !index.ProgressAt.Equal(want) {
 				t.Fatalf("progress=%v want=%v canonical=%v", index.ProgressAt, want, index.Canonical)
 			}
 		})
