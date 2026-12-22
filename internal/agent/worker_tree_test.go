@@ -93,7 +93,7 @@ func TestWorkerTreeProjection(t *testing.T) {
 				t.Fatalf("descendant activity leaked into parent: %+v", nodes[0].WorkerTreeProgress)
 			}
 			row := nodes[1]
-			if row.ParentRunID != child || row.SourceRunID != leaf || row.WorkerID != "w" || row.TaskID != "t" || row.Visit != 2 || !slices.Equal(row.Path, []string{root, child, leaf}) {
+			if row.ParentRunID != child || row.SourceRunID != leaf || row.WorkerID != "w" || row.TaskID != "t" || row.ParentVisit != 2 || !slices.Equal(row.Path, []string{root, child, leaf}) {
 				t.Fatalf("wrong ancestry: %+v", row)
 			}
 			if row.Phase != "model" || row.PendingMessages != 45 || row.OpenHelpTotal != 1 || row.SourceEventSequence != stored.Run.EventSeq ||
@@ -234,5 +234,52 @@ func TestWorkerTreeWaitingForWorkers(t *testing.T) {
 				t.Fatal("legacy direct tools lost a pending result")
 			}
 		})
+	}
+}
+
+func TestWorkerTreeResultReadyPhase(t *testing.T) {
+	for _, backend := range []string{"json", "sqlite"} {
+		for _, tc := range []struct {
+			name   string
+			status Status
+			calls  []string
+			want   string
+			wait   bool
+		}{
+			{"ready_only", StatusRunning, []string{"result_ready"}, "result_ready", false},
+			{"ready_waiting_tool_run", StatusWaitingTool, []string{"result_ready"}, "result_ready", false},
+			{"mixed_started", StatusRunning, []string{"started", "result_ready"}, "tool", true},
+			{"mixed_running", StatusRunning, []string{"running", "result_ready"}, "tool", true},
+			{"mixed_waiting_tool", StatusWaitingTool, []string{"waiting_tool", "result_ready"}, "tool", true},
+			{"paused_ready", StatusPaused, []string{"result_ready"}, "paused", false},
+			{"cancelled_ready", StatusCancelled, []string{"result_ready"}, "cancelled", false},
+		} {
+			t.Run(backend+"/"+tc.name, func(t *testing.T) {
+				s, root, child, _ := progressTreeFixture(t, backend)
+				updateTreeRun(t, s, child, func(v *Snapshot) {
+					v.Run.Status = tc.status
+					for _, status := range tc.calls {
+						v.Actions = append(v.Actions, Action{Name: "worker_wait", Status: status})
+					}
+					// The pending model request must not hide a queued tool result.
+					v.Requests = []ModelRequest{{ID: "pending"}}
+					// More than the bounded call preview: phase reads the full action census.
+					for i := 0; i < 21; i++ {
+						v.Actions = append(v.Actions, Action{Name: "other", Status: "result_ready"})
+					}
+				})
+				direct, rows := treeRows(t, s, root)
+				if len(rows) == 0 || rows[0].Phase != tc.want || rows[0].WaitingForWorkers != tc.wait {
+					t.Fatalf("tree phase=%+v", rows)
+				}
+				oldPhase := string(tc.status)
+				if tc.status == StatusRunning || tc.status == StatusWaitingTool {
+					oldPhase = "tool"
+				}
+				if len(direct) != 1 || direct[0].Phase != oldPhase || oldPhase == "tool" && !slices.Contains(direct[0].Tools, "worker_wait") {
+					t.Fatalf("legacy direct contract changed: %+v", direct)
+				}
+			})
+		}
 	}
 }

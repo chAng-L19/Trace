@@ -140,6 +140,7 @@ jobs:
     timeout-minutes: 25
     defaults:
       run:
+        shell: bash
         working-directory: tools/web-analysis
     env:
       CLOAKBROWSER_AUTO_UPDATE: 'false'
@@ -152,17 +153,14 @@ jobs:
           cache: npm
           cache-dependency-path: tools/web-analysis/package-lock.json
       - name: Install locked analysis dependencies without browser downloads
-        run: npm ci --ignore-scripts 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-install.log"
+        run: npm ci --ignore-scripts --loglevel verbose 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-install.log"
       - name: Check the selected analysis type closure
         run: npm run typecheck 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-types.log"
       - name: Build the selected analysis runtime
-        if: ${{ !cancelled() }}
         run: npm run build 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-build.log"
       - name: Analysis unit regressions
-        if: ${{ !cancelled() }}
         run: npm test 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-unit.log"
       - name: Analysis JSONL and resource integration regressions
-        if: ${{ !cancelled() }}
         run: npm run test:integration 2>&1 | tee "$RUNNER_TEMP/trace-web-analysis-integration.log"
       - name: Upload analysis test logs
         if: ${{ always() }}

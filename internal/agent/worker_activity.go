@@ -16,6 +16,7 @@ import (
 // WorkerActivity is a read-only display projection. No token/lease heartbeat
 // counts as a result, and silence never changes execution or cleanup state.
 type WorkerActivity struct {
+	treePhase              string
 	lastActivityAt         time.Time
 	waitingForWorkers      bool
 	Calls                  []WorkerCallActivity `json:"calls,omitempty"`
@@ -296,6 +297,7 @@ func projectWorkerActivity(child Snapshot) WorkerActivity {
 	if active && len(child.Requests) > 0 && !settled[child.Requests[len(child.Requests)-1].ID] {
 		row.Phase, row.RequestID = "model", child.Requests[len(child.Requests)-1].ID
 	}
+	inFlightAction := false
 	for _, action := range child.Actions {
 		if action.StartedAt.After(row.lastActivityAt) {
 			row.lastActivityAt = action.StartedAt
@@ -304,6 +306,7 @@ func projectWorkerActivity(child Snapshot) WorkerActivity {
 			row.LastToolResult = action.FinishedAt
 		}
 		inFlight := action.Status == "started" || action.Status == "running" || action.Status == "waiting_tool"
+		inFlightAction = inFlightAction || inFlight
 		if active && (inFlight || action.Status == "result_ready") {
 			row.Tools = append(row.Tools, action.Name)
 		}
@@ -321,6 +324,12 @@ func projectWorkerActivity(child Snapshot) WorkerActivity {
 	}
 	if len(row.Tools) > 0 {
 		row.Phase = "tool"
+	}
+	// Preserve the direct panel's tool/Tools contract. The tree distinguishes
+	// queued results from actual calls still in flight, across all actions.
+	row.treePhase = row.Phase
+	if active && len(row.Tools) > 0 && !inFlightAction {
+		row.treePhase = "result_ready"
 	}
 	return row
 }

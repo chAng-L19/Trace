@@ -81,16 +81,25 @@ func readActivityFieldsIndexed(source interface {
 		if index != nil && (name == "worker_checkpoint" || name == "checks" || name == "findings") {
 			readStamp := func() error {
 				r.through = d.InputOffset() + activityProjectionMaxBytes
-				var stamp struct {
-					CreatedAt time.Time `json:"created_at"`
-					UpdatedAt time.Time `json:"updated_at"`
-				}
-				if err := d.Decode(&stamp); err != nil {
-					return err
-				}
-				at := stamp.CreatedAt
+				// Parse only the timestamp defined by this record type. An
+				// unrelated extension must not become new typed validation.
+				var at time.Time
 				if name == "findings" {
+					var stamp struct {
+						UpdatedAt time.Time `json:"updated_at"`
+					}
+					if err := d.Decode(&stamp); err != nil {
+						return err
+					}
 					at = stamp.UpdatedAt
+				} else {
+					var stamp struct {
+						CreatedAt time.Time `json:"created_at"`
+					}
+					if err := d.Decode(&stamp); err != nil {
+						return err
+					}
+					at = stamp.CreatedAt
 				}
 				if !at.IsZero() && (index.index.ProgressAt == nil || at.After(*index.index.ProgressAt)) {
 					index.index.ProgressAt = &at

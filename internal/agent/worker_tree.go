@@ -9,13 +9,15 @@ import (
 )
 
 // WorkerTreeNode identifies a registered edge. Path includes the selected Run
-// and ends at SourceRunID. An unavailable edge carries no child-owned fields.
+// and ends at SourceRunID. ParentVisit is only the parent's registration, not
+// a verified execution visit. Available confirms the Run/parent/task/worker link,
+// not visit attribution. An unavailable edge carries no child-owned fields.
 type WorkerTreeNode struct {
 	SourceRunID string   `json:"source_run_id"`
 	WorkerID    string   `json:"worker_id"`
 	ParentRunID string   `json:"parent_run_id"`
 	TaskID      string   `json:"task_id"`
-	Visit       uint64   `json:"visit"`
+	ParentVisit uint64   `json:"parent_visit"`
 	Path        []string `json:"path"`
 	Available   bool     `json:"available"`
 	Phase       string   `json:"phase"`
@@ -23,17 +25,21 @@ type WorkerTreeNode struct {
 }
 
 // WorkerTreeProgress describes observed state, not task success or liveness.
-// Inbox counts belong to this edge's immediate parent, never the entire tree.
+// Phase, timestamps and sequence describe the source Run across visits, not the
+// parent's registered visit. SourceSettlementVisit is the last valid lifecycle
+// receipt, not the current execution. Inbox counts belong to the immediate parent.
 type WorkerTreeProgress struct {
-	RunStatus           Status     `json:"run_status"`
-	SourceEventSequence int        `json:"source_event_sequence"`
-	LastActivityAt      *time.Time `json:"last_activity_at,omitempty"`
-	LastProgressAt      *time.Time `json:"last_progress_at,omitempty"`
-	UpdatedAt           *time.Time `json:"updated_at,omitempty"`
-	PendingMessages     int        `json:"pending_messages"`
-	OpenHelpTotal       int        `json:"open_help_total"`
-	WaitingForInput     bool       `json:"waiting_for_input,omitempty"`
-	WaitingForWorkers   bool       `json:"waiting_for_workers,omitempty"`
+	SourceSettlementVisit *uint64    `json:"source_settlement_visit,omitempty"`
+	VisitDiagnostic       string     `json:"visit_diagnostic,omitempty"`
+	RunStatus             Status     `json:"run_status"`
+	SourceEventSequence   int        `json:"source_event_sequence"`
+	LastActivityAt        *time.Time `json:"last_activity_at,omitempty"`
+	LastProgressAt        *time.Time `json:"last_progress_at,omitempty"`
+	UpdatedAt             *time.Time `json:"updated_at,omitempty"`
+	PendingMessages       int        `json:"pending_messages"`
+	OpenHelpTotal         int        `json:"open_help_total"`
+	WaitingForInput       bool       `json:"waiting_for_input,omitempty"`
+	WaitingForWorkers     bool       `json:"waiting_for_workers,omitempty"`
 }
 
 // Keep only link identities and counts in the generation cache. No ancestry,
@@ -51,6 +57,7 @@ func workerLink(worker AgentWorker) workerTreeEdge {
 }
 
 type workerTreeHeader struct {
+	settlementVisit       *uint64
 	workerID              string
 	children              []workerTreeEdge
 	updatedAt, progressAt time.Time
@@ -91,6 +98,21 @@ func projectWorkerTreeHeader(index *displayRecordIndex, run Run) *workerTreeHead
 			}
 			h.workerID = owner.WorkerID
 		}
+		if name == "worker_settlement" {
+			var receipt struct {
+				Visit      *uint64   `json:"visit"`
+				ObservedAt time.Time `json:"observed_at"`
+			}
+			if err := json.Unmarshal(fields[name], &receipt); err != nil {
+				return nil
+			}
+			// A missing/older receipt is normal during resume. It never gates
+			// availability, and WorkerContext has no execution visit to compare.
+			if owner.ParentRunID == run.ParentRunID && owner.TaskID == run.ParentTaskID &&
+				owner.RunID == run.ID && owner.WorkerID != "" && !receipt.ObservedAt.IsZero() {
+				h.settlementVisit = receipt.Visit
+			}
+		}
 	}
 	if raw := fields["workers"]; len(raw) != 0 {
 		if err := json.Unmarshal(raw, &h.children); err != nil {
@@ -129,12 +151,22 @@ func (c *workerActivityCache) progress(edge workerTreeEdge) *WorkerTreeProgress 
 	if c.tree.progressAt.After(last) {
 		last = c.tree.progressAt
 	}
-	return &WorkerTreeProgress{
+	progress := &WorkerTreeProgress{
 		RunStatus: c.row.RunStatus, SourceEventSequence: c.tree.sequence,
 		LastActivityAt: workerDisplayTime(last), LastProgressAt: workerDisplayTime(c.tree.progressAt),
 		UpdatedAt: workerDisplayTime(c.tree.updatedAt), PendingMessages: edge.pending, OpenHelpTotal: edge.open,
 		WaitingForInput: c.tree.waitingForInput, WaitingForWorkers: c.row.waitingForWorkers,
 	}
+	if c.tree.settlementVisit != nil {
+		visit := *c.tree.settlementVisit
+		progress.SourceSettlementVisit = &visit
+		if visit > edge.Visit {
+			// This is evidence of mixed observations, not proof of a current
+			// execution visit. Keep the independently valid source visible.
+			progress.VisitDiagnostic = "source_settlement_ahead_of_parent"
+		}
+	}
+	return progress
 }
 
 // workerTreeWalk reads each registration from its actual parent. The visitor
@@ -206,7 +238,7 @@ func (w *workerTreeWalk) descend(ctx context.Context, path []string, edge worker
 	}
 	parent := path[len(path)-1]
 	node := WorkerTreeNode{SourceRunID: edge.RunID, ParentRunID: parent, WorkerID: edge.ID, TaskID: edge.TaskID,
-		Visit: edge.Visit, Path: slices.Concat(path, []string{edge.RunID}), Phase: "unavailable"}
+		ParentVisit: edge.Visit, Path: slices.Concat(path, []string{edge.RunID}), Phase: "unavailable"}
 	if w.beforeRead != nil {
 		w.beforeRead(edge.RunID)
 	}
@@ -220,7 +252,7 @@ func (w *workerTreeWalk) descend(ctx context.Context, path []string, edge worker
 		return nil, nil
 	}
 	w.seen[edge.RunID] = true
-	node.Available, node.Phase = true, child.row.Phase
+	node.Available, node.Phase = true, child.row.treePhase
 	node.WorkerTreeProgress = child.progress(edge)
 	w.visit(node)
 	for _, next := range child.tree.children {
