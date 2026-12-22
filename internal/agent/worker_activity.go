@@ -236,6 +236,7 @@ func projectWorkerActivityFields(fields map[string]json.RawMessage) (Run, Worker
 	if err := json.Unmarshal(fields["run"], &child.Run); err != nil {
 		return Run{}, WorkerActivity{}, err
 	}
+	var hasReady bool
 	for _, name := range []string{"requests", "responses", "actions"} {
 		rows, err := activityArray(fields, name)
 		if err != nil {
@@ -246,12 +247,13 @@ func projectWorkerActivityFields(fields map[string]json.RawMessage) (Run, Worker
 			case "requests":
 				var h struct {
 					ID        string    `json:"id"`
+					Purpose   string    `json:"purpose"`
 					CreatedAt time.Time `json:"created_at"`
 				}
 				if err = json.Unmarshal(raw, &h); err != nil {
 					return Run{}, WorkerActivity{}, err
 				}
-				child.Requests = append(child.Requests, ModelRequest{ID: h.ID, CreatedAt: h.CreatedAt})
+				child.Requests = append(child.Requests, ModelRequest{ID: h.ID, Purpose: h.Purpose, CreatedAt: h.CreatedAt})
 			case "responses":
 				var h struct {
 					RequestID string    `json:"request_id"`
@@ -271,10 +273,58 @@ func projectWorkerActivityFields(fields map[string]json.RawMessage) (Run, Worker
 					action.Result = &ToolResult{WorkerStatus: worker.Status(h.Result.WorkerStatus), WorkerOutcomeUncertain: h.Result.WorkerOutcomeUncertain, OutcomeUncertain: h.Result.OutcomeUncertain, WorkerCleanupError: h.Result.WorkerCleanupError, Diagnostic: h.Result.Diagnostic}
 				}
 				child.Actions = append(child.Actions, action)
+				hasReady = hasReady || action.Status == "result_ready"
 			}
 		}
 	}
+	if hasReady && (child.Run.Status == StatusRunning || child.Run.Status == StatusWaitingTool) {
+		rows, err := activityArray(fields, "messages")
+		if err != nil {
+			return Run{}, WorkerActivity{}, err
+		}
+		for _, raw := range rows {
+			var h activityMessage
+			if err := json.Unmarshal(raw, &h); err != nil {
+				return Run{}, WorkerActivity{}, err
+			}
+			if h.Role != "tool" && (h.Role != "assistant" || len(h.ToolCalls) == 0) {
+				continue
+			}
+			m := Message{ID: h.ID, Role: h.Role, RequestID: h.RequestID, ToolCallID: h.ToolCallID}
+			for _, call := range h.ToolCalls {
+				m.ToolCalls = append(m.ToolCalls, ToolCall{ID: call.ID})
+			}
+			child.Messages = append(child.Messages, m)
+		}
+	}
 	return child.Run, projectWorkerActivity(child), nil
+}
+
+// Recovery can close the model-facing call without changing its historical
+// result_ready action. A reused call ID must also belong to the current request.
+func workerTreeResultPending(child *Snapshot) bool {
+	batch := latestToolBatchIndex(child)
+	requestID := currentRequestID(child)
+	var pending map[string]ToolCall
+	if batch >= 0 {
+		if owner := child.Messages[batch].RequestID; owner != "" && owner != requestID {
+			return false
+		}
+		pending = pendingToolCalls(&Snapshot{Messages: child.Messages[batch:]})
+	}
+	for _, action := range child.Actions {
+		if action.Status != "result_ready" {
+			continue
+		}
+		// Preserve action-only ledgers that predate batch declarations.
+		if batch < 0 && (action.RequestID == "" || action.RequestID == requestID) {
+			return true
+		}
+		if _, ok := pending[action.CallID]; ok && actionRequestMatchesCurrent(child, action) {
+			return true
+		}
+	}
+	return false
 }
 
 func projectWorkerActivity(child Snapshot) WorkerActivity {
@@ -322,14 +372,16 @@ func projectWorkerActivity(child Snapshot) WorkerActivity {
 	if row.LastToolResult.After(row.lastActivityAt) {
 		row.lastActivityAt = row.LastToolResult
 	}
+	// The direct panel lists historical ready results too. Keep the tree's
+	// model/run phase unless there is real work in flight or awaiting emission.
+	row.treePhase = row.Phase
 	if len(row.Tools) > 0 {
 		row.Phase = "tool"
-	}
-	// Preserve the direct panel's tool/Tools contract. The tree distinguishes
-	// queued results from actual calls still in flight, across all actions.
-	row.treePhase = row.Phase
-	if active && len(row.Tools) > 0 && !inFlightAction {
-		row.treePhase = "result_ready"
+		if inFlightAction {
+			row.treePhase = "tool"
+		} else if workerTreeResultPending(&child) {
+			row.treePhase = "result_ready"
+		}
 	}
 	return row
 }

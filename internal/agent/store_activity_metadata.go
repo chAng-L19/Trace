@@ -3,6 +3,7 @@ package agent
 import (
 	"encoding/json"
 	"io"
+	"reflect"
 	"strings"
 	"time"
 )
@@ -24,7 +25,7 @@ func mergeActivityMetadata(source io.ReaderAt, fields map[string]json.RawMessage
 	}
 	err := readJSONObject(d, func(name string) error {
 		r.through = d.InputOffset() + activityProjectionMaxBytes
-		switch strings.ToLower(name) {
+		switch activityFieldName(name) {
 		case "workers":
 			return readActivityMetadataArray(d, r, &workers)
 		case "worker_checkpoint":
@@ -92,4 +93,24 @@ func readActivityMetadataArray[T any](d *json.Decoder, r *activityReader, values
 		*values = (*values)[:count]
 	}
 	return nil
+}
+
+// ASCII keys keep the normal fast path. Non-ASCII legacy keys use the same
+// case folding as decodeSnapshotRequests, not Unicode lowercasing aliases.
+func activityFieldName(name string) string {
+	for _, r := range name {
+		if r <= 127 {
+			continue
+		}
+		typ := reflect.TypeOf(Snapshot{})
+		for i := 0; i < typ.NumField(); i++ {
+			field := typ.Field(i)
+			key := strings.Split(field.Tag.Get("json"), ",")[0]
+			if field.PkgPath == "" && key != "" && key != "-" && strings.EqualFold(name, key) {
+				return key
+			}
+		}
+		return name
+	}
+	return strings.ToLower(name)
 }

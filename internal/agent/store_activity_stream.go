@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 )
 
@@ -57,7 +56,7 @@ func readActivityFieldsIndexed(source interface {
 	err := readJSONObject(d, func(name string) (err error) {
 		if index != nil {
 			original := name
-			name = strings.ToLower(name)
+			name = activityFieldName(name)
 			if original != name || index.seen[name] {
 				index.index.Canonical = false
 			}

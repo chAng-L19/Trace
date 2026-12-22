@@ -36,11 +36,6 @@ jobs:
           install -m 0755 scripts/curl-cffi runtime/bin/curl-cffi
       - name: Download Go modules
         run: go mod download
-      # Match the repository runner; /proc-specific tests execute separately below.
-      - name: Go tests in delegated cgroups
-        env:
-          PYTHONPATH: ${{ github.workspace }}/runtime/site-packages
-        run: python scripts/regression.py --output "$RUNNER_TEMP/trace-go-regression" --skip '^(TestExecRecoveryProcessGroupCrashNoReplay|TestProcessResource.*)$'
       - name: Descendant progress and model-wakeup isolation (repeated race regression)
         if: ${{ !cancelled() }}
         env:
@@ -48,6 +43,11 @@ jobs:
         run: |
           set -o pipefail
           go test -race ./internal/agent ./internal/web -run '^(TestWorkerTree|TestWorkerWaitIgnoresOrdinaryActivity$)' -count=10 -timeout=5m -v 2>&1 | tee "$RUNNER_TEMP/trace-worker-tree-race.log"
+      # Match the repository runner; /proc-specific tests execute separately below.
+      - name: Go tests in delegated cgroups
+        env:
+          PYTHONPATH: ${{ github.workspace }}/runtime/site-packages
+        run: python scripts/regression.py --output "$RUNNER_TEMP/trace-go-regression" --skip '^(TestExecRecoveryProcessGroupCrashNoReplay|TestProcessResource.*)$'
       - name: MCP initialization pause cleanup (repeated race regression)
         if: ${{ !cancelled() }}
         env:

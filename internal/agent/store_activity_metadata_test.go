@@ -3,6 +3,7 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -17,6 +18,8 @@ func TestWorkerTreeRepeatedMetadataMatchesSnapshot(t *testing.T) {
 	at := time.Unix(1700000000, 0).UTC().Format(time.RFC3339)
 	later := time.Unix(1700000010, 0).UTC().Format(time.RFC3339)
 	for _, fields := range []string{
+		fmt.Sprintf(`"checks":[{"created_at":%q}],"check\u017f":[]`, at),
+		fmt.Sprintf(`"findings":[{"updated_at":%q}],"f\u0130ndings":[]`, at),
 		fmt.Sprintf(`"checks":[{"created_at":%q}],"checks":[]`, at),
 		fmt.Sprintf(`"findings":[{"updated_at":%q}],"findings":[{"updated_at":%q}]`, later, at),
 		fmt.Sprintf(`"checks":[{"created_at":%q}],"CHECKS":[{}]`, at),
@@ -137,5 +140,80 @@ func TestWorkerTreeRepeatedMetadataWorkersMerge(t *testing.T) {
 		if !reflect.DeepEqual(got, full.Workers) {
 			t.Fatalf("tail=%s got=%+v want=%+v", tail, got, full.Workers)
 		}
+	}
+}
+
+func TestWorkerTreeLegacyIndexCapacityFirstRead(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		t.Run(fmt.Sprint("mixed=", mixed), func(t *testing.T) {
+			s, root, child, leaf := progressTreeFixture(t, "sqlite")
+			ids := []string{root, child, leaf}
+			want, err := (&Agent{store: s}).WorkerCapacityContext(context.Background(), root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			states := map[string][]byte{}
+			for _, id := range ids {
+				var raw, hash []byte
+				var state []byte
+				if err := s.sqlitePool.QueryRow("SELECT state FROM runs WHERE id=?", id).Scan(&state); err != nil {
+					t.Fatal(err)
+				}
+				states[id] = state
+				if mixed && id == root {
+					continue
+				}
+				if err := s.sqlitePool.QueryRow("SELECT state_hash,data FROM run_display_index WHERE run_id=?", id).Scan(&hash, &raw); err != nil {
+					t.Fatal(err)
+				}
+				var index displayRecordIndex
+				if err := json.Unmarshal(raw, &index); err != nil {
+					t.Fatal(err)
+				}
+				index.Version = 1
+				raw, err = json.Marshal(index)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checksum := sha256.Sum256(raw)
+				if _, err := s.sqlitePool.Exec("INSERT OR REPLACE INTO run_display_index(run_id,version,state_hash,data,checksum) VALUES(?,?,?,?,?)", id, 1, hash, raw, checksum[:]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			dir := s.root
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for pass := 0; pass < 2; pass++ {
+				cold, err := NewStore(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got, err := (&Agent{store: cold}).WorkerCapacityContext(context.Background(), root)
+				if err != nil || got != want {
+					cold.Close()
+					t.Fatalf("capacity-first read=%+v want=%+v err=%v", got, want, err)
+				}
+				for _, id := range ids {
+					var version int
+					var raw []byte
+					if err := cold.sqlitePool.QueryRow("SELECT version FROM run_display_index WHERE run_id=?", id).Scan(&version); err != nil {
+						t.Fatal(err)
+					}
+					if version != displayIndexVersion {
+						t.Fatalf("index %s version=%d", id, version)
+					}
+					if err := cold.sqlitePool.QueryRow("SELECT state FROM runs WHERE id=?", id).Scan(&raw); err != nil {
+						t.Fatal(err)
+					}
+					if !bytes.Equal(raw, states[id]) {
+						t.Fatal("capacity migration changed authoritative state")
+					}
+				}
+				if err := cold.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		})
 	}
 }
