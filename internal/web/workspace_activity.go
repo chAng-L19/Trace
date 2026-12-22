@@ -27,6 +27,7 @@ func (s *Server) activityWorkspaceContext(ctx context.Context, projection agent.
 		return nil, err
 	}
 	view := boundedWorkspace(projection, activity)
+	view.CurrentPhase = projection.CurrentPhase
 	view.WorkerTree = tree
 	view.Totals = projection.Totals
 	view.Projection = "activity"

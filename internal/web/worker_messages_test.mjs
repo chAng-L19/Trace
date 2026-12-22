@@ -76,15 +76,41 @@ assert.equal(workerSummary({workers:[]}), '');
   assert.doesNotMatch(workerPanel(missing),/data-id="child"/);
 }
 {
-  const run={status:'running'},wait={name:'worker_wait',status:'started'},requests=[{id:'q'}];
-  assert.match(runPhase({run,requests}),/模型请求在途/);
-  assert.doesNotMatch(runPhase({run,requests,responses:[{request_id:'q'}]}),/模型请求在途/);
-  assert.match(runPhase({run,actions:[wait,{name:'read',status:'running'}]}),/等待子任务进展或新输入.*工具执行 · read/);
-  assert.match(runPhase({run,actions:[{...wait,status:'result_ready'}]}),/工具结果待提交/);
-  assert.doesNotMatch(runPhase({run,actions:[{...wait,status:'completed'}]}),/等待子任务/);
-  assert.match(runPhase({run:{status:'paused',pause_reason:'waiting_input:private'}}),/^已暂停 · 等待输入$/);
-  assert.doesNotMatch(runPhase({run:{status:'paused'},actions:[wait]}),/等待输入|等待子任务/);
-  assert.match(workerActivity({available:true,phase:'tool',calls:[wait]}),/等待子任务进展或新输入/);
+  const run={status:'running'};
+  assert.match(runPhase(run,{phase:'model'}),/模型请求在途/);
+  assert.equal(runPhase(run),'运行中');
+  assert.match(runPhase(run,{phase:'tool',waiting_for_workers:true,tools:['read']}),/等待子任务进展或新输入.*工具执行 · read/);
+  assert.equal(runPhase({status:'waiting_tool'},{phase:'result_ready'}),'工具结果待提交');
+  assert.match(runPhase({status:'paused',pause_reason:'waiting_input:private'}),/^已暂停 · 等待输入$/);
+  assert.doesNotMatch(runPhase({status:'paused'},{phase:'tool',waiting_for_workers:true}),/等待输入|等待子任务/);
+  assert.match(runPhase({...run,execution_active:false},{phase:'model'}),/当前未在工作台运行/);
+}
+{
+  const direct={...worker,status:'running'};
+  const row={worker_id:worker.id,run_id:'child',available:true,phase:'tool',tools:['worker_wait'],call_total:21,
+    calls:Array.from({length:20},(_,i)=>({name:'worker_wait',call_id:'call'+i,status:'result_ready'}))};
+  const source={worker_id:worker.id,task_id:worker.task_id,source_run_id:'child',parent_run_id:'root',path:['root','child'],available:true,phase:'model',run_status:'running'};
+  const parent={run:{id:'root'},workers:[direct],worker_activity:[row]};
+  const model={...parent,worker_tree:[source]};
+  const both=workerSummary(model);
+  assert.equal(both.match(/模型请求在途/g)?.length,2,'tree and direct card agree');
+  for(const html of [both,workerPanel(model)]){
+    assert.match(html,/模型请求在途 · 清理/);
+    assert.match(html,/调用记录 · 21[\s\S]*结果已记录/);
+    assert.doesNotMatch(html,/工具执行|结果待提交|等待子任务/);
+  }
+  const ready=workerSummary({...parent,worker_tree:[{...source,phase:'result_ready',run_status:'waiting_tool'}]});
+  assert.equal(ready.match(/工具结果待提交/g)?.length,2);
+  assert.doesNotMatch(ready,/等待工具结果|工具执行|等待子任务/);
+  const waiting=workerSummary({...parent,worker_tree:[{...source,phase:'tool',waiting_for_workers:true}]});
+  assert.equal(waiting.match(/等待子任务进展或新输入/g)?.length,2,'the live wait is outside the 20-call preview');
+  for(const nodes of [undefined,[{...source,available:false}],[{...source,source_run_id:'other'}],[{...source,task_id:'other'}],
+    [{...source,parent_run_id:'other',path:['root','other','child']}],[{...source,worker_id:'other'}]]){
+    const card=workerPanel({...parent,worker_tree:nodes});
+    assert.match(card,/工具调用记录 · worker_wait/);
+    assert.doesNotMatch(card,/模型请求在途|工具执行|结果待提交|等待子任务/);
+  }
+  assert.equal(row.phase,'tool');assert.equal(row.calls[0].status,'result_ready');
 }
 
 // Count data visits, not elapsed time: thousands of legacy and correlated

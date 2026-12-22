@@ -418,3 +418,46 @@ function treeHarness(){
   h.cancel();assert.equal(h.state.workspaceReadAt,undefined,'the next navigation does not inherit the previous run freshness');
 }
 console.log('Entry fallback: initial/in-flight/recent accepted reads avoid duplicate GETs; SSE recovery, retry and immediate semantic reads remain active.');
+
+// The explicit button refresh has the same tree read intent as an invalidation.
+// Its failure retains the accepted parent and timestamp; collapse retires it.
+{
+  const {h,streams,toggle,flush}=treeHarness();
+  h.context.notices=[];
+  const start=app.indexOf("  if(action==='worker-refresh')");
+  const branch=app.slice(start,app.indexOf('\n',start));
+  vm.runInContext('async function refreshWorkers(){const action="worker-refresh",id=state.selected,notice=message=>notices.push(message);'+branch+'}',h.context);
+  toggle(true);streams[1].onopen();flush();
+  h.calls[0].resolve({...snapshot('a',1),projection:'activity',worker_tree:[{source_run_id:'accepted'}]});await tick();
+  const observed=h.state.snap.workerTreeReadAt;
+  const manual=vm.runInContext('refreshWorkers()',h.context);
+  assert.match(h.calls[1].path,/activity=true$/);
+  h.calls[1].reject(Error('manual tree unavailable'));await assert.rejects(manual,/manual tree unavailable/);
+  assert.equal(h.state.runError,'','manual tree failure preserves the parent workspace');
+  assert.equal(h.state.snap.worker_tree[0].source_run_id,'accepted');
+  assert.equal(h.state.snap.workerTreeReadAt,observed);assert.equal(h.state.snap.workerTreeReadFailed,true);
+  let poll,now=6000;Object.assign(h.context,{setInterval(fn){poll=fn},uiNow:()=>now});
+  vm.runInContext(app.slice(app.indexOf('setInterval(()=>{if(document.hidden)')),h.context);
+  h.state.workspaceReadAt=0;poll();
+  assert.match(h.calls[2].path,/activity=true$/);
+  h.calls[2].resolve({...snapshot('a',2),projection:'activity',worker_tree:[]});await tick();
+  assert.equal(h.state.snap.workerTreeReadFailed,undefined);now=11000;poll();assert.equal(h.calls.length,3,'recovery stops fallback tree reads at the next eligible interval');
+  const late=vm.runInContext('refreshWorkers()',h.context);toggle(false);
+  h.calls[3].reject(Error('retired tree failure'));await late;
+  assert.equal(h.context.notices.length,0,'a retired refresh does not announce a successful refresh');
+  assert.equal(h.state.runError,'');assert.equal(h.state.snap.worker_tree,undefined);assert.equal(h.state.snap.workerTreeReadFailed,undefined);
+  toggle(true);streams[3].onopen();flush();
+  h.calls[4].resolve({...snapshot('a',3),projection:'activity',worker_tree:[]});await tick();
+  const success=vm.runInContext('refreshWorkers()',h.context);
+  h.calls[5].resolve({...snapshot('a',4),projection:'activity',worker_tree:[]});await success;
+  assert.equal(h.context.notices.length,1,'a successful refresh in the same subscription is announced');
+  const reopened=vm.runInContext('refreshWorkers()',h.context);toggle(false);toggle(true);
+  h.calls[6].reject(Error('prior subscription failure'));await reopened;
+  assert.equal(h.calls.length,7,'the reopened subscription has not queued its first read');
+  assert.equal(h.context.notices.length,1,'reopening the same run cannot revive an old success notice');
+}
+{
+  const h=harness(),read=h.refresh('a');
+  h.calls[0].reject(Error('parent read failed'));await assert.rejects(read,/parent read failed/);
+  assert.equal(h.state.runError,'parent read failed','a required parent read still surfaces its error');
+}

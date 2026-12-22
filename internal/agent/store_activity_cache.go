@@ -49,6 +49,7 @@ type activityCacheKey struct {
 	info    os.FileInfo
 	state   [32]byte
 	version int64
+	status  Status
 }
 
 type activityCacheEntry struct {
@@ -82,7 +83,7 @@ func (s *Store) cachedActivityLocked(id string, key activityCacheKey) (*activity
 	if prior == nil {
 		return nil, nil
 	}
-	match := prior.key.state == key.state
+	match := prior.key.state == key.state && prior.key.status == key.status
 	if !s.sqlite {
 		match = sameGeneration(prior.key.info, key.info)
 	}

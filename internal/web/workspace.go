@@ -26,6 +26,7 @@ type workspaceView struct {
 	Result         *agent.Result           `json:"result,omitempty"`
 	EventTotal     int                     `json:"event_total"`
 	MessagesPage   agent.MessagePage       `json:"messages_page"`
+	CurrentPhase   *agent.ActivityPhase    `json:"current_phase,omitempty"`
 	WorkerTree     *[]agent.WorkerTreeNode `json:"worker_tree,omitempty"`
 	WorkerActivity []agent.WorkerActivity  `json:"worker_activity,omitempty"`
 	HelpRequests   []agent.WorkerHelp      `json:"help_requests,omitempty"`

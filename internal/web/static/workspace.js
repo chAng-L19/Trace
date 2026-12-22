@@ -39,7 +39,7 @@ function instructionForm(s){
 function progressSummary(s){
   const snap=s.snap,r=snap.run,queue=pendingMessages(snap);
   return `<section class="run-live-status">
-    <div class="section-label">当前进度</div><p class="run-phase">${esc(runPhase(snap))}</p>${reportDeliveryNotice(snap)}
+    <div class="section-label">当前进度</div><p class="run-phase">${esc(runPhase(r,snap.current_phase))}</p>${reportDeliveryNotice(snap)}
     <dl class="key-values progress-metrics">
       <dt>整树有效占槽 / 上限</dt><dd data-worker-tree-capacity title="${esc(s.workerCapacity?.root_id||r.id)}">读取中</dd>
       <dt class="capacity-time">最近读取</dt><dd data-worker-tree-read-at>—</dd>

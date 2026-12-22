@@ -2,37 +2,37 @@ import {btn,esc,label,short,when} from './ui.js';
 
 const phases={model:'模型请求在途',tool:'工具执行',result_ready:'工具结果待提交',completed:'已结束',failed:'运行失败',unavailable:'状态来源不可用'};
 const phaseName=phase=>phases[phase]||label(phase||'unknown');
-const activeCall=call=>['started','running','waiting_tool'].includes(call.status);
 const workerWait='等待子任务进展或新输入';
 
 export function progressTime(value,missing='尚无记录'){
   return value&&!value.startsWith('0001-')&&Number.isFinite(Date.parse(value))?when(value):missing;
 }
 
-export function runPhase({run,actions,requests,responses}){
+export function runPhase(run,current){
   if(run.status==='paused'&&run.pause_reason?.startsWith('waiting_input:'))return '已暂停 · 等待输入';
   if(!['running','waiting_tool'].includes(run.status))return label(run.status||'unknown');
   if(run.execution_active===false)return '当前未在工作台运行；点击“恢复运行”继续处理。';
-  const active=(actions||[]).filter(activeCall);
-  if(active.length){
-    const wait=active.find(call=>call.name==='worker_wait');
-    const tools=active.filter(call=>call.name!=='worker_wait').map(call=>call.local_name||call.name);
+  if(current?.phase==='model')return `${phases.model} · 发出 ${progressTime(current.started_at,'未知')}`;
+  if(current?.phase==='tool'){
     const parts=[];
-    if(wait)parts.push(`${workerWait} · worker_wait · 开始 ${progressTime(wait.started_at,'未知')}`);
-    if(tools.length)parts.push('工具执行 · '+tools.join(' / '));
-    return parts.join('；');
+    if(current.waiting_for_workers)parts.push(`${workerWait} · worker_wait · 开始 ${progressTime(current.started_at,'未知')}`);
+    if(current.tools?.length)parts.push(phases.tool+' · '+current.tools.join(' / '));
+    return parts.join('；')||phases.tool;
   }
-  if(actions?.some(call=>call.status==='result_ready'))return '工具结果待提交';
-  const latest=requests?.at(-1);
-  if(latest?.id&&!responses?.some(response=>response.request_id===latest.id))return `模型请求在途 · 发出 ${progressTime(latest.created_at,'未知')}`;
-  return label(run.status);
+  return phaseName(current?.phase||run.status);
+}
+
+function sourcePhase(row){
+  if(row.waiting_for_input)return '等待输入';
+  if(row.waiting_for_workers)return workerWait;
+  return phaseName(row.phase);
 }
 
 export function workerPhase(row){
+  if(row.source)return sourcePhase(row.source);
   if(row.phase!=='tool')return phaseName(row.phase);
-  const waiting=row.calls?.some(call=>call.name==='worker_wait'&&activeCall(call));
-  const tools=row.tools?.join(' / ');
-  return (waiting?workerWait:phases.tool)+(tools?' · '+tools:'');
+  // Legacy Tools includes ready history; the call preview may omit active calls.
+  return '工具调用记录'+(row.tools?.length?' · '+row.tools.join(' / '):'');
 }
 
 function sourceDetails(row,key){
@@ -55,9 +55,10 @@ function treeRow(row){
   const head=`<li id="worker-node-${key}" style="--worker-indent:${(depth-1)*10}px">
     <div class="worker-node-title"><span>第 ${depth} 层</span><strong title="${esc(title)}">${esc(title)}</strong></div>`;
   if(!row.available)return `${head}<div class="worker-unavailable">状态来源不可用</div>${sourceDetails(row,key)}</li>`;
-  const wait=row.waiting_for_input?'等待输入':row.waiting_for_workers?workerWait:'';
-  const phase=wait||phaseName(row.phase);
-  const status=!wait&&row.phase===row.run_status?'':' · '+label(row.run_status);
+  const phase=sourcePhase(row);
+  const redundant=row.phase===row.run_status&&!row.waiting_for_input&&!row.waiting_for_workers;
+  const ready=row.phase==='result_ready'&&row.run_status==='waiting_tool';
+  const status=redundant||ready?'':' · '+label(row.run_status);
   const messages=row.pending_messages?` · 待投递 ${esc(row.pending_messages)}`:'';
   const help=row.open_help_total?` · 未解决求助 ${esc(row.open_help_total)}`:'';
   return `${head}<div>${esc(phase+status)}${messages}${help}</div>

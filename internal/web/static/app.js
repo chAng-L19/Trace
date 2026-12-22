@@ -431,7 +431,7 @@ async function dispatch(action,el){const notice=scopedNotice();
   if(action==='task-dispatch'){await mutate(`/runs/${id}/tasks/${encodeURIComponent(el.dataset.task)}/dispatch`);notice('Worker 已启动，点击子运行查看实时内容');return}
   if(action==='task-retry'){await mutate(`/runs/${id}/tasks/${encodeURIComponent(el.dataset.task)}/retry`);notice('任务已恢复到前沿；再次调度会新建 Worker，旧记录保留');return}
   if(action==='frontier-dispatch'){await mutate(`/runs/${id}/plan/dispatch`);notice('已按优先级和容量调度前沿任务');return}
-  if(action==='worker-refresh'){await refreshRun(id);notice('Worker 只读状态已刷新');return}
+  if(action==='worker-refresh'){const owner=source;if(state.workerActivityExpanded&&id===state.selected)state.workerTreeDirty=true;await refreshRun(id);if(source===owner&&state.workerActivityExpanded&&id===state.selected)notice('Worker 只读状态已刷新');return}
   if(action==='worker-cancel'){const visit=el.dataset.expectedVisit;if(visit===undefined)throw new Error('未保存此按钮所见的 Worker visit，请刷新后重试。');await mutate(`/runs/${id}/workers/${el.dataset.worker}/cancel`,{expected_visit:Number(visit)});notice('Worker 取消请求已提交');return}
   if(action==='worker-recover'){await mutate(`/runs/${id}/workers/recover`);notice('过期 lease 与 worker 状态已核对');return}
   if(action==='worker-wait'){notice('正在等待 Worker；其余页面可继续操作');await api(`/runs/${id}/workers/wait`,'POST',{seconds:30});await refresh();notice('Worker 等待已返回，状态已刷新');return}

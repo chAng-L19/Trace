@@ -14,6 +14,7 @@ import (
 // ActivityProjection is a detached display window, never evidence acceptance.
 type ActivityProjection struct {
 	Snapshot        Snapshot
+	CurrentPhase    *ActivityPhase `json:",omitempty"`
 	MessagesPage    MessagePage
 	Totals          map[string]int
 	WorkerInbox     map[string]activityWorkerInbox
@@ -49,9 +50,17 @@ func (s *Store) displayWorkspace(ctx context.Context, id string, query MessagePa
 		defer tx.Rollback()
 		key = generation
 		if cache {
+			var header struct {
+				Status Status `json:"status"`
+			}
+			if err := json.Unmarshal(run, &header); err != nil {
+				return ActivityProjection{}, err
+			}
+			// Run status changes independently of SQLite's immutable state bytes.
+			key.status = header.Status
 			s.eventViewMu.Lock()
 			previous = s.activityCache.entries[id]
-			hit := previous != nil && (previous.key.version == key.version || previous.key.state == key.state)
+			hit := previous != nil && previous.key.status == key.status && (previous.key.version == key.version || previous.key.state == key.state)
 			if hit {
 				s.activityCache.clock++
 				previous.used = s.activityCache.clock
@@ -468,16 +477,8 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 			wanted[h.RequestID] = true
 		}
 	}
-	for i, raw := range arrays["requests"] {
-		var h struct {
-			ID string `json:"id"`
-		}
-		if e := json.Unmarshal(raw, &h); e != nil {
-			return p, e
-		}
-		if !responseIDs[h.ID] || i == len(arrays["requests"])-1 {
-			wanted[h.ID] = true
-		}
+	if err := selectActivityRequests(&identities, arrays["requests"], responseIDs, wanted); err != nil {
+		return p, err
 	}
 	for i := page.Start; i < page.End; i++ {
 		var m Message
@@ -509,17 +510,13 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 		p.MessagesPage.Newest = s.Messages[len(s.Messages)-1].ID
 	}
 	for index, raw := range arrays["actions"] {
-		var h struct {
-			RequestID string `json:"request_id"`
-			Status    string `json:"status"`
-			Result    *struct {
-				Artifacts []struct {
-					Kind string `json:"kind"`
-				} `json:"artifacts"`
-			} `json:"result"`
-		}
+		var h activityActionHeader
 		if e := json.Unmarshal(raw, &h); e != nil {
 			return p, e
+		}
+		switch h.Status {
+		case "started", "running", "waiting_tool", "result_ready":
+			identities.Actions = append(identities.Actions, Action{RequestID: h.RequestID, CallID: h.CallID, Name: h.Name, Status: h.Status, StartedAt: h.StartedAt})
 		}
 		if h.Result != nil {
 			for _, ref := range h.Result.Artifacts {
@@ -545,6 +542,7 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 			wanted[h.RequestID] = true
 		}
 	}
+	p.CurrentPhase = projectActivityPhase(identities)
 	// The identity pass already selected the latest and every in-flight request.
 	// Keep validating all request metadata, even outside the visible window.
 	// Duplicated request history and tools stay raw.
