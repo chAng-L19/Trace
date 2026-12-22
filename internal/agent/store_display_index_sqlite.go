@@ -222,7 +222,7 @@ func readSQLiteDisplayIndex(ctx context.Context, tx *sql.Tx, id string) (*displa
 		}
 		return raw, nil
 	}
-	raw, err := read("SELECT CASE WHEN length(data)<=? THEN data ELSE NULL END,checksum FROM run_display_index WHERE run_id=?", activityProjectionMaxBytes, id)
+	raw, err := read("SELECT CASE WHEN length(data)<=? THEN data ELSE NULL END,checksum FROM run_display_index WHERE run_id=? AND version=?", activityProjectionMaxBytes, id, displayIndexVersion)
 	if err != nil {
 		return nil, nil, err
 	}

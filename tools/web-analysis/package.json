@@ -13,6 +13,7 @@
   },
   "scripts": {
     "build": "node build.mjs",
+    "typecheck": "tsc --noEmit -p tsconfig.typecheck.json",
     "test": "vitest run",
     "test:integration": "node --test test/integration.test.mjs test/resources.test.mjs",
     "test:live": "node --test test/live.test.mjs",
@@ -39,6 +40,10 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@types/node": "22.19.21",
+    "@types/semver": "7.7.1",
+    "@types/ws": "8.18.1",
+    "typescript": "7.0.2",
     "esbuild": "0.28.2",
     "vitest": "5.0.3",
     "@fast-check/vitest": "0.5.0"

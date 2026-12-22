@@ -140,7 +140,7 @@ export class NativeModuleResolver implements WebModuleResolutionPort {
               : new ProviderAdapterError("native-module-resolver", OPERATION, {
                   cause,
                   diagnostics: {
-                    executable,
+                    ...(executable === undefined ? {} : { executable }),
                     error_message:
                       cause instanceof Error ? cause.message : String(cause),
                   },

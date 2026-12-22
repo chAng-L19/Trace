@@ -275,7 +275,21 @@ func (c *Client) exchange(ctx context.Context, method string, params any, respon
 		for key, value := range original {
 			copyParams[key] = value
 		}
-		copyParams["_meta"] = map[string]any{"progressToken": req.ID}
+		metadata := map[string]json.RawMessage{}
+		if value, present := original["_meta"]; present {
+			raw, err := json.Marshal(value)
+			if err != nil {
+				return nil, fmt.Errorf("encode MCP progress metadata: %w", err)
+			}
+			if err := json.Unmarshal(raw, &metadata); err != nil {
+				return nil, fmt.Errorf("decode MCP progress metadata: %w", err)
+			}
+			if metadata == nil {
+				metadata = map[string]json.RawMessage{}
+			}
+		}
+		metadata["progressToken"] = json.RawMessage(fmt.Sprint(req.ID))
+		copyParams["_meta"] = metadata
 		req.Params = copyParams
 	}
 	raw, err := c.transport.roundTrip(ctx, req)

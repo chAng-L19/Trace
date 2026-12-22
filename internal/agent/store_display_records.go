@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-const displayIndexVersion = 1
+const displayIndexVersion = 2
 
 // Derived addressing metadata belongs to the original Store. Execution, detail
 // and evidence reads never consult it. JSON spans address the pinned source
@@ -38,6 +38,7 @@ type displayRecordIndex struct {
 	EventsValidated  bool
 	RunEnd, EventEnd int64
 	Workspace        *workspaceEventIndex `json:",omitempty"`
+	ProgressAt       *time.Time           `json:",omitempty"`
 }
 
 type displayIndexBuilder struct {

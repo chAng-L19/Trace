@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"strings"
 	"time"
 )
 
@@ -53,12 +52,16 @@ func readActivityFieldsIndexed(source interface {
 	fields := map[string]json.RawMessage{}
 	var responses []jsonSpan
 	retained := 0
+	mergeMetadata := false
 	err := readJSONObject(d, func(name string) (err error) {
 		if index != nil {
 			original := name
-			name = strings.ToLower(name)
+			name = activityFieldName(name)
 			if original != name || index.seen[name] {
 				index.index.Canonical = false
+			}
+			if index.seen[name] && (name == "workers" || name == "worker_checkpoint" || name == "checks" || name == "findings") {
+				mergeMetadata = true
 			}
 			index.seen[name] = true
 			defer func() {
@@ -76,6 +79,41 @@ func readActivityFieldsIndexed(source interface {
 			}
 		}()
 		r.through = d.InputOffset() + activityProjectionMaxBytes
+		// Keep just the last dated milestone in the disposable display index.
+		// Older indexes omit it; never backfill progress from Run.UpdatedAt.
+		if index != nil && (name == "worker_checkpoint" || name == "checks" || name == "findings") {
+			readStamp := func() error {
+				r.through = d.InputOffset() + activityProjectionMaxBytes
+				// Parse only the timestamp defined by this record type. An
+				// unrelated extension must not become new typed validation.
+				var at time.Time
+				if name == "findings" {
+					var stamp struct {
+						UpdatedAt time.Time `json:"updated_at"`
+					}
+					if err := d.Decode(&stamp); err != nil {
+						return err
+					}
+					at = stamp.UpdatedAt
+				} else {
+					var stamp struct {
+						CreatedAt time.Time `json:"created_at"`
+					}
+					if err := d.Decode(&stamp); err != nil {
+						return err
+					}
+					at = stamp.CreatedAt
+				}
+				if !at.IsZero() && (index.index.ProgressAt == nil || at.After(*index.index.ProgressAt)) {
+					index.index.ProgressAt = &at
+				}
+				return nil
+			}
+			if name == "worker_checkpoint" {
+				return readStamp()
+			}
+			return readJSONArray(d, readStamp, nil)
+		}
 		if index != nil && name == "events" {
 			start := d.InputOffset()
 			var row workspaceIndexHeader
@@ -258,6 +296,16 @@ func readActivityFieldsIndexed(source interface {
 	})
 	if err != nil {
 		return nil, nil, err
+	}
+	if mergeMetadata {
+		retained -= len(fields["workers"])
+		if err := mergeActivityMetadata(source, fields, index.index); err != nil {
+			return nil, nil, err
+		}
+		retained += len(fields["workers"])
+		if retained > activityProjectionMaxBytes {
+			return nil, nil, errActivityTooLarge
+		}
 	}
 	read := func(span jsonSpan) (snapshotJSON, error) {
 		raw := make([]byte, span.end-span.start)

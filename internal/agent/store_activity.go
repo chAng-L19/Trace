@@ -14,9 +14,11 @@ import (
 // ActivityProjection is a detached display window, never evidence acceptance.
 type ActivityProjection struct {
 	Snapshot        Snapshot
+	CurrentPhase    *ActivityPhase `json:",omitempty"`
 	MessagesPage    MessagePage
 	Totals          map[string]int
 	WorkerInbox     map[string]activityWorkerInbox
+	SettledWorkers  []workerTreeEdge `json:",omitempty"`
 	HelpRequests    []WorkerHelp
 	MessagePreviews map[string]DisplayMessagePreview
 }
@@ -48,9 +50,17 @@ func (s *Store) displayWorkspace(ctx context.Context, id string, query MessagePa
 		defer tx.Rollback()
 		key = generation
 		if cache {
+			var header struct {
+				Status Status `json:"status"`
+			}
+			if err := json.Unmarshal(run, &header); err != nil {
+				return ActivityProjection{}, err
+			}
+			// Run status changes independently of SQLite's immutable state bytes.
+			key.status = header.Status
 			s.eventViewMu.Lock()
 			previous = s.activityCache.entries[id]
-			hit := previous != nil && (previous.key.version == key.version || previous.key.state == key.state)
+			hit := previous != nil && previous.key.status == key.status && (previous.key.version == key.version || previous.key.state == key.state)
 			if hit {
 				s.activityCache.clock++
 				previous.used = s.activityCache.clock
@@ -180,11 +190,55 @@ func activityArray(fields map[string]json.RawMessage, name string) ([]snapshotJS
 	return rows, err
 }
 
+// Correlate help across the whole inbox, not just the last visible messages.
+// Only the selected Run needs bodies for its open help previews.
+func activityInbox(rows []snapshotJSON, bodies map[string]snapshotJSON) (map[string]activityWorkerInbox, []WorkerHelp, int, error) {
+	inbox := make(map[string]activityWorkerInbox)
+	open := 0
+	inboxHeaders := make([]WorkerMessage, 0, len(rows))
+	for _, raw := range rows {
+		var h struct {
+			WorkerMessage
+			Content snapshotJSON `json:"content"`
+		}
+		if e := json.Unmarshal(raw, &h); e != nil {
+			return nil, nil, 0, e
+		}
+		m := h.WorkerMessage
+		inboxHeaders = append(inboxHeaders, m)
+		if bodies != nil {
+			bodies[m.ID] = raw
+		}
+		if !m.Delivered {
+			row := inbox[m.To]
+			row.PendingMessages++
+			inbox[m.To] = row
+		}
+	}
+	helps := WorkerHelps(inboxHeaders)
+	for _, help := range helps {
+		if help.ResolutionID != "" {
+			continue
+		}
+		open++
+		for _, who := range []string{help.Message.From, help.Message.To} {
+			row := inbox[who]
+			row.OpenHelpTotal++
+			row.OpenHelpIDs = append(row.OpenHelpIDs, help.Message.ID)
+			if len(row.OpenHelpIDs) > 20 {
+				row.OpenHelpIDs = row.OpenHelpIDs[len(row.OpenHelpIDs)-20:]
+			}
+			inbox[who] = row
+		}
+	}
+	return inbox, helps, open, nil
+}
+
 func buildActivityPage(fields map[string]json.RawMessage, records *activityRecords, query MessagePageQuery, mode string) (ActivityProjection, error) {
 	if mode == "planner" {
 		return buildPlannerDisplay(fields)
 	}
-	p := ActivityProjection{Totals: map[string]int{}, WorkerInbox: map[string]activityWorkerInbox{}}
+	p := ActivityProjection{Totals: map[string]int{}}
 	s := &p.Snapshot
 	for _, item := range []struct {
 		name   string
@@ -252,42 +306,14 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 		chains[h.Run+"/"+h.ID+"/"+h.Hash] = true
 	}
 	p.Totals["evidence_chains"] = len(chains)
-	// Count the complete inbox before taking the body window. Help correlation
-	// needs identities/participants, not every historical message's content.
-	inboxHeaders := make([]WorkerMessage, 0, len(arrays["worker_messages"]))
 	inboxRaw := map[string]snapshotJSON{}
-	for _, raw := range arrays["worker_messages"] {
-		var h struct {
-			WorkerMessage
-			Content snapshotJSON `json:"content"`
-		}
-		if e := json.Unmarshal(raw, &h); e != nil {
-			return p, e
-		}
-		m := h.WorkerMessage
-		inboxHeaders = append(inboxHeaders, m)
-		inboxRaw[m.ID] = raw
-		if !m.Delivered {
-			row := p.WorkerInbox[m.To]
-			row.PendingMessages++
-			p.WorkerInbox[m.To] = row
-		}
+	inbox, helps, open, err := activityInbox(arrays["worker_messages"], inboxRaw)
+	if err != nil {
+		return p, err
 	}
-	helps := WorkerHelps(inboxHeaders)
-	for _, help := range helps {
-		if help.ResolutionID != "" {
-			continue
-		}
-		p.Totals["open_help"]++
-		for _, who := range []string{help.Message.From, help.Message.To} {
-			row := p.WorkerInbox[who]
-			row.OpenHelpTotal++
-			row.OpenHelpIDs = append(row.OpenHelpIDs, help.Message.ID)
-			if len(row.OpenHelpIDs) > 20 {
-				row.OpenHelpIDs = row.OpenHelpIDs[len(row.OpenHelpIDs)-20:]
-			}
-			p.WorkerInbox[who] = row
-		}
+	p.WorkerInbox = inbox
+	if open > 0 {
+		p.Totals["open_help"] = open
 	}
 	// Keep the latest open help bodies separately from the latest inbox window.
 	for i := len(helps) - 1; i >= 0 && len(p.HelpRequests) < 20; i-- {
@@ -385,6 +411,10 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 	for _, w := range workers {
 		if w.Status == "running" || w.Status == "starting" || w.Status == "cancelling" || w.Status == "paused" || w.Status == "uncertain" || w.Status == "failed" || w.CleanupStatus != "completed" {
 			s.Workers = append(s.Workers, w)
+		} else if mode == "activity" {
+			// The direct panel omits settled rows. Keep their links, not their
+			// error bodies, so the tree can still reach their descendants.
+			p.SettledWorkers = append(p.SettledWorkers, workerLink(w))
 		}
 	}
 	headers := make([]activityMessage, len(arrays["messages"]))
@@ -447,16 +477,8 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 			wanted[h.RequestID] = true
 		}
 	}
-	for i, raw := range arrays["requests"] {
-		var h struct {
-			ID string `json:"id"`
-		}
-		if e := json.Unmarshal(raw, &h); e != nil {
-			return p, e
-		}
-		if !responseIDs[h.ID] || i == len(arrays["requests"])-1 {
-			wanted[h.ID] = true
-		}
+	if err := selectActivityRequests(&identities, arrays["requests"], responseIDs, wanted); err != nil {
+		return p, err
 	}
 	for i := page.Start; i < page.End; i++ {
 		var m Message
@@ -488,17 +510,13 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 		p.MessagesPage.Newest = s.Messages[len(s.Messages)-1].ID
 	}
 	for index, raw := range arrays["actions"] {
-		var h struct {
-			RequestID string `json:"request_id"`
-			Status    string `json:"status"`
-			Result    *struct {
-				Artifacts []struct {
-					Kind string `json:"kind"`
-				} `json:"artifacts"`
-			} `json:"result"`
-		}
+		var h activityActionHeader
 		if e := json.Unmarshal(raw, &h); e != nil {
 			return p, e
+		}
+		switch h.Status {
+		case "started", "running", "waiting_tool", "result_ready":
+			identities.Actions = append(identities.Actions, Action{RequestID: h.RequestID, CallID: h.CallID, Name: h.Name, Status: h.Status, StartedAt: h.StartedAt})
 		}
 		if h.Result != nil {
 			for _, ref := range h.Result.Artifacts {
@@ -524,6 +542,7 @@ func buildActivityPage(fields map[string]json.RawMessage, records *activityRecor
 			wanted[h.RequestID] = true
 		}
 	}
+	p.CurrentPhase = projectActivityPhase(identities)
 	// The identity pass already selected the latest and every in-flight request.
 	// Keep validating all request metadata, even outside the visible window.
 	// Duplicated request history and tools stay raw.

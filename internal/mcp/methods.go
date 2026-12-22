@@ -82,9 +82,13 @@ func (c *Client) CallMethod(ctx context.Context, method string, arguments json.R
 	if arguments == nil {
 		arguments = json.RawMessage(`{}`)
 	}
-	var params map[string]any
-	if json.Unmarshal(arguments, &params) != nil || params == nil {
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(arguments, &fields) != nil || fields == nil {
 		return Result{}, fmt.Errorf("MCP method arguments must be a JSON object")
+	}
+	params := make(map[string]any, len(fields))
+	for key, value := range fields {
+		params[key] = value
 	}
 	raw, err := c.call(ctx, method, params)
 	if err != nil {

@@ -21,15 +21,17 @@ type workspaceMessage struct {
 
 type workspaceView struct {
 	agent.Snapshot
-	Messages       []workspaceMessage     `json:"messages"`
-	Coverage       *agent.CoverageSummary `json:"coverage,omitempty"`
-	Result         *agent.Result          `json:"result,omitempty"`
-	EventTotal     int                    `json:"event_total"`
-	MessagesPage   agent.MessagePage      `json:"messages_page"`
-	WorkerActivity []agent.WorkerActivity `json:"worker_activity,omitempty"`
-	HelpRequests   []agent.WorkerHelp     `json:"help_requests,omitempty"`
-	Totals         map[string]int         `json:"totals,omitempty"`
-	Projection     string                 `json:"projection,omitempty"`
+	Messages       []workspaceMessage      `json:"messages"`
+	Coverage       *agent.CoverageSummary  `json:"coverage,omitempty"`
+	Result         *agent.Result           `json:"result,omitempty"`
+	EventTotal     int                     `json:"event_total"`
+	MessagesPage   agent.MessagePage       `json:"messages_page"`
+	CurrentPhase   *agent.ActivityPhase    `json:"current_phase,omitempty"`
+	WorkerTree     *[]agent.WorkerTreeNode `json:"worker_tree,omitempty"`
+	WorkerActivity []agent.WorkerActivity  `json:"worker_activity,omitempty"`
+	HelpRequests   []agent.WorkerHelp      `json:"help_requests,omitempty"`
+	Totals         map[string]int          `json:"totals,omitempty"`
+	Projection     string                  `json:"projection,omitempty"`
 }
 
 func conversationRequest(r agent.ModelRequest) bool {
